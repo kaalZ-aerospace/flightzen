@@ -1,0 +1,28 @@
+[package]
+name = "flightzen"
+description = "FlightZen: spacecraft packet dictionaries as code. Lint and decode CCSDS packets against a .flightzen dictionary."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords = ["ccsds", "spacecraft", "telemetry", "cli", "dictionary"]
+categories = ["aerospace", "command-line-utilities"]
+
+[[bin]]
+name = "flightzen"
+path = "src/main.rs"
+
+[features]
+default = ["xlsx"]
+# XLSX ICD import. The only third-party dependency of the CLI; disable with
+# `--no-default-features` for a zero-dependency build.
+xlsx = ["dep:calamine"]
+
+[dependencies]
+flightzen-core = { path = "../flightzen-core", version = "0.1.0-dev" }
+calamine = { version = "0.40", optional = true, default-features = false }
+
+[lints]
+workspace = true

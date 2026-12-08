@@ -1,0 +1,20 @@
+[package]
+name = "flightzen-core"
+description = "Spacecraft packet dictionaries as code: dictionary model, CCSDS parsers, bit codec and lint. no_std + alloc, zero dependencies."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords = ["ccsds", "spacecraft", "telemetry", "no_std", "dictionary"]
+categories = ["aerospace", "no-std", "parser-implementations", "encoding"]
+
+# Invariant: zero runtime dependencies. Do not add any [dependencies].
+[dependencies]
+
+[dev-dependencies]
+proptest = "1"
+
+[lints]
+workspace = true

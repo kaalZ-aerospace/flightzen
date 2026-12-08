@@ -1,0 +1,9 @@
+/target
+**/target
+fuzz/artifacts/
+fuzz/coverage/
+.env
+*.pcap
+*.bin
+data/
+.DS_Store
