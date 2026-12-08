@@ -188,6 +188,9 @@ fn secondary_header(s: Option<String>, default: SecondaryHeader, path: &str) -> 
 
 /// Parses an integer key from an enum table (`0`, `-1`, `0x1F`).
 fn parse_enum_key(k: &str) -> Option<i64> {
+    if let Ok(v) = k.parse::<i64>() {
+        return Some(v); // decimal, including i64::MIN
+    }
     let (neg, body) = match k.strip_prefix('-') {
         Some(b) => (true, b),
         None => (false, k),
@@ -905,6 +908,18 @@ rate_hz = 1
         assert_eq!(from_str(&text).unwrap(), d);
         // Canonical form is a fixed point.
         assert_eq!(to_string(&from_str(&text).unwrap()), text);
+    }
+
+    #[test]
+    fn extreme_enum_keys_roundtrip() {
+        let src = SPEC.replace(
+            "enum = { 0 = \"OFF\", 1 = \"ON\" }",
+            "enum = { -9223372036854775808 = \"MIN\", 0x7F = \"HEX\", 9223372036854775807 = \"MAX\" }",
+        );
+        let d = from_str(&src).unwrap();
+        let e = &d.packets[0].fields[1].enumeration;
+        assert_eq!((e[0].raw, e[1].raw, e[2].raw), (i64::MIN, 0x7F, i64::MAX));
+        assert_eq!(from_str(&to_string(&d)).unwrap(), d);
     }
 
     #[test]
