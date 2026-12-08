@@ -366,6 +366,17 @@ fn packets(cx: &mut Cx<'_>) {
                 ),
             );
         }
+        if op.id != np.id {
+            let show = |id: &Option<IdMatch>| match id {
+                Some(i) => format!("{} = {}", i.field, i.value),
+                None => "none".into(),
+            };
+            cx.push(
+                Class::Breaking,
+                &path,
+                format!("id {} -> {}", show(&op.id), show(&np.id)),
+            );
+        }
         if op.secondary_header != np.secondary_header {
             cx.push(
                 Class::Breaking,
@@ -480,13 +491,23 @@ fn commands(cx: &mut Cx<'_>) {
             cx.push(Class::Breaking, &path, "removed".into());
             continue;
         };
-        if (oc.apid, oc.service, oc.subservice, oc.secondary_header)
-            != (nc.apid, nc.service, nc.subservice, nc.secondary_header)
-        {
+        if (
+            oc.apid,
+            oc.service,
+            oc.subservice,
+            oc.secondary_header,
+            &oc.id,
+        ) != (
+            nc.apid,
+            nc.service,
+            nc.subservice,
+            nc.secondary_header,
+            &nc.id,
+        ) {
             cx.push(
                 Class::Breaking,
                 &path,
-                "identity (apid, service, subservice or secondary header) changed".into(),
+                "identity (apid, service, subservice, secondary header or id) changed".into(),
             );
         }
         if oc.description != nc.description {

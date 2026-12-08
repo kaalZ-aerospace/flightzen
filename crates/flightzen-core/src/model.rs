@@ -223,6 +223,9 @@ pub struct Packet {
     pub service: Option<u8>,
     /// PUS message subtype.
     pub subservice: Option<u8>,
+    /// Tells this packet apart from others on the same APID by the value of
+    /// one of its own fields (a packet ID in the application data).
+    pub id: Option<IdMatch>,
     /// Nominal generation rate.
     pub rate_hz: Option<f64>,
     /// Declared application-data length in octets (excluding secondary header
@@ -304,8 +307,19 @@ pub struct Command {
     pub service: Option<u8>,
     pub subservice: Option<u8>,
     pub secondary_header: SecondaryHeader,
+    /// Tells this command apart from others on the same APID by the value of
+    /// one of its own arguments (an opcode in the application data).
+    pub id: Option<IdMatch>,
     pub description: Option<String>,
     pub args: Vec<Argument>,
+}
+
+/// Identifies one definition among several sharing an APID: the named
+/// unsigned-integer field (or argument) of that definition holds `value`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdMatch {
+    pub field: String,
+    pub value: u64,
 }
 
 /// A command argument.

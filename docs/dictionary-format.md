@@ -43,6 +43,7 @@ The same `{ kind = ..., coeffs/points = ... }` shape can be written inline on a 
 | `apid` | integer 0–0x7FE | ✓ | Application process id (0x7FF is idle) |
 | `secondary_header` | string | | `"none"` (default), `"pus_tm_v2"` (PUS-C TM: 7 octets + time code) or `"custom"` (flag set; the header is described by the packet's own fields, which start right after the primary header) |
 | `service`, `subservice` | integer 0–255 | | PUS type/subtype; distinguishes packets sharing an APID |
+| `id` | inline table | | `{ field = "packet_id", value = 3 }`: distinguishes packets sharing an APID by the value of one of their own unsigned integer fields (a packet ID in the application data, as in F Prime). A match wins over a packet without `id` |
 | `rate_hz` | number | | Nominal rate |
 | `length_bytes` | integer | | Application-data length in octets (after the secondary header, before the CRC). Enables `LEN_MISMATCH` |
 | `crc` | boolean | | Last two octets are a CRC-16-CCITT packet error control |
@@ -70,6 +71,7 @@ The same `{ kind = ..., coeffs/points = ... }` shape can be written inline on a 
 | `apid` | ✓ | Destination APID |
 | `service`, `subservice` | | PUS type/subtype |
 | `secondary_header` | | `"pus_tc_v2"` (default, 5 octets), `"none"` or `"custom"` |
+| `id` | | `{ field = "opcode", value = 512 }`: as for packets, naming one of the command's own arguments |
 | `description` | | Free text |
 
 `[[command.arg]]` takes the same keys as a field except `limits`, plus `range = [min, max]` (engineering) and `default` (engineering).
@@ -110,6 +112,7 @@ Run `flightzen rules` for the list. Codes are stable.
 | FZ013 | Packet with no fields |
 | FZ014 | TM frame layout inconsistent |
 | FZ015 | Named calibration never used |
+| FZ016 | `id` does not name an unsigned integer field or argument, or its value does not fit |
 
 ## Versioning: `flightzen diff`
 

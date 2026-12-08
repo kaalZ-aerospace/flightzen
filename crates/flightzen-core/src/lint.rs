@@ -83,7 +83,51 @@ pub const RULES: &[(&str, &str)] = &[
     ("FZ013", "packet or command has no fields / arguments"),
     ("FZ014", "TM frame layout inconsistent"),
     ("FZ015", "named calibration is never used"),
+    (
+        "FZ016",
+        "id does not name an unsigned integer field / argument, or its value does not fit",
+    ),
 ];
+
+/// FZ016: `id` must name an unsigned integer field/argument of the same
+/// definition, wide enough (at most 64 bits) to hold the value.
+fn check_id<'a>(
+    cx: &mut Ctx<'_>,
+    path: &str,
+    id: &IdMatch,
+    mut items: impl Iterator<Item = (&'a str, DataType)>,
+) {
+    match items.find(|(n, _)| *n == id.field) {
+        None => cx.error(
+            "FZ016",
+            path,
+            format!("id names `{}`, which is not defined here", id.field),
+        ),
+        Some((_, DataType::Uint(bits))) => {
+            if bits < 64 && id.value >> bits != 0 {
+                cx.error(
+                    "FZ016",
+                    path,
+                    format!(
+                        "id value {} does not fit in u{bits} `{}`",
+                        id.value, id.field
+                    ),
+                );
+            }
+        }
+        Some((_, ty)) => cx.error(
+            "FZ016",
+            path,
+            format!(
+                "id field `{}` is {ty}; it must be an unsigned integer",
+                id.field
+            ),
+        ),
+    }
+}
+
+/// What tells definitions apart: APID, service, subservice and `id` value.
+type IdentityKey = (u16, Option<u8>, Option<u8>, Option<u64>);
 
 struct Ctx<'a> {
     d: &'a Dictionary,
@@ -416,7 +460,7 @@ fn overlap_checks<'a>(
 fn packets(cx: &mut Ctx<'_>) {
     let d = cx.d;
     let mut names = BTreeMap::new();
-    let mut keys: BTreeMap<(u16, Option<u8>, Option<u8>), &str> = BTreeMap::new();
+    let mut keys: BTreeMap<IdentityKey, &str> = BTreeMap::new();
     for p in &d.packets {
         let path = format!("packet[{}]", p.name);
         if names.insert(p.name.as_str(), ()).is_some() {
@@ -433,7 +477,20 @@ fn packets(cx: &mut Ctx<'_>) {
                 "APID 0x7FF is reserved for idle packets".into(),
             );
         }
-        let key = (p.apid, p.service, p.subservice);
+        if let Some(id) = &p.id {
+            check_id(
+                cx,
+                &path,
+                id,
+                p.fields.iter().map(|f| (f.name.as_str(), f.ty)),
+            );
+        }
+        let key = (
+            p.apid,
+            p.service,
+            p.subservice,
+            p.id.as_ref().map(|i| i.value),
+        );
         if let Some(other) = keys.insert(key, &p.name) {
             cx.error(
                 "FZ002",
@@ -594,7 +651,7 @@ fn packets(cx: &mut Ctx<'_>) {
 fn commands(cx: &mut Ctx<'_>) {
     let d = cx.d;
     let mut names = BTreeMap::new();
-    let mut keys: BTreeMap<(u16, Option<u8>, Option<u8>), &str> = BTreeMap::new();
+    let mut keys: BTreeMap<IdentityKey, &str> = BTreeMap::new();
     for c in &d.commands {
         let path = format!("command[{}]", c.name);
         if names.insert(c.name.as_str(), ()).is_some() {
@@ -611,7 +668,21 @@ fn commands(cx: &mut Ctx<'_>) {
                 "APID 0x7FF is reserved for idle packets".into(),
             );
         }
-        if let Some(other) = keys.insert((c.apid, c.service, c.subservice), &c.name) {
+        if let Some(id) = &c.id {
+            check_id(
+                cx,
+                &path,
+                id,
+                c.args.iter().map(|a| (a.name.as_str(), a.ty)),
+            );
+        }
+        let key = (
+            c.apid,
+            c.service,
+            c.subservice,
+            c.id.as_ref().map(|i| i.value),
+        );
+        if let Some(other) = keys.insert(key, &c.name) {
             cx.error(
                 "FZ002",
                 &path,
@@ -743,6 +814,51 @@ subservice = 25
 "
         );
         assert_eq!(codes(&src), []);
+    }
+
+    #[test]
+    fn id_tells_packets_apart_and_is_checked() {
+        let pkt = |name: &str, id: &str, field: &str, ty: &str| {
+            alloc::format!(
+                "
+[[packet]]
+name = \"{name}\"
+apid = 0x20
+id = {id}
+  [[packet.field]]
+  name = \"{field}\"
+  offset_bits = 0
+  type = \"{ty}\"
+"
+            )
+        };
+        let ok = alloc::format!(
+            "{HEAD}{}{}",
+            pkt("P1", "{ field = \"pid\", value = 1 }", "pid", "u16"),
+            pkt("P2", "{ field = \"pid\", value = 2 }", "pid", "u16"),
+        );
+        let got = codes(&ok);
+        assert!(
+            !got.iter().any(|(c, _, _)| *c == "FZ002" || *c == "FZ016"),
+            "{got:?}"
+        );
+        let bad = alloc::format!(
+            "{HEAD}{}{}{}{}",
+            pkt("A", "{ field = \"pid\", value = 1 }", "pid", "u16"),
+            pkt("B", "{ field = \"pid\", value = 1 }", "pid", "u16"),
+            pkt("C", "{ field = \"nope\", value = 3 }", "pid", "u16"),
+            pkt("D", "{ field = \"pid\", value = 300 }", "pid", "u8"),
+        );
+        let got = codes(&bad);
+        let has = |c: &str, p: &str| got.iter().any(|(code, _, path)| *code == c && path == p);
+        assert!(has("FZ002", "packet[B]"), "{got:?}");
+        assert!(has("FZ016", "packet[C]"), "{got:?}");
+        assert!(has("FZ016", "packet[D]"), "{got:?}");
+        let float = alloc::format!(
+            "{HEAD}{}",
+            pkt("E", "{ field = \"pid\", value = 1 }", "pid", "f32")
+        );
+        assert!(codes(&float).iter().any(|(c, _, _)| *c == "FZ016"));
     }
 
     #[test]

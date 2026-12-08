@@ -29,7 +29,7 @@ CI runs all three on Linux, macOS and Windows. It also builds `flightzen-core` f
 
 ## Adding a lint rule
 
-Lint codes `FZ001` to `FZ015` are stable: never renumber or reuse a code.
+Lint codes `FZ001` to `FZ016` are stable: never renumber or reuse a code.
 
 1. Take the next free code (`FZ016`, …).
 2. Add it to `RULES` in [crates/flightzen-core/src/lint.rs](crates/flightzen-core/src/lint.rs) with a one-line description. `flightzen rules` prints this list.

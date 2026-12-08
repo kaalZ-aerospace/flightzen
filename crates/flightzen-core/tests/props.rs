@@ -345,6 +345,12 @@ fn field() -> impl Strategy<Value = Field> {
         )
 }
 
+fn id_match() -> impl Strategy<Value = Option<IdMatch>> {
+    proptest::option::of(
+        (name(), 0u64..=i64::MAX as u64).prop_map(|(field, value)| IdMatch { field, value }),
+    )
+}
+
 fn sec_hdr() -> impl Strategy<Value = SecondaryHeader> {
     prop_oneof![
         Just(SecondaryHeader::None),
@@ -366,6 +372,7 @@ fn packet() -> impl Strategy<Value = Packet> {
         any::<bool>(),
         proptest::option::of(text()),
         proptest::collection::vec(field(), 0..4),
+        id_match(),
     )
         .prop_map(
             |(
@@ -379,12 +386,14 @@ fn packet() -> impl Strategy<Value = Packet> {
                 crc,
                 description,
                 fields,
+                id,
             )| Packet {
                 name,
                 apid,
                 secondary_header,
                 service,
                 subservice,
+                id,
                 rate_hz,
                 length_bytes,
                 crc,
@@ -441,14 +450,16 @@ fn command() -> impl Strategy<Value = Command> {
         sec_hdr(),
         proptest::option::of(text()),
         proptest::collection::vec(argument(), 0..3),
+        id_match(),
     )
         .prop_map(
-            |(name, apid, service, subservice, secondary_header, description, args)| Command {
+            |(name, apid, service, subservice, secondary_header, description, args, id)| Command {
                 name,
                 apid,
                 service,
                 subservice,
                 secondary_header,
+                id,
                 description,
                 args,
             },

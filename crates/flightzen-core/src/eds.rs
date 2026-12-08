@@ -761,6 +761,7 @@ pub fn import(sources: &[Source<'_>], opts: EdsOptions) -> Result<Imported, EdsE
                         secondary_header: SecondaryHeader::Custom,
                         service: None,
                         subservice: None,
+                        id: None,
                         rate_hz: None,
                         length_bytes: None,
                         crc: false,

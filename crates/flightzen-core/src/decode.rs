@@ -135,17 +135,21 @@ pub struct Decoder<'d> {
     pub keep_idle: bool,
 }
 
-/// Picks the definition for an APID: an exact PUS service/subservice match
-/// wins over a definition that declares neither.
+/// Picks the definition for an APID: an `id` match or an exact PUS
+/// service/subservice match wins over a definition that declares neither.
+/// `id` is `Some(matched)` for definitions that declare one.
 fn select<'d, T>(
-    items: impl Iterator<Item = (&'d T, u16, Option<u8>, Option<u8>)>,
+    items: impl Iterator<Item = (&'d T, u16, Option<u8>, Option<u8>, Option<bool>)>,
     apid: u16,
     pus: Option<PusInfo>,
 ) -> Option<&'d T> {
     let mut fallback = None;
-    for (item, a, s, ss) in items {
-        if a != apid {
+    for (item, a, s, ss, id) in items {
+        if a != apid || id == Some(false) {
             continue;
+        }
+        if id == Some(true) && s.is_none() && ss.is_none() {
+            return Some(item);
         }
         match (s, ss, pus) {
             (None, None, _) => fallback = fallback.or(Some(item)),
@@ -161,19 +165,63 @@ fn select<'d, T>(
     fallback
 }
 
-fn find_packet(dict: &Dictionary, apid: u16, pus: Option<PusInfo>) -> Option<&Packet> {
-    let it = dict
-        .packets
-        .iter()
-        .map(|p| (p, p.apid, p.service, p.subservice));
+/// Whether the packet data carries `id.value` in the named field, placed
+/// after the definition's secondary header.
+fn id_matches(
+    dict: &Dictionary,
+    data: &[u8],
+    sh: SecondaryHeader,
+    id: &IdMatch,
+    place: Option<(u32, DataType, Option<Endianness>)>,
+) -> bool {
+    let Some((offset_bits, ty, endianness)) = place else {
+        return false;
+    };
+    let base = sh.len(dict.mission.time_code.as_ref()) as u64 * 8;
+    let endian = endianness.unwrap_or(dict.mission.endianness);
+    matches!(
+        bits::read(data, base + offset_bits as u64, ty, endian),
+        Ok(Raw::Uint(v)) if v == id.value
+    )
+}
+
+fn find_packet<'d>(
+    dict: &'d Dictionary,
+    apid: u16,
+    pus: Option<PusInfo>,
+    data: &[u8],
+) -> Option<&'d Packet> {
+    let it = dict.packets.iter().map(|p| {
+        let id = p.id.as_ref().map(|id| {
+            let place = p
+                .fields
+                .iter()
+                .find(|f| f.name == id.field)
+                .map(|f| (f.offset_bits, f.ty, f.endianness));
+            id_matches(dict, data, p.secondary_header, id, place)
+        });
+        (p, p.apid, p.service, p.subservice, id)
+    });
     select(it, apid, pus)
 }
 
-fn find_command(dict: &Dictionary, apid: u16, pus: Option<PusInfo>) -> Option<&Command> {
-    let it = dict
-        .commands
-        .iter()
-        .map(|c| (c, c.apid, c.service, c.subservice));
+fn find_command<'d>(
+    dict: &'d Dictionary,
+    apid: u16,
+    pus: Option<PusInfo>,
+    data: &[u8],
+) -> Option<&'d Command> {
+    let it = dict.commands.iter().map(|c| {
+        let id = c.id.as_ref().map(|id| {
+            let place = c
+                .args
+                .iter()
+                .find(|a| a.name == id.field)
+                .map(|a| (a.offset_bits, a.ty, a.endianness));
+            id_matches(dict, data, c.secondary_header, id, place)
+        });
+        (c, c.apid, c.service, c.subservice, id)
+    });
     select(it, apid, pus)
 }
 
@@ -283,7 +331,7 @@ impl<'d> Decoder<'d> {
         };
 
         let (sh, crc, length_bytes, def) = if h.is_telecommand {
-            match find_command(dict, h.apid, peek_pus) {
+            match find_command(dict, h.apid, peek_pus, p.data) {
                 Some(c) => (
                     c.secondary_header,
                     false,
@@ -293,7 +341,7 @@ impl<'d> Decoder<'d> {
                 None => (SecondaryHeader::None, false, None, None),
             }
         } else {
-            match find_packet(dict, h.apid, peek_pus) {
+            match find_packet(dict, h.apid, peek_pus, p.data) {
                 Some(pk) => (
                     pk.secondary_header,
                     pk.crc,

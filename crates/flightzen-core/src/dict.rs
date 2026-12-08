@@ -344,6 +344,7 @@ const PACKET_KEYS: &[&str] = &[
     "secondary_header",
     "service",
     "subservice",
+    "id",
     "rate_hz",
     "length_bytes",
     "crc",
@@ -362,12 +363,14 @@ const FIELD_KEYS: &[&str] = &[
     "description",
 ];
 const LIMIT_KEYS: &[&str] = &["warn", "alarm"];
+const ID_KEYS: &[&str] = &["field", "value"];
 const COMMAND_KEYS: &[&str] = &[
     "name",
     "apid",
     "service",
     "subservice",
     "secondary_header",
+    "id",
     "description",
     "arg",
 ];
@@ -485,6 +488,15 @@ fn limits(v: Option<&Value>, path: String) -> R<Option<Limits>> {
     Ok(Some(Limits { warn, alarm }))
 }
 
+fn id_match(v: Option<&Value>, path: String) -> R<Option<IdMatch>> {
+    let Some(v) = v else { return Ok(None) };
+    let o = Obj::new(v, path, ID_KEYS)?;
+    Ok(Some(IdMatch {
+        field: o.req_str("field")?,
+        value: o.req_int("value", 0, i64::MAX)? as u64,
+    }))
+}
+
 fn field(v: &Value, path: String) -> R<Field> {
     let o = Obj::new(v, path, FIELD_KEYS)?;
     Ok(Field {
@@ -529,6 +541,7 @@ fn packet(v: &Value, i: usize) -> R<Packet> {
         )?,
         service: o.int("service", 0, 255)?.map(|v| v as u8),
         subservice: o.int("subservice", 0, 255)?.map(|v| v as u8),
+        id: id_match(o.get("id"), o.sub("id"))?,
         rate_hz: o.float("rate_hz")?,
         length_bytes: o.int("length_bytes", 0, 65_536)?.map(|v| v as u32),
         crc: o.bool_("crc")?.unwrap_or(false),
@@ -585,6 +598,7 @@ fn command(v: &Value, i: usize) -> R<Command> {
             SecondaryHeader::PusTcV2,
             &o.sub("secondary_header"),
         )?,
+        id: id_match(o.get("id"), o.sub("id"))?,
         description: o.str_("description")?,
         args,
     })
@@ -686,6 +700,18 @@ impl W {
             self.s(k, v);
         }
     }
+    fn id(&mut self, id: &Option<IdMatch>) {
+        if let Some(id) = id {
+            self.kv(
+                "id",
+                format!(
+                    "{{ field = {}, value = {} }}",
+                    toml::quote(&id.field),
+                    id.value
+                ),
+            );
+        }
+    }
     fn cal(&mut self, c: &Option<CalibrationRef>) {
         match c {
             None => {}
@@ -778,6 +804,7 @@ pub fn to_string(d: &Dictionary) -> String {
         if let Some(s) = p.subservice {
             w.kv("subservice", s);
         }
+        w.id(&p.id);
         if let Some(r) = p.rate_hz {
             w.kv("rate_hz", toml::float(r));
         }
@@ -825,6 +852,7 @@ pub fn to_string(d: &Dictionary) -> String {
         if c.secondary_header != SecondaryHeader::PusTcV2 {
             w.s("secondary_header", c.secondary_header.as_str());
         }
+        w.id(&c.id);
         if let Some(s) = c.service {
             w.kv("service", s);
         }
