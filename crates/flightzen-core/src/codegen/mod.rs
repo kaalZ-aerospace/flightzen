@@ -1,0 +1,174 @@
+//! Code and dictionary generation (`flightzen gen`).
+//!
+//! | Target | Output |
+//! |---|---|
+//! | [`c`] | One C99 header: APID and enum constants, a struct per packet and command, portable `decode` / `encode` functions (shifts and masks, no struct overlays, so any compiler and host byte order), and calibration functions |
+//! | [`python`] | One Python 3.8+ module, standard library only: a dataclass per packet and command with `decode`, `encode`, `eng` and `states` |
+//! | [`xtce`] | An XTCE 1.2 `SpaceSystem`: CCSDS and PUS header containers, a container per packet and a meta-command per command, with types, units, calibrators and alarms |
+//!
+//! Generated code works on application data: the octets after the primary
+//! and secondary headers, which is where `offset_bits` counts from. It
+//! applies calibrations with the same operations, in the same order, as the
+//! FlightZen decoder, so results are bit-identical (C compilers must not
+//! fuse multiply-adds: build with `-ffp-contract=off`).
+
+pub mod c;
+pub mod python;
+pub mod xtce;
+
+use crate::model::*;
+use alloc::collections::BTreeSet;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+/// One field or argument, uniformly.
+pub(crate) struct Item<'d> {
+    pub name: &'d str,
+    pub offset_bits: u32,
+    pub ty: DataType,
+    pub endianness: Endianness,
+    pub calibration: Option<&'d Calibration>,
+    pub calibration_name: Option<&'d str>,
+    pub unit: Option<&'d str>,
+    pub enumeration: &'d [EnumEntry],
+    pub limits: Option<Limits>,
+    pub range: Option<[f64; 2]>,
+    pub default: Option<f64>,
+    pub description: Option<&'d str>,
+}
+
+/// One packet or command, uniformly.
+pub(crate) struct Def<'d> {
+    pub name: &'d str,
+    pub command: bool,
+    pub apid: u16,
+    pub service: Option<u8>,
+    pub subservice: Option<u8>,
+    pub secondary_header: SecondaryHeader,
+    pub id: Option<&'d IdMatch>,
+    pub description: Option<&'d str>,
+    pub items: Vec<Item<'d>>,
+}
+
+impl Def<'_> {
+    /// Application-data octets the items span.
+    pub fn data_bytes(&self) -> u32 {
+        self.items
+            .iter()
+            .map(|i| i.offset_bits + i.ty.bits())
+            .max()
+            .unwrap_or(0)
+            .div_ceil(8)
+    }
+}
+
+fn cal_name(c: &Option<CalibrationRef>) -> Option<&str> {
+    match c {
+        Some(CalibrationRef::Named(n)) => Some(n),
+        _ => None,
+    }
+}
+
+pub(crate) fn defs(d: &Dictionary) -> Vec<Def<'_>> {
+    let mut out = Vec::new();
+    for p in &d.packets {
+        out.push(Def {
+            name: &p.name,
+            command: false,
+            apid: p.apid,
+            service: p.service,
+            subservice: p.subservice,
+            secondary_header: p.secondary_header,
+            id: p.id.as_ref(),
+            description: p.description.as_deref(),
+            items: p
+                .fields
+                .iter()
+                .map(|f| Item {
+                    name: &f.name,
+                    offset_bits: f.offset_bits,
+                    ty: f.ty,
+                    endianness: f.endianness.unwrap_or(d.mission.endianness),
+                    calibration: f.calibration.as_ref().and_then(|c| d.resolve(c)),
+                    calibration_name: cal_name(&f.calibration),
+                    unit: f.unit.as_deref(),
+                    enumeration: &f.enumeration,
+                    limits: f.limits,
+                    range: None,
+                    default: None,
+                    description: f.description.as_deref(),
+                })
+                .collect(),
+        });
+    }
+    for c in &d.commands {
+        out.push(Def {
+            name: &c.name,
+            command: true,
+            apid: c.apid,
+            service: c.service,
+            subservice: c.subservice,
+            secondary_header: c.secondary_header,
+            id: c.id.as_ref(),
+            description: c.description.as_deref(),
+            items: c
+                .args
+                .iter()
+                .map(|a| Item {
+                    name: &a.name,
+                    offset_bits: a.offset_bits,
+                    ty: a.ty,
+                    endianness: a.endianness.unwrap_or(d.mission.endianness),
+                    calibration: a.calibration.as_ref().and_then(|c| d.resolve(c)),
+                    calibration_name: cal_name(&a.calibration),
+                    unit: a.unit.as_deref(),
+                    enumeration: &a.enumeration,
+                    limits: None,
+                    range: a.range,
+                    default: a.default,
+                    description: a.description.as_deref(),
+                })
+                .collect(),
+        });
+    }
+    out
+}
+
+/// `s` as an identifier: ASCII letters, digits and `_`, not starting with a
+/// digit, not in `reserved`, and not already in `taken` (then `_2`, `_3` …).
+pub(crate) fn ident(s: &str, reserved: &[&str], taken: &mut BTreeSet<String>) -> String {
+    let mut id: String = s
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    if id.is_empty() || id.starts_with(|c: char| c.is_ascii_digit()) {
+        id.insert(0, '_');
+    }
+    if reserved.contains(&id.as_str()) {
+        id.push('_');
+    }
+    let mut out = id.clone();
+    let mut n = 2;
+    while taken.contains(&out) {
+        out = format!("{id}_{n}");
+        n += 1;
+    }
+    taken.insert(out.clone());
+    out
+}
+
+/// Shortest round-trip decimal form, valid in C, Python and XML.
+pub(crate) fn num(f: f64) -> String {
+    if f.is_finite() {
+        format!("{f:?}")
+    } else {
+        // Not expected in a linted dictionary; keep output valid.
+        "0.0".to_string()
+    }
+}
+
+/// Text safe inside a C or Python comment line.
+pub(crate) fn comment(s: &str) -> String {
+    s.replace("*/", "* /").replace(['\n', '\r'], " ")
+}

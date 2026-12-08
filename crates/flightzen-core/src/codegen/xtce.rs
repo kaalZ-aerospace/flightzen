@@ -1,0 +1,655 @@
+//! XTCE 1.2 export. See the [module docs](super).
+//!
+//! Layout: an abstract `CCSDSPacket` container holds the primary header;
+//! `PusTmHeader` (PUS-C TM, with the mission's onboard time code) extends it
+//! for `pus_tm_v2` packets. Each packet is a container restricted by APID
+//! (and service, subservice and `id` when set), with entries placed by
+//! `previousEntry` offsets, so the layout does not depend on how a reader
+//! interprets `containerStart`. Commands extend an abstract `CCSDSCommand`
+//! (or `PusTcCommand`) with the APID and PUS ids as argument assignments.
+//!
+//! XTCE names may not contain `.`, `/`, `:`, `[`, `]` or spaces; such
+//! characters become `_`. Parameter names shared by several packets get the
+//! packet name as a prefix. Argument names are scoped to their command and
+//! kept as written; their types get the command name as a prefix when shared.
+
+use super::{defs, num, Def, Item};
+use crate::model::*;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::fmt::Write;
+
+fn esc(s: &str) -> String {
+    let mut o = String::new();
+    for c in s.chars() {
+        match c {
+            '&' => o.push_str("&amp;"),
+            '<' => o.push_str("&lt;"),
+            '>' => o.push_str("&gt;"),
+            '"' => o.push_str("&quot;"),
+            '\n' => o.push_str("&#10;"),
+            c if (c as u32) < 0x20 && c != '\t' => o.push(' '),
+            c => o.push(c),
+        }
+    }
+    o
+}
+
+/// A valid XTCE name.
+fn xname(s: &str) -> String {
+    let n: String = s
+        .chars()
+        .map(|c| {
+            if matches!(c, '.' | '/' | ':' | '[' | ']' | ' ') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if n.is_empty() {
+        "_".into()
+    } else {
+        n
+    }
+}
+
+struct Header {
+    name: &'static str,
+    bits: u8,
+}
+
+const PRIMARY: &[Header] = &[
+    Header {
+        name: "ccsds_version",
+        bits: 3,
+    },
+    Header {
+        name: "ccsds_type",
+        bits: 1,
+    },
+    Header {
+        name: "ccsds_sec_hdr_flag",
+        bits: 1,
+    },
+    Header {
+        name: "ccsds_apid",
+        bits: 11,
+    },
+    Header {
+        name: "ccsds_seq_flags",
+        bits: 2,
+    },
+    Header {
+        name: "ccsds_seq_count",
+        bits: 14,
+    },
+    Header {
+        name: "ccsds_length",
+        bits: 16,
+    },
+];
+
+fn pus_tm(tc: Option<&TimeCode>) -> Vec<(String, u8)> {
+    let mut v: Vec<(String, u8)> = [
+        ("pus_version_time_status", 8u8),
+        ("pus_service", 8),
+        ("pus_subservice", 8),
+        ("pus_msg_counter", 16),
+        ("pus_destination", 16),
+    ]
+    .iter()
+    .map(|(n, b)| (n.to_string(), *b))
+    .collect();
+    match tc {
+        Some(TimeCode::Cuc {
+            coarse_octets,
+            fine_octets,
+            ..
+        }) => {
+            v.push(("obt_coarse".into(), coarse_octets * 8));
+            if *fine_octets > 0 {
+                v.push(("obt_fine".into(), fine_octets * 8));
+            }
+        }
+        Some(TimeCode::Cds {
+            day_octets,
+            submillis_octets,
+            ..
+        }) => {
+            v.push(("obt_day".into(), day_octets * 8));
+            v.push(("obt_ms_of_day".into(), 32));
+            if *submillis_octets > 0 {
+                v.push(("obt_submillis".into(), submillis_octets * 8));
+            }
+        }
+        None => {}
+    }
+    v
+}
+
+const PUS_TC: &[Header] = &[
+    Header {
+        name: "pus_ack_version",
+        bits: 8,
+    },
+    Header {
+        name: "pus_service",
+        bits: 8,
+    },
+    Header {
+        name: "pus_subservice",
+        bits: 8,
+    },
+    Header {
+        name: "pus_source_id",
+        bits: 16,
+    },
+];
+
+/// The data-type body (encoding, calibrator, units) shared by parameter and
+/// argument types. Returns (XTCE kind, inner XML, extra attributes).
+fn type_xml(it: &Item<'_>) -> (&'static str, String, String) {
+    let mut inner = String::new();
+    if let Some(u) = it.unit {
+        let _ = write!(
+            inner,
+            "<xtce:UnitSet><xtce:Unit>{}</xtce:Unit></xtce:UnitSet>",
+            esc(u)
+        );
+    }
+    let order = if it.endianness == Endianness::Little && it.ty.bits() > 8 {
+        " byteOrder=\"leastSignificantByteFirst\""
+    } else {
+        ""
+    };
+    let cal = it.calibration.map(|c| match c {
+        Calibration::Poly { coeffs } => {
+            let terms: String = coeffs
+                .iter()
+                .enumerate()
+                .filter(|(_, k)| **k != 0.0)
+                .map(|(e, k)| format!("<xtce:Term coefficient=\"{}\" exponent=\"{e}\"/>", num(*k)))
+                .collect();
+            let terms = if terms.is_empty() {
+                "<xtce:Term coefficient=\"0.0\" exponent=\"0\"/>".into()
+            } else {
+                terms
+            };
+            format!("<xtce:DefaultCalibrator><xtce:PolynomialCalibrator>{terms}</xtce:PolynomialCalibrator></xtce:DefaultCalibrator>")
+        }
+        Calibration::Table { points } => {
+            let pts: String = points
+                .iter()
+                .map(|[r, c]| format!("<xtce:SplinePoint raw=\"{}\" calibrated=\"{}\"/>", num(*r), num(*c)))
+                .collect();
+            format!("<xtce:DefaultCalibrator><xtce:SplineCalibrator order=\"1\">{pts}</xtce:SplineCalibrator></xtce:DefaultCalibrator>")
+        }
+    });
+    let bits = it.ty.bits();
+    let int_enc = |signed: bool, cal: &str| {
+        format!(
+            "<xtce:IntegerDataEncoding sizeInBits=\"{bits}\" encoding=\"{}\"{order}>{cal}</xtce:IntegerDataEncoding>",
+            if signed { "twosComplement" } else { "unsigned" }
+        )
+    };
+    let signed = matches!(it.ty, DataType::Int(_));
+    match it.ty {
+        DataType::F32 | DataType::F64 => {
+            let _ = write!(
+                inner,
+                "<xtce:FloatDataEncoding sizeInBits=\"{bits}\"{order}>{}</xtce:FloatDataEncoding>",
+                cal.unwrap_or_default()
+            );
+            (
+                "Float",
+                inner,
+                format!(" sizeInBits=\"{}\"", if bits == 32 { 32 } else { 64 }),
+            )
+        }
+        _ if !it.enumeration.is_empty() && cal.is_none() => {
+            inner.push_str(&int_enc(signed, ""));
+            inner.push_str("<xtce:EnumerationList>");
+            for e in it.enumeration {
+                let _ = write!(
+                    inner,
+                    "<xtce:Enumeration value=\"{}\" label=\"{}\"/>",
+                    e.raw,
+                    esc(&e.label)
+                );
+            }
+            inner.push_str("</xtce:EnumerationList>");
+            ("Enumerated", inner, String::new())
+        }
+        _ => match cal {
+            Some(c) => {
+                inner.push_str(&int_enc(signed, &c));
+                ("Float", inner, " sizeInBits=\"64\"".into())
+            }
+            None => {
+                inner.push_str(&int_enc(signed, ""));
+                (
+                    "Integer",
+                    inner,
+                    format!(
+                        " signed=\"{signed}\" sizeInBits=\"{}\"",
+                        bits.max(8).next_power_of_two().min(64)
+                    ),
+                )
+            }
+        },
+    }
+}
+
+fn alarm_xml(l: &Limits) -> String {
+    let mut s = String::from("<xtce:DefaultAlarm><xtce:StaticAlarmRanges>");
+    if let Some([a, b]) = l.warn {
+        let _ = write!(
+            s,
+            "<xtce:WarningRange minInclusive=\"{}\" maxInclusive=\"{}\"/>",
+            num(a),
+            num(b)
+        );
+    }
+    if let Some([a, b]) = l.alarm {
+        let _ = write!(
+            s,
+            "<xtce:CriticalRange minInclusive=\"{}\" maxInclusive=\"{}\"/>",
+            num(a),
+            num(b)
+        );
+    }
+    s.push_str("</xtce:StaticAlarmRanges></xtce:DefaultAlarm>");
+    s
+}
+
+fn int_type(name: &str, bits: u8, arg: bool) -> String {
+    let k = if arg { "Argument" } else { "Parameter" };
+    format!(
+        "      <xtce:Integer{k}Type name=\"{name}\" signed=\"false\"><xtce:IntegerDataEncoding sizeInBits=\"{bits}\"/></xtce:Integer{k}Type>\n"
+    )
+}
+
+/// Unique XTCE names for every item, keyed by (definition index, item index).
+fn item_names(ds: &[Def<'_>], reserved: &BTreeSet<String>) -> BTreeMap<(usize, usize), String> {
+    let mut count: BTreeMap<String, usize> = BTreeMap::new();
+    for d in ds {
+        for it in &d.items {
+            *count.entry(xname(it.name)).or_default() += 1;
+        }
+    }
+    let mut taken = reserved.clone();
+    let mut out = BTreeMap::new();
+    for (di, d) in ds.iter().enumerate() {
+        for (ii, it) in d.items.iter().enumerate() {
+            let base = xname(it.name);
+            let mut n = if count[&base] > 1 || reserved.contains(&base) {
+                format!("{}_{base}", xname(d.name))
+            } else {
+                base
+            };
+            let stem = n.clone();
+            let mut k = 2;
+            while taken.contains(&n) {
+                n = format!("{stem}_{k}");
+                k += 1;
+            }
+            taken.insert(n.clone());
+            out.insert((di, ii), n);
+        }
+    }
+    out
+}
+
+/// The XTCE document for a dictionary.
+pub fn generate(d: &Dictionary) -> String {
+    let all = defs(d);
+    let tm: Vec<&Def<'_>> = all.iter().filter(|x| !x.command).collect();
+    let tc: Vec<&Def<'_>> = all.iter().filter(|x| x.command).collect();
+    let tm_owned: Vec<Def<'_>> = defs(d).into_iter().filter(|x| !x.command).collect();
+    let tc_owned: Vec<Def<'_>> = defs(d).into_iter().filter(|x| x.command).collect();
+    let pus = pus_tm(d.mission.time_code.as_ref());
+    let mut reserved: BTreeSet<String> = PRIMARY.iter().map(|h| h.name.to_string()).collect();
+    reserved.extend(pus.iter().map(|(n, _)| n.clone()));
+    let pnames = item_names(&tm_owned, &reserved);
+    let mut creserved: BTreeSet<String> = PRIMARY.iter().map(|h| h.name.to_string()).collect();
+    creserved.extend(PUS_TC.iter().map(|h| h.name.to_string()));
+    let anames = item_names(&tc_owned, &creserved);
+
+    let mut o = String::new();
+    let _ = writeln!(o, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
+    let _ = writeln!(
+        o,
+        "<!-- Generated by `flightzen gen` (XTCE target) from {} v{}. -->",
+        esc(&d.mission.name).replace("--", "- -"),
+        d.mission.version
+    );
+    let sys = xname(&d.mission.name);
+    let _ = writeln!(
+        o,
+        "<xtce:SpaceSystem xmlns:xtce=\"http://www.omg.org/spec/XTCE/20180204\" name=\"{}\">",
+        esc(&sys)
+    );
+    let _ = writeln!(
+        o,
+        "  <xtce:Header version=\"{}\" validationStatus=\"Working\"/>",
+        d.mission.version
+    );
+    if let Some(desc) = &d.mission.description {
+        let _ = writeln!(
+            o,
+            "  <xtce:LongDescription>{}</xtce:LongDescription>",
+            esc(desc)
+        );
+    }
+
+    // ---- Telemetry
+    o.push_str("  <xtce:TelemetryMetaData>\n    <xtce:ParameterTypeSet>\n");
+    let mut hdr_bits: BTreeSet<u8> = PRIMARY.iter().map(|h| h.bits).collect();
+    if tm
+        .iter()
+        .any(|p| p.secondary_header == SecondaryHeader::PusTmV2)
+    {
+        hdr_bits.extend(pus.iter().map(|(_, b)| *b));
+    }
+    for b in &hdr_bits {
+        o.push_str(&int_type(&format!("fz_U{b}"), *b, false));
+    }
+    for (di, p) in tm.iter().enumerate() {
+        for (ii, it) in p.items.iter().enumerate() {
+            let n = &pnames[&(di, ii)];
+            let (kind, inner, attrs) = type_xml(it);
+            let alarm = it.limits.as_ref().map(alarm_xml).unwrap_or_default();
+            let _ = writeln!(
+                o,
+                "      <xtce:{kind}ParameterType name=\"{}_T\"{attrs}>{inner}{alarm}</xtce:{kind}ParameterType>",
+                esc(n)
+            );
+        }
+    }
+    o.push_str("    </xtce:ParameterTypeSet>\n    <xtce:ParameterSet>\n");
+    for h in PRIMARY {
+        let _ = writeln!(
+            o,
+            "      <xtce:Parameter name=\"{}\" parameterTypeRef=\"fz_U{}\"/>",
+            h.name, h.bits
+        );
+    }
+    if hdr_bits.len() > PRIMARY.len()
+        || tm
+            .iter()
+            .any(|p| p.secondary_header == SecondaryHeader::PusTmV2)
+    {
+        for (n, b) in &pus {
+            let _ = writeln!(
+                o,
+                "      <xtce:Parameter name=\"{n}\" parameterTypeRef=\"fz_U{b}\"/>"
+            );
+        }
+    }
+    for (di, p) in tm.iter().enumerate() {
+        for (ii, it) in p.items.iter().enumerate() {
+            let n = esc(&pnames[&(di, ii)]);
+            let desc = it
+                .description
+                .map(|s| format!(" shortDescription=\"{}\"", esc(s)))
+                .unwrap_or_default();
+            let _ = writeln!(
+                o,
+                "      <xtce:Parameter name=\"{n}\" parameterTypeRef=\"{n}_T\"{desc}/>"
+            );
+        }
+    }
+    o.push_str("    </xtce:ParameterSet>\n    <xtce:ContainerSet>\n");
+    o.push_str("      <xtce:SequenceContainer name=\"CCSDSPacket\" abstract=\"true\">\n        <xtce:EntryList>\n");
+    for h in PRIMARY {
+        let _ = writeln!(
+            o,
+            "          <xtce:ParameterRefEntry parameterRef=\"{}\"/>",
+            h.name
+        );
+    }
+    o.push_str("        </xtce:EntryList>\n      </xtce:SequenceContainer>\n");
+    let any_pus = tm
+        .iter()
+        .any(|p| p.secondary_header == SecondaryHeader::PusTmV2);
+    if any_pus {
+        o.push_str("      <xtce:SequenceContainer name=\"PusTmHeader\" abstract=\"true\">\n        <xtce:EntryList>\n");
+        for (n, _) in &pus {
+            let _ = writeln!(
+                o,
+                "          <xtce:ParameterRefEntry parameterRef=\"{n}\"/>"
+            );
+        }
+        o.push_str("        </xtce:EntryList>\n        <xtce:BaseContainer containerRef=\"CCSDSPacket\"/>\n      </xtce:SequenceContainer>\n");
+    }
+    let mut cnames = BTreeSet::new();
+    cnames.insert("CCSDSPacket".to_string());
+    cnames.insert("PusTmHeader".to_string());
+    for (di, p) in tm.iter().enumerate() {
+        let cname = unique(&xname(p.name), &mut cnames);
+        let _ = writeln!(o, "      <xtce:SequenceContainer name=\"{}\">", esc(&cname));
+        if let Some(desc) = p.description {
+            let _ = writeln!(
+                o,
+                "        <xtce:LongDescription>{}</xtce:LongDescription>",
+                esc(desc)
+            );
+        }
+        o.push_str("        <xtce:EntryList>\n");
+        let mut order: Vec<usize> = (0..p.items.len()).collect();
+        order.sort_by_key(|&i| (p.items[i].offset_bits, i));
+        let mut cursor = 0u32;
+        for i in order {
+            let it = &p.items[i];
+            let n = esc(&pnames[&(di, i)]);
+            let gap = i64::from(it.offset_bits) - i64::from(cursor);
+            if gap == 0 {
+                let _ = writeln!(
+                    o,
+                    "          <xtce:ParameterRefEntry parameterRef=\"{n}\"/>"
+                );
+            } else {
+                let _ = writeln!(
+                    o,
+                    "          <xtce:ParameterRefEntry parameterRef=\"{n}\"><xtce:LocationInContainerInBits referenceLocation=\"previousEntry\"><xtce:FixedValue>{gap}</xtce:FixedValue></xtce:LocationInContainerInBits></xtce:ParameterRefEntry>"
+                );
+            }
+            cursor = it.offset_bits + it.ty.bits();
+        }
+        o.push_str("        </xtce:EntryList>\n");
+        let base = if p.secondary_header == SecondaryHeader::PusTmV2 {
+            "PusTmHeader"
+        } else {
+            "CCSDSPacket"
+        };
+        let mut cmp = vec_cmp("ccsds_apid", u64::from(p.apid));
+        if p.secondary_header == SecondaryHeader::PusTmV2 {
+            if let Some(s) = p.service {
+                cmp.push(cmp_xml("pus_service", u64::from(s)));
+            }
+            if let Some(s) = p.subservice {
+                cmp.push(cmp_xml("pus_subservice", u64::from(s)));
+            }
+        }
+        if let Some(id) = p.id {
+            if let Some(ii) = p.items.iter().position(|it| it.name == id.field) {
+                cmp.push(cmp_xml(&pnames[&(di, ii)], id.value));
+            }
+        }
+        let _ = writeln!(
+            o,
+            "        <xtce:BaseContainer containerRef=\"{base}\">\n          <xtce:RestrictionCriteria>{}</xtce:RestrictionCriteria>\n        </xtce:BaseContainer>",
+            if cmp.len() == 1 { cmp.concat() } else { format!("<xtce:ComparisonList>{}</xtce:ComparisonList>", cmp.concat()) }
+        );
+        o.push_str("      </xtce:SequenceContainer>\n");
+    }
+    o.push_str("    </xtce:ContainerSet>\n  </xtce:TelemetryMetaData>\n");
+
+    // ---- Commands
+    if !tc.is_empty() {
+        o.push_str("  <xtce:CommandMetaData>\n    <xtce:ArgumentTypeSet>\n");
+        let mut abits: BTreeSet<u8> = PRIMARY.iter().map(|h| h.bits).collect();
+        abits.extend(PUS_TC.iter().map(|h| h.bits));
+        for b in &abits {
+            o.push_str(&int_type(&format!("fz_U{b}a"), *b, true));
+        }
+        for (di, c) in tc.iter().enumerate() {
+            for (ii, it) in c.items.iter().enumerate() {
+                let n = &anames[&(di, ii)];
+                let (kind, inner, attrs) = type_xml(it);
+                let range = it
+                    .range
+                    .map(|[a, b]| format!("<xtce:ValidRangeSet><xtce:ValidRange minInclusive=\"{}\" maxInclusive=\"{}\"/></xtce:ValidRangeSet>", num(a), num(b)))
+                    .unwrap_or_default();
+                let _ = writeln!(
+                    o,
+                    "      <xtce:{kind}ArgumentType name=\"{}_T\"{attrs}>{inner}{range}</xtce:{kind}ArgumentType>",
+                    esc(n)
+                );
+            }
+        }
+        o.push_str("    </xtce:ArgumentTypeSet>\n    <xtce:MetaCommandSet>\n");
+        for (abs, pus) in [("CCSDSCommand", false), ("PusTcCommand", true)] {
+            if !tc
+                .iter()
+                .any(|c| (c.secondary_header == SecondaryHeader::PusTcV2) == pus)
+            {
+                continue;
+            }
+            let _ = writeln!(o, "      <xtce:MetaCommand name=\"{abs}\" abstract=\"true\">\n        <xtce:ArgumentList>");
+            let hdr: Vec<&Header> = PRIMARY
+                .iter()
+                .chain(if pus { PUS_TC } else { &[] })
+                .collect();
+            for h in &hdr {
+                let _ = writeln!(
+                    o,
+                    "          <xtce:Argument name=\"{}\" argumentTypeRef=\"fz_U{}a\"/>",
+                    h.name, h.bits
+                );
+            }
+            let _ = writeln!(o, "        </xtce:ArgumentList>\n        <xtce:CommandContainer name=\"{abs}Container\">\n          <xtce:EntryList>");
+            for h in &hdr {
+                let _ = writeln!(
+                    o,
+                    "            <xtce:ArgumentRefEntry argumentRef=\"{}\"/>",
+                    h.name
+                );
+            }
+            o.push_str("          </xtce:EntryList>\n        </xtce:CommandContainer>\n      </xtce:MetaCommand>\n");
+        }
+        let mut mnames: BTreeSet<String> =
+            ["CCSDSCommand".to_string(), "PusTcCommand".to_string()].into();
+        for (di, c) in tc.iter().enumerate() {
+            let pus = c.secondary_header == SecondaryHeader::PusTcV2;
+            let name = unique(&xname(c.name), &mut mnames);
+            let _ = writeln!(o, "      <xtce:MetaCommand name=\"{}\">", esc(&name));
+            if let Some(desc) = c.description {
+                let _ = writeln!(
+                    o,
+                    "        <xtce:LongDescription>{}</xtce:LongDescription>",
+                    esc(desc)
+                );
+            }
+            let base = if pus { "PusTcCommand" } else { "CCSDSCommand" };
+            let mut asg = format!(
+                "<xtce:ArgumentAssignment argumentName=\"ccsds_apid\" argumentValue=\"{}\"/>",
+                c.apid
+            );
+            if pus {
+                if let Some(s) = c.service {
+                    let _ = write!(asg, "<xtce:ArgumentAssignment argumentName=\"pus_service\" argumentValue=\"{s}\"/>");
+                }
+                if let Some(s) = c.subservice {
+                    let _ = write!(asg, "<xtce:ArgumentAssignment argumentName=\"pus_subservice\" argumentValue=\"{s}\"/>");
+                }
+            }
+            let _ = writeln!(
+                o,
+                "        <xtce:BaseMetaCommand metaCommandRef=\"{base}\">\n          <xtce:ArgumentAssignmentList>{asg}</xtce:ArgumentAssignmentList>\n        </xtce:BaseMetaCommand>"
+            );
+            let mut local = creserved.clone();
+            let lnames: Vec<String> = c
+                .items
+                .iter()
+                .map(|it| unique(&xname(it.name), &mut local))
+                .collect();
+            if !c.items.is_empty() {
+                o.push_str("        <xtce:ArgumentList>\n");
+                for (ii, it) in c.items.iter().enumerate() {
+                    let n = esc(&lnames[ii]);
+                    let t = esc(&anames[&(di, ii)]);
+                    let mut attrs = String::new();
+                    if let Some(v) = it.default {
+                        let _ = write!(attrs, " initialValue=\"{}\"", num(v));
+                    }
+                    if let Some(desc) = it.description {
+                        let _ = write!(attrs, " shortDescription=\"{}\"", esc(desc));
+                    }
+                    let _ = writeln!(
+                        o,
+                        "          <xtce:Argument name=\"{n}\" argumentTypeRef=\"{t}_T\"{attrs}/>"
+                    );
+                }
+                o.push_str("        </xtce:ArgumentList>\n");
+            }
+            let _ = writeln!(
+                o,
+                "        <xtce:CommandContainer name=\"{}Container\">\n          <xtce:EntryList>",
+                esc(&name)
+            );
+            let mut order: Vec<usize> = (0..c.items.len()).collect();
+            order.sort_by_key(|&i| (c.items[i].offset_bits, i));
+            let mut cursor = 0u32;
+            for i in order {
+                let it = &c.items[i];
+                let n = esc(&lnames[i]);
+                let gap = i64::from(it.offset_bits) - i64::from(cursor);
+                if gap == 0 {
+                    let _ = writeln!(
+                        o,
+                        "            <xtce:ArgumentRefEntry argumentRef=\"{n}\"/>"
+                    );
+                } else {
+                    let _ = writeln!(
+                        o,
+                        "            <xtce:ArgumentRefEntry argumentRef=\"{n}\"><xtce:LocationInContainerInBits referenceLocation=\"previousEntry\"><xtce:FixedValue>{gap}</xtce:FixedValue></xtce:LocationInContainerInBits></xtce:ArgumentRefEntry>"
+                    );
+                }
+                cursor = it.offset_bits + it.ty.bits();
+            }
+            let _ = writeln!(
+                o,
+                "          </xtce:EntryList>\n          <xtce:BaseContainer containerRef=\"{base}Container\"/>\n        </xtce:CommandContainer>\n      </xtce:MetaCommand>"
+            );
+        }
+        o.push_str("    </xtce:MetaCommandSet>\n  </xtce:CommandMetaData>\n");
+    }
+    o.push_str("</xtce:SpaceSystem>\n");
+    o
+}
+
+fn cmp_xml(param: &str, value: u64) -> String {
+    format!(
+        "<xtce:Comparison parameterRef=\"{}\" value=\"{value}\"/>",
+        esc(param)
+    )
+}
+
+fn vec_cmp(param: &str, value: u64) -> Vec<String> {
+    alloc::vec![cmp_xml(param, value)]
+}
+
+fn unique(base: &str, taken: &mut BTreeSet<String>) -> String {
+    let mut n = base.to_string();
+    let mut k = 2;
+    while taken.contains(&n) {
+        n = format!("{base}_{k}");
+        k += 1;
+    }
+    taken.insert(n.clone());
+    n
+}

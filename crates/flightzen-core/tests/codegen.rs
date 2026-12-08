@@ -1,0 +1,402 @@
+//! `flightzen gen`: code generated from the KZ-SIM-1 dictionary must decode the
+//! packet fixtures exactly as the Rust decoder does. The C header is compiled
+//! and run with the host `cc`, the Python module with `python3`; either test
+//! is skipped (with a message) when its tool is missing. The XTCE output is
+//! read back with the XTCE importer.
+
+use flightzen_core::bits::Raw;
+use flightzen_core::codegen::{c, python, xtce as gen_xtce};
+use flightzen_core::decode::{Decoder, Event};
+use flightzen_core::{dict, hex, lint, xtce, DataType, Dictionary};
+use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::process::Command;
+
+const DICT: &str = include_str!("../../../fixtures/kz-sim-1.flightzen");
+const NOMINAL: &str = include_str!("../../../fixtures/packets/nominal.hex");
+
+fn kz() -> Dictionary {
+    dict::from_str(DICT).unwrap()
+}
+
+/// A fresh scratch directory for one test.
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("flightzen-gen-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn have(tool: &str, arg: &str) -> bool {
+    Command::new(tool)
+        .arg(arg)
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// `(packet name, application data)` for every known packet in the fixture.
+fn app_data(d: &Dictionary) -> Vec<(String, Vec<u8>)> {
+    let bytes = hex::decode(NOMINAL).unwrap();
+    flightzen_core::spp::PacketIter::new(&bytes)
+        .filter_map(|(_, p)| p.ok())
+        .filter_map(|p| {
+            let mut dec = Decoder::new(d);
+            let name = dec.decode_packet(&p, 0).definition?.name().to_string();
+            let def = d.packets.iter().find(|q| q.name == name)?;
+            let skip = def.secondary_header.len(d.mission.time_code.as_ref());
+            Some((name, p.data.get(skip..)?.to_vec()))
+        })
+        .collect()
+}
+
+fn raw_text(r: Raw) -> String {
+    match r {
+        Raw::Uint(v) => v.to_string(),
+        Raw::Int(v) => v.to_string(),
+        Raw::Float(f) => format!("f{:016x}", f.to_bits()),
+    }
+}
+
+fn eng_text(e: Option<f64>) -> String {
+    e.map_or("-".into(), |f| format!("{:016x}", f.to_bits()))
+}
+
+/// What the Rust decoder says: one line per field, `PACKET field raw eng`.
+fn rust_lines(d: &Dictionary) -> Vec<String> {
+    let bytes = hex::decode(NOMINAL).unwrap();
+    let mut dec = Decoder::new(d);
+    let mut out = Vec::new();
+    for e in dec.decode_packets(&bytes) {
+        let Event::Packet(p) = e else { continue };
+        let Some(def) = p.definition else { continue };
+        for v in &p.values {
+            out.push(format!(
+                "{} {} {} {}",
+                def.name(),
+                v.name,
+                raw_text(v.raw),
+                eng_text(v.eng)
+            ));
+        }
+    }
+    out
+}
+
+fn lower(s: &str) -> String {
+    s.to_ascii_lowercase()
+}
+
+/// A CamelCase class name, as the Python generator spells it.
+fn camel(s: &str) -> String {
+    s.split('_')
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let w = w.to_ascii_lowercase();
+            let mut c = w.chars();
+            c.next()
+                .map(|f| f.to_ascii_uppercase().to_string() + c.as_str())
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+#[test]
+fn c_header_decodes_like_the_rust_decoder() {
+    if !have("cc", "--version") {
+        eprintln!("skipped: no `cc` on PATH");
+        return;
+    }
+    let d = kz();
+    let dir = scratch("c");
+    std::fs::write(dir.join("kz_sim_1.h"), c::generate(&d)).unwrap();
+
+    let mut m = String::from(
+        "#include <stdio.h>\n#include <string.h>\n#include <inttypes.h>\n#include \"kz_sim_1.h\"\n\n\
+         static void eng(double f) { uint64_t u; memcpy(&u, &f, 8); printf(\" %016\" PRIx64 \"\\n\", u); }\n\
+         static void noeng(void) { printf(\" -\\n\"); }\n\
+         static void fbits(double f) { uint64_t u; memcpy(&u, &f, 8); printf(\" f%016\" PRIx64, u); }\n\n\
+         int main(void) {\n",
+    );
+    for (n, (name, data)) in app_data(&d).iter().enumerate() {
+        let def = d.packets.iter().find(|p| &p.name == name).unwrap();
+        let ty = format!("kz_sim_1_{}", lower(name));
+        let bytes: Vec<String> = data.iter().map(|b| format!("0x{b:02x}")).collect();
+        let _ = writeln!(
+            m,
+            "  {{ static const uint8_t d[] = {{{}}}; {ty}_t v, w; uint8_t buf[sizeof d];\n    \
+             if ({ty}_decode(d, sizeof d, &v) != 0) return 10 + {n};\n    \
+             if ({ty}_encode(&v, buf, sizeof buf) < 0) return 200;\n    \
+             if ({ty}_decode(buf, sizeof buf, &w) != 0) return 201;",
+            bytes.join(",")
+        );
+        for f in &def.fields {
+            let _ = write!(m, "    printf(\"{name} {}\");", f.name);
+            let raw = match f.ty {
+                DataType::F32 | DataType::F64 => format!("fbits((double)v.{});", f.name),
+                DataType::Int(_) => format!("printf(\" %\" PRId64, (int64_t)v.{});", f.name),
+                _ => format!("printf(\" %\" PRIu64, (uint64_t)v.{});", f.name),
+            };
+            let e = if f.calibration.is_some() {
+                format!("eng({ty}_{}_eng(&v));", f.name)
+            } else if !f.enumeration.is_empty() {
+                "noeng();".into()
+            } else {
+                format!("eng((double)v.{});", f.name)
+            };
+            let _ = writeln!(
+                m,
+                " {raw} {e}\n    if (memcmp(&v.{0}, &w.{0}, sizeof v.{0}) != 0) return 202;",
+                f.name
+            );
+        }
+        m.push_str("  }\n");
+    }
+    m.push_str("  return 0;\n}\n");
+    std::fs::write(dir.join("main.c"), &m).unwrap();
+
+    let exe = dir.join("main");
+    let cc = Command::new("cc")
+        .args([
+            "-std=c99",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pedantic",
+            "-ffp-contract=off",
+            "-o",
+        ])
+        .arg(&exe)
+        .arg(dir.join("main.c"))
+        .output()
+        .unwrap();
+    assert!(
+        cc.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    let run = Command::new(&exe).output().unwrap();
+    assert!(run.status.success(), "exit {:?}", run.status.code());
+    let got: Vec<String> = String::from_utf8(run.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let want = rust_lines(&d);
+    assert!(want.len() > 100, "{}", want.len());
+    assert_eq!(got.len(), want.len());
+    for (g, w) in got.iter().zip(&want) {
+        assert_eq!(g, w);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn python_module_decodes_like_the_rust_decoder() {
+    if !have("python3", "--version") {
+        eprintln!("skipped: no `python3` on PATH");
+        return;
+    }
+    let d = kz();
+    let dir = scratch("py");
+    std::fs::write(dir.join("kz_sim_1.py"), python::generate(&d)).unwrap();
+
+    let mut s = String::from(
+        "import struct, sys\nsys.path.insert(0, sys.argv[1])\nimport kz_sim_1 as m\n\n\
+         def raw(v):\n    return 'f%016x' % struct.unpack('>Q', struct.pack('>d', v))[0] if isinstance(v, float) else str(v)\n\n\
+         def eng(v):\n    return '-' if v is None else '%016x' % struct.unpack('>Q', struct.pack('>d', v))[0]\n\n\
+         by_name = {c.NAME: c for c in m.PACKETS}\n",
+    );
+    for (name, data) in app_data(&d) {
+        let def = d.packets.iter().find(|p| p.name == name).unwrap();
+        let _ = writeln!(
+            s,
+            "p = m.{cls}.decode(bytes.fromhex('{hex}'))\n\
+             assert by_name[{name:?}] is m.{cls}\n\
+             assert m.{cls}.decode(p.encode()) == p\n\
+             e = p.eng()",
+            cls = camel(&name),
+            hex = data.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+        );
+        for f in &def.fields {
+            let _ = writeln!(
+                s,
+                "print({name:?}, {0:?}, raw(p.{0}), eng(e[{0:?}]))",
+                f.name
+            );
+        }
+    }
+    let script = dir.join("check.py");
+    std::fs::write(&script, s).unwrap();
+    let run = Command::new("python3")
+        .arg("-I")
+        .arg(&script)
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let got: Vec<String> = String::from_utf8(run.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let want = rust_lines(&d);
+    assert_eq!(got.len(), want.len());
+    for (g, w) in got.iter().zip(&want) {
+        assert_eq!(g, w);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn xtce_reads_back_with_the_same_layout() {
+    let d = kz();
+    let text = gen_xtce::generate(&d);
+    let back = xtce::import(&text, xtce::XtceOptions::default()).unwrap();
+    let b = &back.dictionary;
+    assert_eq!(b.mission.name, d.mission.name);
+    assert_eq!(b.mission.version, d.mission.version);
+    // The PUS TM secondary header comes back as ordinary fields at the start of
+    // the payload: 7 octets of PUS data field header plus a 4+2 CUC.
+    let sh = 8 * d.packets[0]
+        .secondary_header
+        .len(d.mission.time_code.as_ref()) as u32;
+    for p in &d.packets {
+        let q = b
+            .packets
+            .iter()
+            .find(|q| q.name == p.name)
+            .unwrap_or_else(|| panic!("{}", p.name));
+        assert_eq!(q.apid, p.apid);
+        for f in &p.fields {
+            let g = q
+                .fields
+                .iter()
+                .find(|g| g.name == f.name)
+                .unwrap_or_else(|| panic!("{}.{}", p.name, f.name));
+            assert_eq!(
+                (g.offset_bits, g.ty, g.endianness),
+                (f.offset_bits + sh, f.ty, f.endianness),
+                "{}.{}",
+                p.name,
+                f.name
+            );
+            assert_eq!(g.unit, f.unit, "{}.{}", p.name, f.name);
+            let cal =
+                |d: &'_ Dictionary, c: &Option<_>| c.as_ref().and_then(|c| d.resolve(c)).cloned();
+            assert_eq!(
+                cal(b, &g.calibration),
+                cal(&d, &f.calibration),
+                "{}.{}",
+                p.name,
+                f.name
+            );
+            assert_eq!(g.limits, f.limits, "{}.{}", p.name, f.name);
+            let labels = |e: &[flightzen_core::EnumEntry]| {
+                e.iter()
+                    .map(|x| (x.raw, x.label.clone()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(labels(&g.enumeration), labels(&f.enumeration));
+        }
+    }
+    for c in &d.commands {
+        let q = b
+            .commands
+            .iter()
+            .find(|q| q.name == c.name)
+            .unwrap_or_else(|| panic!("{}", c.name));
+        assert_eq!(q.apid, c.apid);
+        let ash = 8 * c.secondary_header.len(d.mission.time_code.as_ref()) as u32;
+        for a in &c.args {
+            let g = q.args.iter().find(|g| g.name == a.name).unwrap();
+            assert_eq!(
+                (g.offset_bits, g.ty),
+                (a.offset_bits + ash, a.ty),
+                "{}.{}",
+                c.name,
+                a.name
+            );
+        }
+    }
+}
+
+#[test]
+fn generators_handle_odd_names_and_empty_dictionaries() {
+    let empty = dict::from_str("[mission]\nname = \"x\"\nversion = \"0.1.0\"\n").unwrap();
+    for out in [
+        c::generate(&empty),
+        python::generate(&empty),
+        gen_xtce::generate(&empty),
+    ] {
+        assert!(!out.is_empty());
+    }
+    let odd = dict::from_str(
+        "[mission]\nname = \"2nd--mission/α\"\nversion = \"0.1.0\"\n\n\
+         [[packet]]\nname = \"class\"\napid = 1\n\n  \
+         [[packet.field]]\n  name = \"for\"\n  offset_bits = 0\n  type = \"u8\"\n\n  \
+         [[packet.field]]\n  name = \"a.b[0]\"\n  offset_bits = 8\n  type = \"i16\"\n  \
+         description = \"*/ --> \\\"\\\"\\\" end\"\n",
+    )
+    .unwrap();
+    assert_eq!(lint::error_count(&lint::lint(&odd)), 0);
+    let h = c::generate(&odd);
+    assert!(!h.contains("*/ -->"), "comment not escaped");
+    assert!(h.contains("m2nd_mission_"), "prefix");
+    if have("cc", "--version") {
+        let dir = scratch("odd");
+        std::fs::write(dir.join("odd.h"), &h).unwrap();
+        std::fs::write(
+            dir.join("odd.c"),
+            "#include \"odd.h\"\nint main(void) { return 0; }\n",
+        )
+        .unwrap();
+        let ok = Command::new("cc")
+            .args([
+                "-std=c99",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-pedantic",
+                "-fsyntax-only",
+            ])
+            .arg(dir.join("odd.c"))
+            .output()
+            .unwrap();
+        assert!(
+            ok.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    let py = python::generate(&odd);
+    if have("python3", "--version") {
+        let dir = scratch("oddpy");
+        std::fs::write(dir.join("odd.py"), &py).unwrap();
+        let ok = Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                "import ast, sys; ast.parse(open(sys.argv[1]).read())",
+            ])
+            .arg(dir.join("odd.py"))
+            .output()
+            .unwrap();
+        assert!(
+            ok.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    let x = gen_xtce::generate(&odd);
+    for c in x.split("<!--").skip(1) {
+        let body = c.split("-->").next().unwrap();
+        assert!(!body.contains("--"), "XML comment not escaped: {body}");
+    }
+    xtce::import(&x, xtce::XtceOptions::default()).unwrap();
+}
