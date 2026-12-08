@@ -1,0 +1,922 @@
+//! Reading and writing `.flightzen` dictionaries.
+//!
+//! The loader is strict: unknown keys and wrong types are errors, so typos in
+//! a dictionary never pass silently. Semantic checks (overlaps, collisions,
+//! limits) live in [`crate::lint`].
+
+use crate::model::*;
+use crate::time::parse_epoch;
+use crate::toml::{self, Table, Value};
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::fmt;
+use core::fmt::Write as _;
+
+/// A dictionary load error: where it happened and what went wrong.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DictError {
+    /// Line number for TOML syntax errors.
+    pub line: Option<usize>,
+    /// Logical path such as `packet[EPS_HK].field[batt_voltage].type`.
+    pub path: String,
+    pub message: String,
+}
+
+impl fmt::Display for DictError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.line, self.path.is_empty()) {
+            (Some(l), _) => write!(f, "line {l}: {}", self.message),
+            (None, false) => write!(f, "{}: {}", self.path, self.message),
+            (None, true) => f.write_str(&self.message),
+        }
+    }
+}
+
+type R<T> = Result<T, DictError>;
+
+fn err<T>(path: &str, msg: impl Into<String>) -> R<T> {
+    Err(DictError {
+        line: None,
+        path: path.into(),
+        message: msg.into(),
+    })
+}
+
+/// Parses `.flightzen` text into a [`Dictionary`].
+pub fn from_str(src: &str) -> R<Dictionary> {
+    let root = toml::parse(src).map_err(|e| DictError {
+        line: Some(e.line),
+        path: String::new(),
+        message: e.message,
+    })?;
+    from_table(&root)
+}
+
+struct Obj<'a> {
+    t: &'a Table,
+    path: String,
+    allowed: &'static [&'static str],
+}
+
+impl<'a> Obj<'a> {
+    fn new(v: &'a Value, path: String, allowed: &'static [&'static str]) -> R<Self> {
+        let t = match v.as_table() {
+            Some(t) => t,
+            None => return err(&path, format!("expected a table, found {}", v.type_name())),
+        };
+        let o = Self { t, path, allowed };
+        for k in o.t.keys() {
+            if !o.allowed.contains(&k) {
+                return err(&o.sub(k), format!("unknown key `{k}`"));
+            }
+        }
+        Ok(o)
+    }
+    fn sub(&self, k: &str) -> String {
+        format!("{}.{k}", self.path)
+    }
+    fn get(&self, k: &str) -> Option<&'a Value> {
+        self.t.get(k)
+    }
+    fn req(&self, k: &str) -> R<&'a Value> {
+        match self.get(k) {
+            Some(v) => Ok(v),
+            None => err(&self.path, format!("missing required key `{k}`")),
+        }
+    }
+    fn str_(&self, k: &str) -> R<Option<String>> {
+        match self.get(k) {
+            None => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.clone())),
+            Some(v) => err(
+                &self.sub(k),
+                format!("expected a string, found {}", v.type_name()),
+            ),
+        }
+    }
+    fn req_str(&self, k: &str) -> R<String> {
+        self.req(k)?;
+        Ok(self.str_(k)?.unwrap_or_default())
+    }
+    fn int(&self, k: &str, min: i64, max: i64) -> R<Option<i64>> {
+        match self.get(k) {
+            None => Ok(None),
+            Some(Value::Integer(i)) if (min..=max).contains(i) => Ok(Some(*i)),
+            Some(Value::Integer(i)) => {
+                err(&self.sub(k), format!("{i} is out of range {min}..={max}"))
+            }
+            Some(v) => err(
+                &self.sub(k),
+                format!("expected an integer, found {}", v.type_name()),
+            ),
+        }
+    }
+    fn req_int(&self, k: &str, min: i64, max: i64) -> R<i64> {
+        self.req(k)?;
+        Ok(self.int(k, min, max)?.unwrap_or_default())
+    }
+    fn float(&self, k: &str) -> R<Option<f64>> {
+        match self.get(k) {
+            None => Ok(None),
+            Some(v) => match v.as_float() {
+                Some(f) => Ok(Some(f)),
+                None => err(
+                    &self.sub(k),
+                    format!("expected a number, found {}", v.type_name()),
+                ),
+            },
+        }
+    }
+    fn bool_(&self, k: &str) -> R<Option<bool>> {
+        match self.get(k) {
+            None => Ok(None),
+            Some(Value::Boolean(b)) => Ok(Some(*b)),
+            Some(v) => err(
+                &self.sub(k),
+                format!("expected a boolean, found {}", v.type_name()),
+            ),
+        }
+    }
+    fn tables(&self, k: &str) -> R<&'a [Value]> {
+        match self.get(k) {
+            None => Ok(&[]),
+            Some(Value::Array(a)) => Ok(a),
+            Some(v) => err(
+                &self.sub(k),
+                format!("expected an array of tables, found {}", v.type_name()),
+            ),
+        }
+    }
+}
+
+fn pair(v: &Value, path: &str) -> R<[f64; 2]> {
+    match v.as_array() {
+        Some([a, b]) => match (a.as_float(), b.as_float()) {
+            (Some(a), Some(b)) => Ok([a, b]),
+            _ => err(path, "expected two numbers"),
+        },
+        _ => err(path, "expected a two-element array [low, high]"),
+    }
+}
+
+fn endianness(s: &str, path: &str) -> R<Endianness> {
+    match s {
+        "big" => Ok(Endianness::Big),
+        "little" => Ok(Endianness::Little),
+        _ => err(
+            path,
+            format!("endianness must be \"big\" or \"little\", found \"{s}\""),
+        ),
+    }
+}
+
+fn secondary_header(s: Option<String>, default: SecondaryHeader, path: &str) -> R<SecondaryHeader> {
+    match s {
+        None => Ok(default),
+        Some(s) => SecondaryHeader::parse(&s).map_or_else(
+            || {
+                err(
+                    path,
+                    format!("unknown secondary_header \"{s}\" (none, pus_tm_v2, pus_tc_v2)"),
+                )
+            },
+            Ok,
+        ),
+    }
+}
+
+/// Parses an integer key from an enum table (`0`, `-1`, `0x1F`).
+fn parse_enum_key(k: &str) -> Option<i64> {
+    let (neg, body) = match k.strip_prefix('-') {
+        Some(b) => (true, b),
+        None => (false, k),
+    };
+    let v = if let Some(h) = body.strip_prefix("0x") {
+        i64::from_str_radix(h, 16).ok()?
+    } else if let Some(b) = body.strip_prefix("0b") {
+        i64::from_str_radix(b, 2).ok()?
+    } else {
+        if body.is_empty() || !body.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        body.parse().ok()?
+    };
+    Some(if neg { -v } else { v })
+}
+
+fn enumeration(v: Option<&Value>, path: &str) -> R<Vec<EnumEntry>> {
+    let Some(v) = v else { return Ok(Vec::new()) };
+    let Some(t) = v.as_table() else {
+        return err(path, "expected a table of raw = \"LABEL\"");
+    };
+    let mut out = Vec::new();
+    for (k, v) in &t.entries {
+        let Some(raw) = parse_enum_key(k) else {
+            return err(path, format!("enum key `{k}` is not an integer"));
+        };
+        let Some(label) = v.as_str() else {
+            return err(path, format!("enum label for `{k}` must be a string"));
+        };
+        out.push(EnumEntry {
+            raw,
+            label: label.to_string(),
+        });
+    }
+    Ok(out)
+}
+
+const CAL_KEYS: &[&str] = &["name", "kind", "coeffs", "points", "description"];
+const CAL_INLINE_KEYS: &[&str] = &["kind", "coeffs", "points"];
+
+fn calibration_body(o: &Obj<'_>) -> R<Calibration> {
+    let kind = o.req_str("kind")?;
+    match kind.as_str() {
+        "poly" => {
+            let arr = o.req("coeffs")?;
+            let Some(a) = arr.as_array() else {
+                return err(&o.sub("coeffs"), "expected an array of numbers");
+            };
+            let mut coeffs = Vec::new();
+            for (i, c) in a.iter().enumerate() {
+                match c.as_float() {
+                    Some(f) => coeffs.push(f),
+                    None => return err(&format!("{}[{i}]", o.sub("coeffs")), "expected a number"),
+                }
+            }
+            if o.get("points").is_some() {
+                return err(
+                    &o.sub("points"),
+                    "`points` is only valid for kind = \"table\"",
+                );
+            }
+            Ok(Calibration::Poly { coeffs })
+        }
+        "table" => {
+            let arr = o.req("points")?;
+            let Some(a) = arr.as_array() else {
+                return err(&o.sub("points"), "expected an array of [raw, eng] pairs");
+            };
+            let mut points = Vec::new();
+            for (i, p) in a.iter().enumerate() {
+                points.push(pair(p, &format!("{}[{i}]", o.sub("points")))?);
+            }
+            if o.get("coeffs").is_some() {
+                return err(
+                    &o.sub("coeffs"),
+                    "`coeffs` is only valid for kind = \"poly\"",
+                );
+            }
+            Ok(Calibration::Table { points })
+        }
+        other => err(
+            &o.sub("kind"),
+            format!("unknown calibration kind \"{other}\" (poly, table)"),
+        ),
+    }
+}
+
+fn calibration_ref(v: Option<&Value>, path: &str) -> R<Option<CalibrationRef>> {
+    match v {
+        None => Ok(None),
+        Some(Value::String(s)) => Ok(Some(CalibrationRef::Named(s.clone()))),
+        Some(v @ Value::Table(_)) => {
+            let o = Obj::new(v, path.into(), CAL_INLINE_KEYS)?;
+            Ok(Some(CalibrationRef::Inline(calibration_body(&o)?)))
+        }
+        Some(v) => err(
+            path,
+            format!(
+                "expected a calibration name or inline table, found {}",
+                v.type_name()
+            ),
+        ),
+    }
+}
+
+fn data_type(o: &Obj<'_>) -> R<DataType> {
+    let s = o.req_str("type")?;
+    DataType::parse(&s).map_or_else(
+        || {
+            err(
+                &o.sub("type"),
+                format!("unknown type \"{s}\" (u1..u64, i2..i64, f32, f64)"),
+            )
+        },
+        Ok,
+    )
+}
+
+fn label(name: &str, i: usize) -> String {
+    if name.is_empty() {
+        format!("{i}")
+    } else {
+        name.to_string()
+    }
+}
+
+const MISSION_KEYS: &[&str] = &[
+    "name",
+    "version",
+    "endianness",
+    "time_code",
+    "spacecraft_id",
+    "tm_frame",
+    "description",
+];
+const TC_KEYS: &[&str] = &[
+    "kind",
+    "coarse_octets",
+    "fine_octets",
+    "day_octets",
+    "submillis_octets",
+    "epoch",
+];
+const FRAME_KEYS: &[&str] = &["length", "ocf", "fecf", "asm"];
+const PACKET_KEYS: &[&str] = &[
+    "name",
+    "apid",
+    "secondary_header",
+    "service",
+    "subservice",
+    "rate_hz",
+    "length_bytes",
+    "crc",
+    "description",
+    "field",
+];
+const FIELD_KEYS: &[&str] = &[
+    "name",
+    "offset_bits",
+    "type",
+    "endianness",
+    "calibration",
+    "unit",
+    "limits",
+    "enum",
+    "description",
+];
+const LIMIT_KEYS: &[&str] = &["warn", "alarm"];
+const COMMAND_KEYS: &[&str] = &[
+    "name",
+    "apid",
+    "service",
+    "subservice",
+    "secondary_header",
+    "description",
+    "arg",
+];
+const ARG_KEYS: &[&str] = &[
+    "name",
+    "offset_bits",
+    "type",
+    "endianness",
+    "calibration",
+    "unit",
+    "range",
+    "enum",
+    "default",
+    "description",
+];
+
+fn mission(v: &Value) -> R<Mission> {
+    let o = Obj::new(v, "mission".into(), MISSION_KEYS)?;
+    let name = o.req_str("name")?;
+    let vs = o.req_str("version")?;
+    let version = Version::parse(&vs).map_or_else(
+        || {
+            err(
+                &o.sub("version"),
+                format!("\"{vs}\" is not a semantic version MAJOR.MINOR.PATCH"),
+            )
+        },
+        Ok,
+    )?;
+    let endianness = match o.str_("endianness")? {
+        None => Endianness::Big,
+        Some(s) => endianness(&s, &o.sub("endianness"))?,
+    };
+    let time_code = match o.get("time_code") {
+        None => None,
+        Some(v) => {
+            let t = Obj::new(v, o.sub("time_code"), TC_KEYS)?;
+            let ep = t.req_str("epoch")?;
+            let epoch = parse_epoch(&ep).map_or_else(
+                || {
+                    err(
+                        &t.sub("epoch"),
+                        format!("\"{ep}\" is not YYYY-MM-DDThh:mm:ss[.f] TAI"),
+                    )
+                },
+                Ok,
+            )?;
+            let kind = t.req_str("kind")?;
+            Some(match kind.as_str() {
+                "CUC" => {
+                    if t.get("day_octets").is_some() || t.get("submillis_octets").is_some() {
+                        return err(&t.path, "CUC takes coarse_octets and fine_octets");
+                    }
+                    TimeCode::Cuc {
+                        coarse_octets: t.req_int("coarse_octets", 1, 7)? as u8,
+                        fine_octets: t.int("fine_octets", 0, 10)?.unwrap_or(0) as u8,
+                        epoch,
+                    }
+                }
+                "CDS" => {
+                    if t.get("coarse_octets").is_some() || t.get("fine_octets").is_some() {
+                        return err(&t.path, "CDS takes day_octets and submillis_octets");
+                    }
+                    let day = t.int("day_octets", 2, 3)?.unwrap_or(2) as u8;
+                    let sub = t.int("submillis_octets", 0, 4)?.unwrap_or(0) as u8;
+                    if sub == 1 || sub == 3 {
+                        return err(&t.sub("submillis_octets"), "must be 0, 2 or 4");
+                    }
+                    TimeCode::Cds {
+                        day_octets: day,
+                        submillis_octets: sub,
+                        epoch,
+                    }
+                }
+                other => {
+                    return err(
+                        &t.sub("kind"),
+                        format!("unknown time code \"{other}\" (CUC, CDS)"),
+                    )
+                }
+            })
+        }
+    };
+    let tm_frame = match o.get("tm_frame") {
+        None => None,
+        Some(v) => {
+            let f = Obj::new(v, o.sub("tm_frame"), FRAME_KEYS)?;
+            Some(TmFrameConfig {
+                length: f.req_int("length", 7, 2048)? as u16,
+                ocf: f.bool_("ocf")?.unwrap_or(false),
+                fecf: f.bool_("fecf")?.unwrap_or(false),
+                asm: f.bool_("asm")?.unwrap_or(false),
+            })
+        }
+    };
+    Ok(Mission {
+        name,
+        version,
+        endianness,
+        time_code,
+        spacecraft_id: o.int("spacecraft_id", 0, 1023)?.map(|v| v as u16),
+        tm_frame,
+        description: o.str_("description")?,
+    })
+}
+
+fn limits(v: Option<&Value>, path: String) -> R<Option<Limits>> {
+    let Some(v) = v else { return Ok(None) };
+    let o = Obj::new(v, path, LIMIT_KEYS)?;
+    let warn = o.get("warn").map(|v| pair(v, &o.sub("warn"))).transpose()?;
+    let alarm = o
+        .get("alarm")
+        .map(|v| pair(v, &o.sub("alarm")))
+        .transpose()?;
+    Ok(Some(Limits { warn, alarm }))
+}
+
+fn field(v: &Value, path: String) -> R<Field> {
+    let o = Obj::new(v, path, FIELD_KEYS)?;
+    Ok(Field {
+        name: o.req_str("name")?,
+        offset_bits: o.req_int("offset_bits", 0, u32::MAX as i64)? as u32,
+        ty: data_type(&o)?,
+        endianness: o
+            .str_("endianness")?
+            .map(|s| endianness(&s, &o.sub("endianness")))
+            .transpose()?,
+        calibration: calibration_ref(o.get("calibration"), &o.sub("calibration"))?,
+        unit: o.str_("unit")?,
+        limits: limits(o.get("limits"), o.sub("limits"))?,
+        enumeration: enumeration(o.get("enum"), &o.sub("enum"))?,
+        description: o.str_("description")?,
+    })
+}
+
+fn packet(v: &Value, i: usize) -> R<Packet> {
+    let pre = Obj::new(v, format!("packet[{i}]"), PACKET_KEYS)?;
+    let name = pre.str_("name")?.unwrap_or_default();
+    let o = Obj {
+        path: format!("packet[{}]", label(&name, i)),
+        ..pre
+    };
+    let mut fields = Vec::new();
+    for (j, f) in o.tables("field")?.iter().enumerate() {
+        let fname = f
+            .as_table()
+            .and_then(|t| t.get("name"))
+            .and_then(Value::as_str)
+            .map_or_else(|| format!("{j}"), ToString::to_string);
+        fields.push(field(f, format!("{}.field[{fname}]", o.path))?);
+    }
+    Ok(Packet {
+        name: o.req_str("name")?,
+        apid: o.req_int("apid", 0, 0x7FF)? as u16,
+        secondary_header: secondary_header(
+            o.str_("secondary_header")?,
+            SecondaryHeader::None,
+            &o.sub("secondary_header"),
+        )?,
+        service: o.int("service", 0, 255)?.map(|v| v as u8),
+        subservice: o.int("subservice", 0, 255)?.map(|v| v as u8),
+        rate_hz: o.float("rate_hz")?,
+        length_bytes: o.int("length_bytes", 0, 65_536)?.map(|v| v as u32),
+        crc: o.bool_("crc")?.unwrap_or(false),
+        description: o.str_("description")?,
+        fields,
+    })
+}
+
+fn argument(v: &Value, path: String) -> R<Argument> {
+    let o = Obj::new(v, path, ARG_KEYS)?;
+    Ok(Argument {
+        name: o.req_str("name")?,
+        offset_bits: o.req_int("offset_bits", 0, u32::MAX as i64)? as u32,
+        ty: data_type(&o)?,
+        endianness: o
+            .str_("endianness")?
+            .map(|s| endianness(&s, &o.sub("endianness")))
+            .transpose()?,
+        calibration: calibration_ref(o.get("calibration"), &o.sub("calibration"))?,
+        unit: o.str_("unit")?,
+        range: o
+            .get("range")
+            .map(|v| pair(v, &o.sub("range")))
+            .transpose()?,
+        enumeration: enumeration(o.get("enum"), &o.sub("enum"))?,
+        default: o.float("default")?,
+        description: o.str_("description")?,
+    })
+}
+
+fn command(v: &Value, i: usize) -> R<Command> {
+    let pre = Obj::new(v, format!("command[{i}]"), COMMAND_KEYS)?;
+    let name = pre.str_("name")?.unwrap_or_default();
+    let o = Obj {
+        path: format!("command[{}]", label(&name, i)),
+        ..pre
+    };
+    let mut args = Vec::new();
+    for (j, a) in o.tables("arg")?.iter().enumerate() {
+        let aname = a
+            .as_table()
+            .and_then(|t| t.get("name"))
+            .and_then(Value::as_str)
+            .map_or_else(|| format!("{j}"), ToString::to_string);
+        args.push(argument(a, format!("{}.arg[{aname}]", o.path))?);
+    }
+    Ok(Command {
+        name: o.req_str("name")?,
+        apid: o.req_int("apid", 0, 0x7FF)? as u16,
+        service: o.int("service", 0, 255)?.map(|v| v as u8),
+        subservice: o.int("subservice", 0, 255)?.map(|v| v as u8),
+        secondary_header: secondary_header(
+            o.str_("secondary_header")?,
+            SecondaryHeader::PusTcV2,
+            &o.sub("secondary_header"),
+        )?,
+        description: o.str_("description")?,
+        args,
+    })
+}
+
+const ROOT_KEYS: &[&str] = &["mission", "calibration", "packet", "command"];
+
+/// Converts a parsed TOML root table into a [`Dictionary`].
+pub fn from_table(root: &Table) -> R<Dictionary> {
+    for k in root.keys() {
+        if !ROOT_KEYS.contains(&k) {
+            return err(k, format!("unknown top-level key `{k}`"));
+        }
+    }
+    let Some(m) = root.get("mission") else {
+        return err("", "missing [mission] table");
+    };
+    let mission = mission(m)?;
+    let arr = |k: &str| -> R<&[Value]> {
+        match root.get(k) {
+            None => Ok(&[]),
+            Some(Value::Array(a)) => Ok(a),
+            Some(_) => err(k, format!("`{k}` must be an array of tables ([[{k}]])")),
+        }
+    };
+    let mut calibrations = Vec::new();
+    for (i, c) in arr("calibration")?.iter().enumerate() {
+        let o = Obj::new(c, format!("calibration[{i}]"), CAL_KEYS)?;
+        calibrations.push(NamedCalibration {
+            name: o.req_str("name")?,
+            calibration: calibration_body(&o)?,
+            description: o.str_("description")?,
+        });
+    }
+    let mut packets = Vec::new();
+    for (i, p) in arr("packet")?.iter().enumerate() {
+        packets.push(packet(p, i)?);
+    }
+    let mut commands = Vec::new();
+    for (i, c) in arr("command")?.iter().enumerate() {
+        commands.push(command(c, i)?);
+    }
+    Ok(Dictionary {
+        mission,
+        calibrations,
+        packets,
+        commands,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Writer
+
+fn pair_str(p: [f64; 2]) -> String {
+    format!("[{}, {}]", toml::float(p[0]), toml::float(p[1]))
+}
+
+fn calibration_inline(c: &Calibration) -> String {
+    match c {
+        Calibration::Poly { coeffs } => {
+            let cs: Vec<String> = coeffs.iter().map(|&c| toml::float(c)).collect();
+            format!("{{ kind = \"poly\", coeffs = [{}] }}", cs.join(", "))
+        }
+        Calibration::Table { points } => {
+            let ps: Vec<String> = points.iter().map(|&p| pair_str(p)).collect();
+            format!("{{ kind = \"table\", points = [{}] }}", ps.join(", "))
+        }
+    }
+}
+
+fn enum_inline(e: &[EnumEntry]) -> String {
+    let items: Vec<String> = e
+        .iter()
+        .map(|x| {
+            format!(
+                "{} = {}",
+                toml::key(&x.raw.to_string()),
+                toml::quote(&x.label)
+            )
+        })
+        .collect();
+    format!("{{ {} }}", items.join(", "))
+}
+
+struct W {
+    out: String,
+    indent: &'static str,
+}
+
+impl W {
+    fn kv(&mut self, k: &str, v: impl fmt::Display) {
+        let _ = writeln!(self.out, "{}{} = {}", self.indent, k, v);
+    }
+    fn s(&mut self, k: &str, v: &str) {
+        self.kv(k, toml::quote(v));
+    }
+    fn opt_s(&mut self, k: &str, v: &Option<String>) {
+        if let Some(v) = v {
+            self.s(k, v);
+        }
+    }
+    fn cal(&mut self, c: &Option<CalibrationRef>) {
+        match c {
+            None => {}
+            Some(CalibrationRef::Named(n)) => self.s("calibration", n),
+            Some(CalibrationRef::Inline(c)) => self.kv("calibration", calibration_inline(c)),
+        }
+    }
+}
+
+/// Serializes a dictionary to canonical `.flightzen` text. The output parses
+/// back to an equal [`Dictionary`] (floats are written in round-trip form).
+pub fn to_string(d: &Dictionary) -> String {
+    let mut w = W {
+        out: String::new(),
+        indent: "",
+    };
+    w.out.push_str("[mission]\n");
+    let m = &d.mission;
+    w.s("name", &m.name);
+    w.s("version", &m.version.to_string());
+    w.s("endianness", m.endianness.as_str());
+    if let Some(id) = m.spacecraft_id {
+        w.kv("spacecraft_id", id);
+    }
+    match &m.time_code {
+        None => {}
+        Some(TimeCode::Cuc {
+            coarse_octets,
+            fine_octets,
+            epoch,
+        }) => w.kv(
+            "time_code",
+            format!(
+                "{{ kind = \"CUC\", coarse_octets = {coarse_octets}, fine_octets = {fine_octets}, epoch = {} }}",
+                toml::quote(&epoch.text)
+            ),
+        ),
+        Some(TimeCode::Cds {
+            day_octets,
+            submillis_octets,
+            epoch,
+        }) => w.kv(
+            "time_code",
+            format!(
+                "{{ kind = \"CDS\", day_octets = {day_octets}, submillis_octets = {submillis_octets}, epoch = {} }}",
+                toml::quote(&epoch.text)
+            ),
+        ),
+    }
+    if let Some(f) = &m.tm_frame {
+        w.kv(
+            "tm_frame",
+            format!(
+                "{{ length = {}, ocf = {}, fecf = {}, asm = {} }}",
+                f.length, f.ocf, f.fecf, f.asm
+            ),
+        );
+    }
+    w.opt_s("description", &m.description);
+
+    for c in &d.calibrations {
+        w.out.push_str("\n[[calibration]]\n");
+        w.s("name", &c.name);
+        match &c.calibration {
+            Calibration::Poly { coeffs } => {
+                w.s("kind", "poly");
+                let cs: Vec<String> = coeffs.iter().map(|&c| toml::float(c)).collect();
+                w.kv("coeffs", format!("[{}]", cs.join(", ")));
+            }
+            Calibration::Table { points } => {
+                w.s("kind", "table");
+                let ps: Vec<String> = points.iter().map(|&p| pair_str(p)).collect();
+                w.kv("points", format!("[{}]", ps.join(", ")));
+            }
+        }
+        w.opt_s("description", &c.description);
+    }
+
+    for p in &d.packets {
+        w.indent = "";
+        w.out.push_str("\n[[packet]]\n");
+        w.s("name", &p.name);
+        w.kv("apid", format!("0x{:03X}", p.apid));
+        if p.secondary_header != SecondaryHeader::None {
+            w.s("secondary_header", p.secondary_header.as_str());
+        }
+        if let Some(s) = p.service {
+            w.kv("service", s);
+        }
+        if let Some(s) = p.subservice {
+            w.kv("subservice", s);
+        }
+        if let Some(r) = p.rate_hz {
+            w.kv("rate_hz", toml::float(r));
+        }
+        if let Some(l) = p.length_bytes {
+            w.kv("length_bytes", l);
+        }
+        if p.crc {
+            w.kv("crc", true);
+        }
+        w.opt_s("description", &p.description);
+        for f in &p.fields {
+            w.indent = "";
+            w.out.push_str("\n  [[packet.field]]\n");
+            w.indent = "  ";
+            w.s("name", &f.name);
+            w.kv("offset_bits", f.offset_bits);
+            w.s("type", &f.ty.to_string());
+            if let Some(e) = f.endianness {
+                w.s("endianness", e.as_str());
+            }
+            w.cal(&f.calibration);
+            w.opt_s("unit", &f.unit);
+            if let Some(l) = &f.limits {
+                let mut parts = Vec::new();
+                if let Some(x) = l.warn {
+                    parts.push(format!("warn = {}", pair_str(x)));
+                }
+                if let Some(x) = l.alarm {
+                    parts.push(format!("alarm = {}", pair_str(x)));
+                }
+                w.kv("limits", format!("{{ {} }}", parts.join(", ")));
+            }
+            if !f.enumeration.is_empty() {
+                w.kv("enum", enum_inline(&f.enumeration));
+            }
+            w.opt_s("description", &f.description);
+        }
+    }
+
+    for c in &d.commands {
+        w.indent = "";
+        w.out.push_str("\n[[command]]\n");
+        w.s("name", &c.name);
+        w.kv("apid", format!("0x{:03X}", c.apid));
+        if c.secondary_header != SecondaryHeader::PusTcV2 {
+            w.s("secondary_header", c.secondary_header.as_str());
+        }
+        if let Some(s) = c.service {
+            w.kv("service", s);
+        }
+        if let Some(s) = c.subservice {
+            w.kv("subservice", s);
+        }
+        w.opt_s("description", &c.description);
+        for a in &c.args {
+            w.indent = "";
+            w.out.push_str("\n  [[command.arg]]\n");
+            w.indent = "  ";
+            w.s("name", &a.name);
+            w.kv("offset_bits", a.offset_bits);
+            w.s("type", &a.ty.to_string());
+            if let Some(e) = a.endianness {
+                w.s("endianness", e.as_str());
+            }
+            w.cal(&a.calibration);
+            w.opt_s("unit", &a.unit);
+            if let Some(r) = a.range {
+                w.kv("range", pair_str(r));
+            }
+            if !a.enumeration.is_empty() {
+                w.kv("enum", enum_inline(&a.enumeration));
+            }
+            if let Some(d) = a.default {
+                w.kv("default", toml::float(d));
+            }
+            w.opt_s("description", &a.description);
+        }
+    }
+    w.out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SPEC: &str = r#"
+[mission]
+name = "KZ-SIM-1"
+version = "1.4.0"
+endianness = "big"
+time_code = { kind = "CUC", coarse_octets = 4, fine_octets = 2, epoch = "2000-01-01T00:00:00 TAI" }
+
+[[packet]]
+name = "EPS_HK"
+apid = 0x064
+secondary_header = "pus_tm_v2"
+rate_hz = 1
+
+  [[packet.field]]
+  name = "batt_voltage"
+  offset_bits = 0
+  type = "u16"
+  calibration = { kind = "poly", coeffs = [0.0, 0.001] }
+  unit = "V"
+  limits = { warn = [6.8, 8.4], alarm = [6.4, 8.6] }
+
+  [[packet.field]]
+  name = "heater_state"
+  offset_bits = 16
+  type = "u1"
+  enum = { 0 = "OFF", 1 = "ON" }
+"#;
+
+    #[test]
+    fn loads_spec_example() {
+        let d = from_str(SPEC).unwrap();
+        assert_eq!(d.mission.version, Version::new(1, 4, 0));
+        assert_eq!(d.mission.time_code.as_ref().unwrap().len(), 6);
+        let p = &d.packets[0];
+        assert_eq!(p.apid, 0x64);
+        assert_eq!(p.secondary_header, SecondaryHeader::PusTmV2);
+        assert_eq!(p.fields[0].ty, DataType::Uint(16));
+        assert_eq!(p.fields[1].enumeration[1].label, "ON");
+    }
+
+    #[test]
+    fn roundtrip() {
+        let d = from_str(SPEC).unwrap();
+        let text = to_string(&d);
+        assert_eq!(from_str(&text).unwrap(), d);
+        // Canonical form is a fixed point.
+        assert_eq!(to_string(&from_str(&text).unwrap()), text);
+    }
+
+    #[test]
+    fn strict_errors() {
+        let bad = SPEC.replace("unit = \"V\"", "unti = \"V\"");
+        let e = from_str(&bad).unwrap_err();
+        assert_eq!(e.path, "packet[EPS_HK].field[batt_voltage].unti");
+        let bad = SPEC.replace("\"u16\"", "\"u99\"");
+        assert!(from_str(&bad).unwrap_err().message.contains("unknown type"));
+        let bad = SPEC.replace("0x064", "0x800");
+        assert!(from_str(&bad).is_err());
+        let bad = SPEC.replace("1.4.0", "1.4");
+        assert!(from_str(&bad).is_err());
+    }
+}

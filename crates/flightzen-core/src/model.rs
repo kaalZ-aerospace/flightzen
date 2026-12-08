@@ -1,0 +1,560 @@
+//! Dictionary model v0.
+//!
+//! These types are the in-memory form of a `.flightzen` dictionary. They are
+//! **frozen** for the v0 model ([`MODEL_VERSION`]): downstream crates build on
+//! them, so fields are only ever *added* in a backwards-compatible way, and any
+//! rename, removal or meaning change bumps the model version.
+//!
+//! Conventions that apply everywhere:
+//!
+//! * Bit offsets are counted MSB-first (CCSDS bit 0 is the most significant bit
+//!   of the first octet).
+//! * A telemetry field's `offset_bits` is relative to the start of the packet's
+//!   *application data*, i.e. after the primary header and the secondary header
+//!   declared on the packet.
+//! * A command argument's `offset_bits` is relative to the start of the command's
+//!   application data, after the TC secondary header.
+//! * Engineering values are `f64`; raw values are kept separately and never
+//!   overwritten.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
+
+/// Version of the dictionary model in this crate.
+pub const MODEL_VERSION: &str = "0";
+
+/// A complete dictionary: one mission, its telemetry packets, its commands and
+/// its shared calibrations.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Dictionary {
+    pub mission: Mission,
+    /// Named calibrations, referenced from fields and arguments by name.
+    pub calibrations: Vec<NamedCalibration>,
+    pub packets: Vec<Packet>,
+    pub commands: Vec<Command>,
+}
+
+impl Dictionary {
+    /// Looks up a named calibration.
+    pub fn calibration(&self, name: &str) -> Option<&Calibration> {
+        self.calibrations
+            .iter()
+            .find(|c| c.name == name)
+            .map(|c| &c.calibration)
+    }
+
+    /// Resolves a field or argument calibration to a concrete curve.
+    pub fn resolve<'a>(&'a self, cal: &'a CalibrationRef) -> Option<&'a Calibration> {
+        match cal {
+            CalibrationRef::Inline(c) => Some(c),
+            CalibrationRef::Named(n) => self.calibration(n),
+        }
+    }
+
+    /// Number of telemetry parameters across all packets.
+    pub fn parameter_count(&self) -> usize {
+        self.packets.iter().map(|p| p.fields.len()).sum()
+    }
+}
+
+/// `[mission]`: identity, version and onboard conventions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mission {
+    pub name: String,
+    /// Semantic version of this dictionary; what `flightzen diff` classifies.
+    pub version: Version,
+    /// Default byte order for multi-octet fields.
+    pub endianness: Endianness,
+    /// Onboard time code used in secondary headers.
+    pub time_code: Option<TimeCode>,
+    /// Spacecraft identifier (TM/TC frame SCID), if known.
+    pub spacecraft_id: Option<u16>,
+    /// TM transfer frame layout, if the dictionary describes the link layer.
+    pub tm_frame: Option<TmFrameConfig>,
+    pub description: Option<String>,
+}
+
+/// Semantic version `MAJOR.MINOR.PATCH` (pre-release and build metadata are
+/// kept verbatim, not interpreted).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Version {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub suffix: String,
+}
+
+impl Version {
+    pub const fn new(major: u64, minor: u64, patch: u64) -> Self {
+        Self {
+            major,
+            minor,
+            patch,
+            suffix: String::new(),
+        }
+    }
+
+    /// Parses `MAJOR.MINOR.PATCH[-pre][+build]`.
+    pub fn parse(s: &str) -> Option<Self> {
+        let cut = s.find(['-', '+']).unwrap_or(s.len());
+        let (core_part, suffix) = s.split_at(cut);
+        let mut it = core_part.split('.');
+        let num = |p: Option<&str>| -> Option<u64> {
+            let p = p?;
+            if p.is_empty() || (p.len() > 1 && p.starts_with('0')) {
+                return None;
+            }
+            p.parse().ok()
+        };
+        let v = Self {
+            major: num(it.next())?,
+            minor: num(it.next())?,
+            patch: num(it.next())?,
+            suffix: suffix.into(),
+        };
+        if it.next().is_some() {
+            return None;
+        }
+        Some(v)
+    }
+}
+
+impl fmt::Display for Version {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}.{}.{}{}",
+            self.major, self.minor, self.patch, self.suffix
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Endianness {
+    Big,
+    Little,
+}
+
+impl Endianness {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Big => "big",
+            Self::Little => "little",
+        }
+    }
+}
+
+/// CCSDS 301.0-B onboard time code.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TimeCode {
+    /// CCSDS Unsegmented time Code.
+    Cuc {
+        coarse_octets: u8,
+        fine_octets: u8,
+        epoch: Epoch,
+    },
+    /// CCSDS Day Segmented time code (16- or 24-bit day, ms of day, optional
+    /// sub-ms octets).
+    Cds {
+        day_octets: u8,
+        submillis_octets: u8,
+        epoch: Epoch,
+    },
+}
+
+impl TimeCode {
+    /// Encoded length in octets (no P-field; the format is implicit).
+    pub fn len(&self) -> usize {
+        match *self {
+            Self::Cuc {
+                coarse_octets,
+                fine_octets,
+                ..
+            } => coarse_octets as usize + fine_octets as usize,
+            Self::Cds {
+                day_octets,
+                submillis_octets,
+                ..
+            } => day_octets as usize + 4 + submillis_octets as usize,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn epoch(&self) -> &Epoch {
+        match self {
+            Self::Cuc { epoch, .. } | Self::Cds { epoch, .. } => epoch,
+        }
+    }
+}
+
+/// A TAI epoch, stored as the text from the dictionary and as nanoseconds since
+/// the CCSDS TAI epoch 1958-01-01T00:00:00 TAI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Epoch {
+    pub text: String,
+    pub tai_ns_since_1958: i128,
+}
+
+/// TM transfer frame layout (CCSDS 132.0-B).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TmFrameConfig {
+    /// Total frame length in octets, including header and trailer, excluding ASM.
+    pub length: u16,
+    /// Operational Control Field (4 octets) present.
+    pub ocf: bool,
+    /// Frame Error Control Field (CRC-16-CCITT, 2 octets) present.
+    pub fecf: bool,
+    /// Each frame is preceded by the 0x1ACFFC1D attached sync marker.
+    pub asm: bool,
+}
+
+/// One telemetry packet definition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Packet {
+    pub name: String,
+    /// 11-bit application process identifier.
+    pub apid: u16,
+    pub secondary_header: SecondaryHeader,
+    /// PUS service type, when the APID carries several packet kinds.
+    pub service: Option<u8>,
+    /// PUS message subtype.
+    pub subservice: Option<u8>,
+    /// Nominal generation rate.
+    pub rate_hz: Option<f64>,
+    /// Declared application-data length in octets (excluding secondary header
+    /// and packet error control). `None` means variable / derived from fields.
+    pub length_bytes: Option<u32>,
+    /// The last two octets of the packet are a CRC-16-CCITT over the rest.
+    pub crc: bool,
+    pub description: Option<String>,
+    pub fields: Vec<Field>,
+}
+
+/// Secondary header kinds FlightZen understands (header only, per ECSS-E-ST-70-41C).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SecondaryHeader {
+    None,
+    /// PUS-C TM secondary header: version/time status, service, subservice,
+    /// message type counter, destination id, onboard time (mission time code).
+    PusTmV2,
+    /// PUS-C TC secondary header: version/ack flags, service, subservice, source id.
+    PusTcV2,
+}
+
+impl SecondaryHeader {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::PusTmV2 => "pus_tm_v2",
+            Self::PusTcV2 => "pus_tc_v2",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "none" => Self::None,
+            "pus_tm_v2" => Self::PusTmV2,
+            "pus_tc_v2" => Self::PusTcV2,
+            _ => return None,
+        })
+    }
+
+    /// Length in octets for a given mission time code.
+    pub fn len(self, time_code: Option<&TimeCode>) -> usize {
+        match self {
+            Self::None => 0,
+            Self::PusTmV2 => 7 + time_code.map_or(0, TimeCode::len),
+            Self::PusTcV2 => 5,
+        }
+    }
+}
+
+/// A telemetry parameter inside a packet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Field {
+    pub name: String,
+    pub offset_bits: u32,
+    pub ty: DataType,
+    /// Overrides the mission default byte order.
+    pub endianness: Option<Endianness>,
+    pub calibration: Option<CalibrationRef>,
+    pub unit: Option<String>,
+    pub limits: Option<Limits>,
+    /// Discrete states, `raw -> label`.
+    pub enumeration: Vec<EnumEntry>,
+    pub description: Option<String>,
+}
+
+/// A command (telecommand) definition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Command {
+    pub name: String,
+    pub apid: u16,
+    pub service: Option<u8>,
+    pub subservice: Option<u8>,
+    pub secondary_header: SecondaryHeader,
+    pub description: Option<String>,
+    pub args: Vec<Argument>,
+}
+
+/// A command argument.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Argument {
+    pub name: String,
+    pub offset_bits: u32,
+    pub ty: DataType,
+    pub endianness: Option<Endianness>,
+    pub calibration: Option<CalibrationRef>,
+    pub unit: Option<String>,
+    /// Valid engineering range `[min, max]`.
+    pub range: Option<[f64; 2]>,
+    pub enumeration: Vec<EnumEntry>,
+    pub default: Option<f64>,
+    pub description: Option<String>,
+}
+
+/// Wire type of a field or argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DataType {
+    /// Unsigned integer, 1..=64 bits.
+    Uint(u8),
+    /// Two's-complement signed integer, 2..=64 bits.
+    Int(u8),
+    /// IEEE 754 binary32.
+    F32,
+    /// IEEE 754 binary64.
+    F64,
+}
+
+impl DataType {
+    pub fn bits(self) -> u32 {
+        match self {
+            Self::Uint(n) | Self::Int(n) => n as u32,
+            Self::F32 => 32,
+            Self::F64 => 64,
+        }
+    }
+
+    /// Parses `u1`..`u64`, `i2`..`i64`, `f32`, `f64`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "f32" => return Some(Self::F32),
+            "f64" => return Some(Self::F64),
+            _ => {}
+        }
+        let (kind, n) = s.split_at(1.min(s.len()));
+        if n.is_empty() || n.starts_with('0') || !n.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let n: u8 = n.parse().ok()?;
+        match kind {
+            "u" if (1..=64).contains(&n) => Some(Self::Uint(n)),
+            "i" if (2..=64).contains(&n) => Some(Self::Int(n)),
+            _ => None,
+        }
+    }
+
+    /// Smallest and largest raw values this type can hold, as `f64`.
+    pub fn raw_range(self) -> (f64, f64) {
+        match self {
+            Self::Uint(n) => (0.0, max_unsigned(n) as f64),
+            Self::Int(n) => {
+                let half = 1u128 << (n - 1);
+                (-(half as f64), (half - 1) as f64)
+            }
+            Self::F32 => (f32::MIN as f64, f32::MAX as f64),
+            Self::F64 => (f64::MIN, f64::MAX),
+        }
+    }
+
+    pub fn is_float(self) -> bool {
+        matches!(self, Self::F32 | Self::F64)
+    }
+}
+
+impl fmt::Display for DataType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Uint(n) => write!(f, "u{n}"),
+            Self::Int(n) => write!(f, "i{n}"),
+            Self::F32 => f.write_str("f32"),
+            Self::F64 => f.write_str("f64"),
+        }
+    }
+}
+
+pub(crate) fn max_unsigned(bits: u8) -> u64 {
+    if bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    }
+}
+
+/// Either an inline calibration or a reference to a `[[calibration]]` by name.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CalibrationRef {
+    Inline(Calibration),
+    Named(String),
+}
+
+/// A `[[calibration]]` entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NamedCalibration {
+    pub name: String,
+    pub calibration: Calibration,
+    pub description: Option<String>,
+}
+
+/// Raw-to-engineering conversion.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Calibration {
+    /// `eng = c0 + c1*raw + c2*raw^2 + ...`
+    Poly { coeffs: Vec<f64> },
+    /// Piecewise-linear table of `[raw, eng]` points, sorted by raw.
+    /// Values outside the table are extrapolated from the end segments.
+    Table { points: Vec<[f64; 2]> },
+}
+
+impl Calibration {
+    /// Applies the calibration. Deterministic: Horner evaluation and linear
+    /// interpolation only, no transcendental functions.
+    pub fn apply(&self, raw: f64) -> f64 {
+        match self {
+            Self::Poly { coeffs } => coeffs.iter().rev().fold(0.0, |acc, c| acc * raw + c),
+            Self::Table { points } => match points.len() {
+                0 => raw,
+                1 => points[0][1],
+                n => {
+                    let mut i = 0;
+                    while i + 2 < n && raw > points[i + 1][0] {
+                        i += 1;
+                    }
+                    let [x0, y0] = points[i];
+                    let [x1, y1] = points[i + 1];
+                    if x1 == x0 {
+                        y0
+                    } else {
+                        y0 + (raw - x0) * (y1 - y0) / (x1 - x0)
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Engineering-unit limit bands, each `[low, high]` inclusive.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Limits {
+    pub warn: Option<[f64; 2]>,
+    pub alarm: Option<[f64; 2]>,
+}
+
+/// Where a value sits against its dictionary limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LimitState {
+    Nominal,
+    WarnLow,
+    WarnHigh,
+    AlarmLow,
+    AlarmHigh,
+}
+
+impl LimitState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Nominal => "NOMINAL",
+            Self::WarnLow => "WARN_LOW",
+            Self::WarnHigh => "WARN_HIGH",
+            Self::AlarmLow => "ALARM_LOW",
+            Self::AlarmHigh => "ALARM_HIGH",
+        }
+    }
+}
+
+impl Limits {
+    /// Classifies an engineering value. Alarm bands take precedence.
+    pub fn check(&self, eng: f64) -> LimitState {
+        if let Some([lo, hi]) = self.alarm {
+            if eng < lo {
+                return LimitState::AlarmLow;
+            }
+            if eng > hi {
+                return LimitState::AlarmHigh;
+            }
+        }
+        if let Some([lo, hi]) = self.warn {
+            if eng < lo {
+                return LimitState::WarnLow;
+            }
+            if eng > hi {
+                return LimitState::WarnHigh;
+            }
+        }
+        LimitState::Nominal
+    }
+}
+
+/// One discrete state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumEntry {
+    pub raw: i64,
+    pub label: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn version_parse() {
+        assert_eq!(Version::parse("1.4.0"), Some(Version::new(1, 4, 0)));
+        let v = Version::parse("2.0.1-rc.1+b5").unwrap();
+        assert_eq!((v.major, v.minor, v.patch), (2, 0, 1));
+        assert_eq!(alloc::format!("{v}"), "2.0.1-rc.1+b5");
+        for bad in ["1.4", "1.4.0.1", "01.2.3", "a.b.c", ""] {
+            assert_eq!(Version::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn datatype_parse() {
+        assert_eq!(DataType::parse("u1"), Some(DataType::Uint(1)));
+        assert_eq!(DataType::parse("i64"), Some(DataType::Int(64)));
+        assert_eq!(DataType::parse("f32"), Some(DataType::F32));
+        for bad in ["u0", "u65", "i1", "x8", "u", "u08", ""] {
+            assert_eq!(DataType::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn calibration_apply() {
+        let p = Calibration::Poly {
+            coeffs: vec![1.0, 2.0, 3.0],
+        };
+        assert_eq!(p.apply(2.0), 1.0 + 4.0 + 12.0);
+        let t = Calibration::Table {
+            points: vec![[0.0, 0.0], [10.0, 100.0], [20.0, 150.0]],
+        };
+        assert_eq!(t.apply(5.0), 50.0);
+        assert_eq!(t.apply(15.0), 125.0);
+        assert_eq!(t.apply(30.0), 200.0);
+        assert_eq!(t.apply(-10.0), -100.0);
+    }
+
+    #[test]
+    fn limits_check() {
+        let l = Limits {
+            warn: Some([6.8, 8.4]),
+            alarm: Some([6.4, 8.6]),
+        };
+        assert_eq!(l.check(7.4), LimitState::Nominal);
+        assert_eq!(l.check(6.5), LimitState::WarnLow);
+        assert_eq!(l.check(8.7), LimitState::AlarmHigh);
+    }
+}
