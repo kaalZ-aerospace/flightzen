@@ -1,0 +1,10 @@
+# index	command	param	raw	eng	state
+0	PING				
+1	EPS_SWITCH_ON	channel	11		SPARE2
+2	ADCS_SET_RW_SPEED	wheel	4	4.0	
+2	ADCS_SET_RW_SPEED	speed	0	0.0	
+3	PL_CAPTURE	exposure	2000	2000.0	
+3	PL_CAPTURE	gain	3		X8
+3	PL_CAPTURE	count	1	1.0	
+4	TCS_SET_SETPOINT	heater	6	6.0	
+4	TCS_SET_SETPOINT	setpoint	1000	10.0	

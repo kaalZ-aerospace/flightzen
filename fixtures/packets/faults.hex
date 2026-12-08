@@ -1,0 +1,17 @@
+# [0] EPS_HK seq=0 clean
+08 64 c0 00 00 4f 20 03 19 00 00 00 00 32 a9 f8 80 00 00 1c 2a 04 7a 07 97 4f 4e 34 59 03 bf 12
+63 02 c2 20 f1 04 1f 1f 53 02 7a 24 48 01 c0 26 76 02 64 24 cf 02 89 30 9f 01 f9 0c fb 05 09 13
+5b 02 b4 2f 01 02 28 ff f0 0a b1 09 31 e6 7a 7e 0b b6 04 e2 74 bc
+# [1] EPS_HK seq=1 bit flip -> CRC_FAIL
+08 64 c0 01 00 4f 20 03 19 00 01 00 00 32 a9 f8 8b 80 00 1c a8 00 90 08 1e 42 00 18 b7 02 15 25
+4d 01 e8 28 77 01 ed 19 35 02 00 21 f6 01 c8 34 08 02 3e 30 b1 02 5d 20 19 03 a1 0c dc 04 67 13
+99 04 62 2f 1e 04 2e 00 00 07 af 07 d3 d6 ec e8 06 ca 07 07 b4 61
+# [2] EPS_HK seq=5 -> SEQ_GAP (3 missing)
+08 64 c0 05 00 4f 20 03 19 00 02 00 00 32 a9 f8 82 00 00 1c 2a 04 7a 07 97 4f 4e 34 59 03 bf 12
+63 02 c2 20 f1 04 1f 1f 53 02 7a 24 48 01 c0 26 76 02 64 24 cf 02 89 30 9f 01 f9 0c fb 05 09 13
+5b 02 b4 2f 01 02 28 ff f0 0a b1 09 31 e6 7a 7e 0b b6 04 e2 3f 5b
+# [3] OBC_HK truncated by 4 octets -> LEN_MISMATCH
+08 66 c0 00 00 2d 20 03 19 00 03 00 00 32 a9 f8 83 00 00 23 00 0e e4 89 b6 7d 38 27 00 0c ba 7e
+09 45 f6 7d de 02 00 0d b5 5c 5c 90 13 17 00 00 70 02 80 78
+# [4] APID 0x123 not in dictionary -> UNKNOWN_PACKET
+01 23 c0 00 00 03 01 02 03 04
