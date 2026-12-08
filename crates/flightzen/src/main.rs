@@ -4,7 +4,7 @@
 
 use flightzen_core::decode::{Anomaly, DecodedPacket, Decoder, Definition, Event};
 use flightzen_core::lint;
-use flightzen_core::{bits::Raw, dict, hex, icd, Dictionary, Endianness, TimeCode, Version};
+use flightzen_core::{bits::Raw, dict, diff, hex, icd, Dictionary, Endianness, TimeCode, Version};
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -24,6 +24,8 @@ Usage:
   flightzen import <ICD.csv|ICD.xlsx> --mission <NAME> [--version <SEMVER>]
                    [--endianness big|little] [--cuc <COARSE>,<FINE>]
                    [--epoch <YYYY-MM-DDThh:mm:ss TAI>] [--sheet <NAME>] [-o <OUT>]
+  flightzen diff <OLD> <NEW> [--format text|json] [--allow-breaking]
+                 [--no-version-check]
   flightzen fmt <DICT> [--check | --write]
   flightzen rules
   flightzen --help | --version
@@ -32,8 +34,14 @@ Input for decode is hex text by default (whitespace and # comments ignored);
 use --binary for raw bytes. --frames reads ASM/TM frames as laid out in
 [mission].tm_frame.
 
-Exit codes: 0 ok, 1 findings (lint errors, anomalies with --fail-on-anomaly,
-fmt --check differences), 2 usage or input error.
+diff classifies changes as PATCH / MINOR / BREAKING. It exits 1 on any
+BREAKING change (use --allow-breaking to accept them when the version has a
+major bump) and when the dictionary version bump is too small for the
+changes (skip with --no-version-check).
+
+Exit codes: 0 ok, 1 findings (lint errors, breaking or under-versioned diff,
+anomalies with --fail-on-anomaly, fmt --check differences), 2 usage or
+input error.
 ";
 
 /// A CLI failure: message plus exit code.
@@ -524,6 +532,109 @@ fn read_sheet(path: &str, _sheet: Option<&str>) -> Result<Vec<Vec<String>>, Fail
 }
 
 // ---------------------------------------------------------------------------
+// diff
+
+fn bump_text(b: diff::Bump) -> &'static str {
+    match b {
+        diff::Bump::None => "no bump",
+        diff::Bump::Patch => "a patch bump",
+        diff::Bump::Minor => "a minor bump",
+        diff::Bump::Major => "a major bump",
+        diff::Bump::Downgrade => "a downgrade",
+    }
+}
+
+fn cmd_diff(mut a: Args) -> CliResult {
+    let format = a.value(&["--format"])?.unwrap_or_else(|| "text".into());
+    let allow_breaking = a.flag(&["--allow-breaking"]);
+    let no_version_check = a.flag(&["--no-version-check"]);
+    let pos = a.positionals(2)?;
+    let [old_path, new_path] = pos.as_slice() else {
+        return Err(usage_err("diff needs <OLD> and <NEW> dictionaries"));
+    };
+    let old = load_dict(old_path)?;
+    let new = load_dict(new_path)?;
+    let r = diff::diff(&old, &new);
+    let breaking = r.count(diff::Class::Breaking);
+    let version_ok = no_version_check || r.version_ok();
+    let breaking_ok = breaking == 0 || (allow_breaking && r.bump() == diff::Bump::Major);
+    let fail = !version_ok || !breaking_ok;
+    let class = r.class().map_or("NONE", diff::Class::as_str);
+    let mut s = String::new();
+    match format.as_str() {
+        "text" => {
+            for c in &r.changes {
+                let _ = writeln!(s, "{c}");
+            }
+            if !r.changes.is_empty() {
+                s.push('\n');
+            }
+            let _ = writeln!(
+                s,
+                "{}: {} {} -> {}: {class} ({breaking} breaking, {} minor, {} patch)",
+                if fail { "FAIL" } else { "ok" },
+                new.mission.name,
+                r.old_version,
+                r.new_version,
+                r.count(diff::Class::Minor),
+                r.count(diff::Class::Patch),
+            );
+            let _ = writeln!(
+                s,
+                "version: declares {}, changes need {}{}",
+                bump_text(r.bump()),
+                bump_text(r.required_bump()),
+                if no_version_check {
+                    " (not checked)"
+                } else if r.version_ok() {
+                    ""
+                } else {
+                    " (FAIL)"
+                }
+            );
+            if breaking > 0 && !breaking_ok {
+                let _ = writeln!(
+                    s,
+                    "breaking changes are not allowed{}",
+                    if allow_breaking {
+                        " without a major version bump"
+                    } else {
+                        " (pass --allow-breaking with a major version bump)"
+                    }
+                );
+            }
+        }
+        "json" => {
+            let mut o = json::Obj::new();
+            o.str("class", class);
+            o.str("old_version", &r.old_version.to_string());
+            o.str("new_version", &r.new_version.to_string());
+            o.str("declared_bump", bump_text(r.bump()));
+            o.str("required_bump", bump_text(r.required_bump()));
+            o.raw("version_ok", if r.version_ok() { "true" } else { "false" });
+            o.raw("pass", if fail { "false" } else { "true" });
+            let changes: Vec<String> = r
+                .changes
+                .iter()
+                .map(|c| {
+                    let mut x = json::Obj::new();
+                    x.str("class", c.class.as_str());
+                    x.str("path", &c.path);
+                    x.str("message", &c.message);
+                    x.finish()
+                })
+                .collect();
+            o.raw("changes", &format!("[{}]", changes.join(",")));
+            s.push_str(&o.finish());
+            s.push('\n');
+        }
+        other => return Err(usage_err(format!("unknown diff format `{other}`"))),
+    }
+    write_out(&s)?;
+    Ok(u8::from(fail))
+}
+
+// ---------------------------------------------------------------------------
 // fmt / rules
 
 fn cmd_fmt(mut a: Args) -> CliResult {
@@ -582,6 +693,7 @@ fn run(argv: Vec<String>) -> CliResult {
         Some("lint") => cmd_lint(args),
         Some("decode") => cmd_decode(args),
         Some("import") => cmd_import(args),
+        Some("diff") => cmd_diff(args),
         Some("fmt") => cmd_fmt(args),
         Some("rules") => cmd_rules(),
         Some(other) => Err(usage_err(format!("unknown command `{other}`"))),

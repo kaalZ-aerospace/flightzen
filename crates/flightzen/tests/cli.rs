@@ -234,3 +234,32 @@ fn usage_errors() {
     assert_eq!(fz(&["--version"]).status.code(), Some(0));
     assert!(stdout(&fz(&["rules"])).contains("FZ003"));
 }
+
+#[test]
+fn diff_gates_breaking_changes() {
+    let moved = "fixtures/diff/kz-sim-1-moved-field.flightzen";
+    // The moved-field dictionary is itself valid: only diff can catch it.
+    assert_eq!(fz(&["lint", moved]).status.code(), Some(0));
+    let o = fz(&["diff", DICT, moved]);
+    assert_eq!(o.status.code(), Some(1));
+    let s = stdout(&o);
+    assert!(
+        s.contains("BREAKING packet[EPS_HK].field[batt_temp]: offset_bits 32 -> 40"),
+        "{s}"
+    );
+    assert!(s.contains("FAIL: KZ-SIM-1 1.0.0 -> 1.0.0: BREAKING"), "{s}");
+
+    let minor = "fixtures/diff/kz-sim-1-v1.1.0.flightzen";
+    let o = fz(&["diff", DICT, minor]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert!(stdout(&o).contains("MINOR (0 breaking, 3 minor, 0 patch)"));
+    // Going backwards is a downgrade with breaking changes (removals).
+    assert_eq!(fz(&["diff", minor, DICT]).status.code(), Some(1));
+    assert_eq!(fz(&["diff", DICT, DICT]).status.code(), Some(0));
+
+    let o = fz(&["diff", DICT, moved, "--format", "json"]);
+    let s = stdout(&o);
+    assert!(s.starts_with("{\"class\":\"BREAKING\""), "{s}");
+    assert!(s.contains("\"pass\":false"));
+    assert_eq!(fz(&["diff", DICT]).status.code(), Some(2));
+}

@@ -1,0 +1,2265 @@
+# KZ-SIM-1 with a silently moved field (diff fixture: BREAKING, no version bump).
+# KZ-SIM-1: FlightZen reference mission dictionary.
+#
+# A fully synthetic 6U Earth-observation cubesat used for tests, fixtures and
+# demos. It does not describe any real spacecraft, ICD or vendor product.
+#
+# Layout conventions: every telemetry packet is PUS-C TM (service 3,
+# subservice 25 housekeeping) with a CUC 4+2 onboard time and a trailing
+# CRC-16-CCITT packet error control. Field offsets are in bits from the start
+# of application data (after the 13-octet secondary header).
+
+[mission]
+name = "KZ-SIM-1"
+version = "1.0.0"
+endianness = "big"
+spacecraft_id = 0x1A5
+time_code = { kind = "CUC", coarse_octets = 4, fine_octets = 2, epoch = "2000-01-01T00:00:00 TAI" }
+tm_frame = { length = 256, ocf = true, fecf = true, asm = true }
+description = "Synthetic 6U Earth-observation cubesat (FlightZen reference mission)"
+
+# Shared calibrations ----------------------------------------------------------
+
+[[calibration]]
+name = "thermistor_10k"
+kind = "table"
+points = [[0.0, 150.0], [400.0, 95.0], [1000.0, 55.0], [2000.0, 25.0], [3000.0, 0.0], [3600.0, -20.0], [4095.0, -55.0]]
+description = "12-bit ADC count to degC for the 10k NTC thermistors (synthetic curve)"
+
+[[calibration]]
+name = "millivolts"
+kind = "poly"
+coeffs = [0.0, 0.001]
+description = "1 mV per count"
+
+[[calibration]]
+name = "milliamps"
+kind = "poly"
+coeffs = [0.0, 0.001]
+description = "1 mA per count"
+
+[[calibration]]
+name = "centidegrees"
+kind = "poly"
+coeffs = [0.0, 0.01]
+description = "0.01 degC per count (signed)"
+
+
+# --------------------------------------------------------------------------
+[[packet]]
+name = "EPS_HK"
+apid = 0x064
+secondary_header = "pus_tm_v2"
+service = 3
+subservice = 25
+rate_hz = 1.0
+length_bytes = 65
+crc = true
+description = "Electrical power system housekeeping"
+
+  [[packet.field]]
+  name = "batt_voltage"
+  offset_bits = 0
+  type = "u16"
+  calibration = "millivolts"
+  unit = "V"
+  limits = { warn = [6.8, 8.4], alarm = [6.4, 8.6] }
+  description = "Battery pack voltage"
+
+  [[packet.field]]
+  name = "batt_current"
+  offset_bits = 16
+  type = "i16"
+  calibration = "milliamps"
+  unit = "A"
+  limits = { warn = [-3.0, 3.0], alarm = [-4.0, 4.0] }
+  description = "Battery current (positive = charging)"
+
+  [[packet.field]]
+  name = "batt_temp"
+  offset_bits = 40
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [0.0, 40.0], alarm = [-5.0, 45.0] }
+  description = "Battery pack temperature"
+
+  [[packet.field]]
+  name = "batt_soc"
+  offset_bits = 32
+  type = "u8"
+  unit = "%"
+  limits = { warn = [30.0, 100.0], alarm = [20.0, 100.0] }
+  description = "Battery state of charge"
+
+  [[packet.field]]
+  name = "batt_charge_state"
+  offset_bits = 56
+  type = "u2"
+  enum = { 0 = "IDLE", 1 = "CHARGING", 2 = "DISCHARGING", 3 = "FAULT" }
+  description = "Charger state"
+
+  [[packet.field]]
+  name = "eps_mode"
+  offset_bits = 58
+  type = "u3"
+  enum = { 0 = "SAFE", 1 = "NOMINAL", 2 = "PAYLOAD", 3 = "CRITICAL", 4 = "SURVIVAL" }
+  description = "EPS operating mode"
+
+  [[packet.field]]
+  name = "batt_heater_on"
+  offset_bits = 61
+  type = "u1"
+  enum = { 0 = "OFF", 1 = "ON" }
+  description = "Battery heater state"
+
+  [[packet.field]]
+  name = "batt_balancing"
+  offset_bits = 62
+  type = "u1"
+  enum = { 0 = "OFF", 1 = "ON" }
+  description = "Cell balancing active"
+
+  [[packet.field]]
+  name = "sa_px_voltage"
+  offset_bits = 64
+  type = "u16"
+  calibration = "millivolts"
+  unit = "V"
+  limits = { warn = [0.0, 18.0], alarm = [0.0, 20.0] }
+  description = "Solar array px voltage"
+
+  [[packet.field]]
+  name = "sa_px_current"
+  offset_bits = 80
+  type = "u16"
+  calibration = "milliamps"
+  unit = "A"
+  limits = { warn = [0.0, 1.5], alarm = [0.0, 2.0] }
+  description = "Solar array px current"
+
+  [[packet.field]]
+  name = "sa_mx_voltage"
+  offset_bits = 96
+  type = "u16"
+  calibration = "millivolts"
+  unit = "V"
+  limits = { warn = [0.0, 18.0], alarm = [0.0, 20.0] }
+  description = "Solar array mx voltage"
+
+  [[packet.field]]
+  name = "sa_mx_current"
+  offset_bits = 112
+  type = "u16"
+  calibration = "milliamps"
+  unit = "A"
+  limits = { warn = [0.0, 1.5], alarm = [0.0, 2.0] }
+  description = "Solar array mx current"
+
+  [[packet.field]]
+  name = "sa_py_voltage"
+  offset_bits = 128
+  type = "u16"
+  calibration = "millivolts"
+  unit = "V"
+  limits = { warn = [0.0, 18.0], alarm = [0.0, 20.0] }
+  description = "Solar array py voltage"
+
+  [[packet.field]]
+  name = "sa_py_current"
+  offset_bits = 144
+  type = "u16"
+  calibration = "milliamps"
+  unit = "A"
+  limits = { warn = [0.0, 1.5], alarm = [0.0, 2.0] }
+  description = "Solar array py current"
+
+  [[packet.field]]
+  name = "sa_my_voltage"
+  offset_bits = 160
+  type = "u16"
+  calibration = "millivolts"
+  unit = "V"
+  limits = { warn = [0.0, 18.0], alarm = [0.0, 20.0] }
+  description = "Solar array my voltage"
+
+  [[packet.field]]
+  name = "sa_my_current"
+  offset_bits = 176
+  type = "u16"
+  calibration = "milliamps"
+  unit = "A"
+  limits = { warn = [0.0, 1.5], alarm = [0.0, 2.0] }
+  description = "Solar array my current"
+
+  [[packet.field]]
+  name = "sa_pz_voltage"
+  offset_bits = 192
+  type = "u16"
+  calibration = "millivolts"
+  unit = "V"
+  limits = { warn = [0.0, 18.0], alarm = [0.0, 20.0] }
+  description = "Solar array pz voltage"
+
+  [[packet.field]]
+  name = "sa_pz_current"
+  offset_bits = 208
+  type = "u16"
+  calibration = "milliamps"
+  unit = "A"
+  limits = { warn = [0.0, 1.5], alarm = [0.0, 2.0] }
+  description = "Solar array pz current"
+
+  [[packet.field]]
+  name = "sa_dep1_voltage"
+  offset_bits = 224
+  type = "u16"
+  calibration = "millivolts"
+  unit = "V"
+  limits = { warn = [0.0, 18.0], alarm = [0.0, 20.0] }
+  description = "Solar array dep1 voltage"
+
+  [[packet.field]]
+  name = "sa_dep1_current"
+  offset_bits = 240
+  type = "u16"
+  calibration = "milliamps"
+  unit = "A"
+  limits = { warn = [0.0, 1.5], alarm = [0.0, 2.0] }
+  description = "Solar array dep1 current"
+
+  [[packet.field]]
+  name = "sa_dep2_voltage"
+  offset_bits = 256
+  type = "u16"
+  calibration = "millivolts"
+  unit = "V"
+  limits = { warn = [0.0, 18.0], alarm = [0.0, 20.0] }
+  description = "Solar array dep2 voltage"
+
+  [[packet.field]]
+  name = "sa_dep2_current"
+  offset_bits = 272
+  type = "u16"
+  calibration = "milliamps"
+  unit = "A"
+  limits = { warn = [0.0, 1.5], alarm = [0.0, 2.0] }
+  description = "Solar array dep2 current"
+
+  [[packet.field]]
+  name = "sa_dep3_voltage"
+  offset_bits = 288
+  type = "u16"
+  calibration = "millivolts"
+  unit = "V"
+  limits = { warn = [0.0, 18.0], alarm = [0.0, 20.0] }
+  description = "Solar array dep3 voltage"
+
+  [[packet.field]]
+  name = "sa_dep3_current"
+  offset_bits = 304
+  type = "u16"
+  calibration = "milliamps"
+  unit = "A"
+  limits = { warn = [0.0, 1.5], alarm = [0.0, 2.0] }
+  description = "Solar array dep3 current"
+
+  [[packet.field]]
+  name = "bus_3v3_voltage"
+  offset_bits = 320
+  type = "u16"
+  calibration = "millivolts"
+  unit = "V"
+  limits = { warn = [3.2, 3.4], alarm = [3.1, 3.5] }
+  description = "3v3 rail voltage"
+
+  [[packet.field]]
+  name = "bus_3v3_current"
+  offset_bits = 336
+  type = "u16"
+  calibration = "milliamps"
+  unit = "A"
+  limits = { warn = [0.0, 2.0], alarm = [0.0, 3.0] }
+  description = "3v3 rail current"
+
+  [[packet.field]]
+  name = "bus_5v_voltage"
+  offset_bits = 352
+  type = "u16"
+  calibration = "millivolts"
+  unit = "V"
+  limits = { warn = [4.9, 5.1], alarm = [4.8, 5.2] }
+  description = "5v rail voltage"
+
+  [[packet.field]]
+  name = "bus_5v_current"
+  offset_bits = 368
+  type = "u16"
+  calibration = "milliamps"
+  unit = "A"
+  limits = { warn = [0.0, 2.0], alarm = [0.0, 3.0] }
+  description = "5v rail current"
+
+  [[packet.field]]
+  name = "bus_12v_voltage"
+  offset_bits = 384
+  type = "u16"
+  calibration = "millivolts"
+  unit = "V"
+  limits = { warn = [11.8, 12.2], alarm = [11.5, 12.5] }
+  description = "12v rail voltage"
+
+  [[packet.field]]
+  name = "bus_12v_current"
+  offset_bits = 400
+  type = "u16"
+  calibration = "milliamps"
+  unit = "A"
+  limits = { warn = [0.0, 2.0], alarm = [0.0, 3.0] }
+  description = "12v rail current"
+
+  [[packet.field]]
+  name = "sw_obc"
+  offset_bits = 416
+  type = "u1"
+  enum = { 0 = "OFF", 1 = "ON" }
+  description = "Power switch obc"
+
+  [[packet.field]]
+  name = "sw_adcs"
+  offset_bits = 417
+  type = "u1"
+  enum = { 0 = "OFF", 1 = "ON" }
+  description = "Power switch adcs"
+
+  [[packet.field]]
+  name = "sw_ttc"
+  offset_bits = 418
+  type = "u1"
+  enum = { 0 = "OFF", 1 = "ON" }
+  description = "Power switch ttc"
+
+  [[packet.field]]
+  name = "sw_payload"
+  offset_bits = 419
+  type = "u1"
+  enum = { 0 = "OFF", 1 = "ON" }
+  description = "Power switch payload"
+
+  [[packet.field]]
+  name = "sw_xband"
+  offset_bits = 420
+  type = "u1"
+  enum = { 0 = "OFF", 1 = "ON" }
+  description = "Power switch xband"
+
+  [[packet.field]]
+  name = "sw_gnss"
+  offset_bits = 421
+  type = "u1"
+  enum = { 0 = "OFF", 1 = "ON" }
+  description = "Power switch gnss"
+
+  [[packet.field]]
+  name = "sw_rw"
+  offset_bits = 422
+  type = "u1"
+  enum = { 0 = "OFF", 1 = "ON" }
+  description = "Power switch rw"
+
+  [[packet.field]]
+  name = "sw_heaters"
+  offset_bits = 423
+  type = "u1"
+  enum = { 0 = "OFF", 1 = "ON" }
+  description = "Power switch heaters"
+
+  [[packet.field]]
+  name = "sw_mtq"
+  offset_bits = 424
+  type = "u1"
+  enum = { 0 = "OFF", 1 = "ON" }
+  description = "Power switch mtq"
+
+  [[packet.field]]
+  name = "sw_st"
+  offset_bits = 425
+  type = "u1"
+  enum = { 0 = "OFF", 1 = "ON" }
+  description = "Power switch st"
+
+  [[packet.field]]
+  name = "sw_spare1"
+  offset_bits = 426
+  type = "u1"
+  enum = { 0 = "OFF", 1 = "ON" }
+  description = "Power switch spare1"
+
+  [[packet.field]]
+  name = "sw_spare2"
+  offset_bits = 427
+  type = "u1"
+  enum = { 0 = "OFF", 1 = "ON" }
+  description = "Power switch spare2"
+
+  [[packet.field]]
+  name = "mppt_temp"
+  offset_bits = 432
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-10.0, 45.0], alarm = [-20.0, 60.0] }
+  description = "MPPT board temperature"
+
+  [[packet.field]]
+  name = "eps_board_temp"
+  offset_bits = 448
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-10.0, 45.0], alarm = [-20.0, 60.0] }
+  description = "EPS board temperature"
+
+  [[packet.field]]
+  name = "eps_reboot_count"
+  offset_bits = 464
+  type = "u16"
+  description = "EPS reboot counter"
+
+  [[packet.field]]
+  name = "latchup_count"
+  offset_bits = 480
+  type = "u8"
+  description = "Latch-up events since reset"
+
+  [[packet.field]]
+  name = "total_power_in"
+  offset_bits = 488
+  type = "u16"
+  calibration = { kind = "poly", coeffs = [0.0, 0.01] }
+  unit = "W"
+  limits = { warn = [0.0, 40.0], alarm = [0.0, 50.0] }
+  description = "Total solar input power"
+
+  [[packet.field]]
+  name = "total_power_out"
+  offset_bits = 504
+  type = "u16"
+  calibration = { kind = "poly", coeffs = [0.0, 0.01] }
+  unit = "W"
+  limits = { warn = [0.0, 35.0], alarm = [0.0, 45.0] }
+  description = "Total load power"
+
+# --------------------------------------------------------------------------
+[[packet]]
+name = "ADCS_HK"
+apid = 0x065
+secondary_header = "pus_tm_v2"
+service = 3
+subservice = 25
+rate_hz = 2.0
+length_bytes = 83
+crc = true
+description = "Attitude determination and control housekeeping"
+
+  [[packet.field]]
+  name = "adcs_mode"
+  offset_bits = 0
+  type = "u4"
+  enum = { 0 = "OFF", 1 = "DETUMBLE", 2 = "SUN_POINT", 3 = "NADIR", 4 = "TARGET", 5 = "SAFE" }
+  description = "ADCS mode"
+
+  [[packet.field]]
+  name = "st_valid"
+  offset_bits = 4
+  type = "u1"
+  enum = { 0 = "INVALID", 1 = "VALID" }
+  description = "Star tracker solution valid"
+
+  [[packet.field]]
+  name = "ss_valid"
+  offset_bits = 5
+  type = "u1"
+  enum = { 0 = "INVALID", 1 = "VALID" }
+  description = "Sun sensor solution valid"
+
+  [[packet.field]]
+  name = "mag_valid"
+  offset_bits = 6
+  type = "u1"
+  enum = { 0 = "INVALID", 1 = "VALID" }
+  description = "Magnetometer valid"
+
+  [[packet.field]]
+  name = "eclipse"
+  offset_bits = 7
+  type = "u1"
+  enum = { 0 = "SUNLIT", 1 = "ECLIPSE" }
+  description = "Spacecraft in eclipse"
+
+  [[packet.field]]
+  name = "att_q1"
+  offset_bits = 8
+  type = "f32"
+  unit = "1"
+  description = "Estimated attitude quaternion q1"
+
+  [[packet.field]]
+  name = "att_q2"
+  offset_bits = 40
+  type = "f32"
+  unit = "1"
+  description = "Estimated attitude quaternion q2"
+
+  [[packet.field]]
+  name = "att_q3"
+  offset_bits = 72
+  type = "f32"
+  unit = "1"
+  description = "Estimated attitude quaternion q3"
+
+  [[packet.field]]
+  name = "att_q4"
+  offset_bits = 104
+  type = "f32"
+  unit = "1"
+  description = "Estimated attitude quaternion q4"
+
+  [[packet.field]]
+  name = "rate_x"
+  offset_bits = 136
+  type = "f32"
+  unit = "deg/s"
+  limits = { warn = [-2.0, 2.0], alarm = [-5.0, 5.0] }
+  description = "Body rate about x"
+
+  [[packet.field]]
+  name = "rate_y"
+  offset_bits = 168
+  type = "f32"
+  unit = "deg/s"
+  limits = { warn = [-2.0, 2.0], alarm = [-5.0, 5.0] }
+  description = "Body rate about y"
+
+  [[packet.field]]
+  name = "rate_z"
+  offset_bits = 200
+  type = "f32"
+  unit = "deg/s"
+  limits = { warn = [-2.0, 2.0], alarm = [-5.0, 5.0] }
+  description = "Body rate about z"
+
+  [[packet.field]]
+  name = "mag_x"
+  offset_bits = 232
+  type = "i16"
+  calibration = { kind = "poly", coeffs = [0.0, 2.0] }
+  unit = "nT"
+  description = "Magnetic field x"
+
+  [[packet.field]]
+  name = "mag_y"
+  offset_bits = 248
+  type = "i16"
+  calibration = { kind = "poly", coeffs = [0.0, 2.0] }
+  unit = "nT"
+  description = "Magnetic field y"
+
+  [[packet.field]]
+  name = "mag_z"
+  offset_bits = 264
+  type = "i16"
+  calibration = { kind = "poly", coeffs = [0.0, 2.0] }
+  unit = "nT"
+  description = "Magnetic field z"
+
+  [[packet.field]]
+  name = "sun_x"
+  offset_bits = 280
+  type = "i16"
+  calibration = { kind = "poly", coeffs = [0.0, 3.051850947599719e-05] }
+  unit = "1"
+  description = "Sun vector x (unit vector)"
+
+  [[packet.field]]
+  name = "sun_y"
+  offset_bits = 296
+  type = "i16"
+  calibration = { kind = "poly", coeffs = [0.0, 3.051850947599719e-05] }
+  unit = "1"
+  description = "Sun vector y (unit vector)"
+
+  [[packet.field]]
+  name = "sun_z"
+  offset_bits = 312
+  type = "i16"
+  calibration = { kind = "poly", coeffs = [0.0, 3.051850947599719e-05] }
+  unit = "1"
+  description = "Sun vector z (unit vector)"
+
+  [[packet.field]]
+  name = "rw1_speed"
+  offset_bits = 328
+  type = "i16"
+  unit = "rpm"
+  limits = { warn = [-5000.0, 5000.0], alarm = [-6000.0, 6000.0] }
+  description = "Reaction wheel 1 speed"
+
+  [[packet.field]]
+  name = "rw2_speed"
+  offset_bits = 344
+  type = "i16"
+  unit = "rpm"
+  limits = { warn = [-5000.0, 5000.0], alarm = [-6000.0, 6000.0] }
+  description = "Reaction wheel 2 speed"
+
+  [[packet.field]]
+  name = "rw3_speed"
+  offset_bits = 360
+  type = "i16"
+  unit = "rpm"
+  limits = { warn = [-5000.0, 5000.0], alarm = [-6000.0, 6000.0] }
+  description = "Reaction wheel 3 speed"
+
+  [[packet.field]]
+  name = "rw4_speed"
+  offset_bits = 376
+  type = "i16"
+  unit = "rpm"
+  limits = { warn = [-5000.0, 5000.0], alarm = [-6000.0, 6000.0] }
+  description = "Reaction wheel 4 speed"
+
+  [[packet.field]]
+  name = "rw1_current"
+  offset_bits = 392
+  type = "u16"
+  calibration = "milliamps"
+  unit = "A"
+  limits = { warn = [0.0, 0.4], alarm = [0.0, 0.6] }
+  description = "Reaction wheel 1 current"
+
+  [[packet.field]]
+  name = "rw2_current"
+  offset_bits = 408
+  type = "u16"
+  calibration = "milliamps"
+  unit = "A"
+  limits = { warn = [0.0, 0.4], alarm = [0.0, 0.6] }
+  description = "Reaction wheel 2 current"
+
+  [[packet.field]]
+  name = "rw3_current"
+  offset_bits = 424
+  type = "u16"
+  calibration = "milliamps"
+  unit = "A"
+  limits = { warn = [0.0, 0.4], alarm = [0.0, 0.6] }
+  description = "Reaction wheel 3 current"
+
+  [[packet.field]]
+  name = "rw4_current"
+  offset_bits = 440
+  type = "u16"
+  calibration = "milliamps"
+  unit = "A"
+  limits = { warn = [0.0, 0.4], alarm = [0.0, 0.6] }
+  description = "Reaction wheel 4 current"
+
+  [[packet.field]]
+  name = "rw1_temp"
+  offset_bits = 456
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-10.0, 45.0], alarm = [-20.0, 60.0] }
+  description = "Reaction wheel 1 temperature"
+
+  [[packet.field]]
+  name = "rw2_temp"
+  offset_bits = 472
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-10.0, 45.0], alarm = [-20.0, 60.0] }
+  description = "Reaction wheel 2 temperature"
+
+  [[packet.field]]
+  name = "rw3_temp"
+  offset_bits = 488
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-10.0, 45.0], alarm = [-20.0, 60.0] }
+  description = "Reaction wheel 3 temperature"
+
+  [[packet.field]]
+  name = "rw4_temp"
+  offset_bits = 504
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-10.0, 45.0], alarm = [-20.0, 60.0] }
+  description = "Reaction wheel 4 temperature"
+
+  [[packet.field]]
+  name = "mtq_x_dipole"
+  offset_bits = 520
+  type = "i16"
+  calibration = { kind = "poly", coeffs = [0.0, 0.0001] }
+  unit = "A.m2"
+  limits = { warn = [-0.2, 0.2], alarm = [-0.25, 0.25] }
+  description = "Magnetorquer x commanded dipole"
+
+  [[packet.field]]
+  name = "mtq_y_dipole"
+  offset_bits = 536
+  type = "i16"
+  calibration = { kind = "poly", coeffs = [0.0, 0.0001] }
+  unit = "A.m2"
+  limits = { warn = [-0.2, 0.2], alarm = [-0.25, 0.25] }
+  description = "Magnetorquer y commanded dipole"
+
+  [[packet.field]]
+  name = "mtq_z_dipole"
+  offset_bits = 552
+  type = "i16"
+  calibration = { kind = "poly", coeffs = [0.0, 0.0001] }
+  unit = "A.m2"
+  limits = { warn = [-0.2, 0.2], alarm = [-0.25, 0.25] }
+  description = "Magnetorquer z commanded dipole"
+
+  [[packet.field]]
+  name = "gyro_temp"
+  offset_bits = 568
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-10.0, 45.0], alarm = [-20.0, 60.0] }
+  description = "Gyro temperature"
+
+  [[packet.field]]
+  name = "st_temp"
+  offset_bits = 584
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-10.0, 45.0], alarm = [-20.0, 60.0] }
+  description = "Star tracker temperature"
+
+  [[packet.field]]
+  name = "pointing_error"
+  offset_bits = 600
+  type = "f32"
+  unit = "deg"
+  limits = { warn = [0.0, 0.5], alarm = [0.0, 2.0] }
+  description = "Pointing error vs target"
+
+  [[packet.field]]
+  name = "est_covariance"
+  offset_bits = 632
+  type = "f32"
+  unit = "deg2"
+  description = "Attitude estimate covariance trace"
+
+# --------------------------------------------------------------------------
+[[packet]]
+name = "OBC_HK"
+apid = 0x066
+secondary_header = "pus_tm_v2"
+service = 3
+subservice = 25
+rate_hz = 1.0
+length_bytes = 37
+crc = true
+description = "On-board computer housekeeping"
+
+  [[packet.field]]
+  name = "obc_mode"
+  offset_bits = 0
+  type = "u3"
+  enum = { 0 = "BOOT", 1 = "SAFE", 2 = "NOMINAL", 3 = "MAINTENANCE" }
+  description = "OBC mode"
+
+  [[packet.field]]
+  name = "last_reset_cause"
+  offset_bits = 3
+  type = "u4"
+  enum = { 0 = "POWER_ON", 1 = "WATCHDOG", 2 = "COMMANDED", 3 = "BROWNOUT", 4 = "EXCEPTION", 5 = "LATCHUP" }
+  description = "Cause of last reset"
+
+  [[packet.field]]
+  name = "active_image"
+  offset_bits = 7
+  type = "u1"
+  enum = { 0 = "GOLDEN", 1 = "UPDATE" }
+  description = "Running software image"
+
+  [[packet.field]]
+  name = "uptime"
+  offset_bits = 8
+  type = "u32"
+  unit = "s"
+  description = "Time since last reset"
+
+  [[packet.field]]
+  name = "boot_count"
+  offset_bits = 40
+  type = "u16"
+  description = "Boot counter"
+
+  [[packet.field]]
+  name = "cpu_load"
+  offset_bits = 56
+  type = "u8"
+  unit = "%"
+  limits = { warn = [0.0, 80.0], alarm = [0.0, 95.0] }
+  description = "CPU load"
+
+  [[packet.field]]
+  name = "mem_used"
+  offset_bits = 64
+  type = "u8"
+  unit = "%"
+  limits = { warn = [0.0, 85.0], alarm = [0.0, 95.0] }
+  description = "RAM used"
+
+  [[packet.field]]
+  name = "fs_free"
+  offset_bits = 72
+  type = "u32"
+  unit = "kB"
+  description = "Free flash file-system space"
+
+  [[packet.field]]
+  name = "obc_temp"
+  offset_bits = 104
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-10.0, 45.0], alarm = [-20.0, 60.0] }
+  description = "OBC board temperature"
+
+  [[packet.field]]
+  name = "tc_accepted"
+  offset_bits = 120
+  type = "u16"
+  description = "Telecommands accepted"
+
+  [[packet.field]]
+  name = "tc_rejected"
+  offset_bits = 136
+  type = "u16"
+  description = "Telecommands rejected"
+
+  [[packet.field]]
+  name = "tm_generated"
+  offset_bits = 152
+  type = "u32"
+  description = "Telemetry packets generated"
+
+  [[packet.field]]
+  name = "watchdog_kicks"
+  offset_bits = 184
+  type = "u16"
+  description = "Watchdog kicks since reset"
+
+  [[packet.field]]
+  name = "edac_single"
+  offset_bits = 200
+  type = "u16"
+  description = "EDAC single-bit corrections"
+
+  [[packet.field]]
+  name = "edac_double"
+  offset_bits = 216
+  type = "u16"
+  unit = "count"
+  limits = { warn = [0.0, 0.0], alarm = [0.0, 5.0] }
+  description = "EDAC double-bit errors"
+
+  [[packet.field]]
+  name = "time_sync"
+  offset_bits = 232
+  type = "u2"
+  enum = { 0 = "FREE_RUNNING", 1 = "GNSS", 2 = "GROUND" }
+  description = "Onboard time source"
+
+  [[packet.field]]
+  name = "sd_card_ok"
+  offset_bits = 234
+  type = "u1"
+  enum = { 0 = "FAULT", 1 = "OK" }
+  description = "SD card healthy"
+
+  [[packet.field]]
+  name = "hk_enabled"
+  offset_bits = 235
+  type = "u1"
+  enum = { 0 = "DISABLED", 1 = "ENABLED" }
+  description = "Periodic housekeeping enabled"
+
+  [[packet.field]]
+  name = "queue_depth"
+  offset_bits = 240
+  type = "u8"
+  description = "Time-tagged command queue depth"
+
+  [[packet.field]]
+  name = "last_tc_service"
+  offset_bits = 248
+  type = "u8"
+  description = "PUS service of the last accepted telecommand"
+
+  [[packet.field]]
+  name = "last_tc_subservice"
+  offset_bits = 256
+  type = "u8"
+  description = "PUS subservice of the last accepted telecommand"
+
+  [[packet.field]]
+  name = "clock_drift"
+  offset_bits = 264
+  type = "i32"
+  calibration = { kind = "poly", coeffs = [0.0, 1e-06] }
+  unit = "s"
+  description = "Estimated onboard clock drift"
+
+# --------------------------------------------------------------------------
+[[packet]]
+name = "TTC_HK"
+apid = 0x067
+secondary_header = "pus_tm_v2"
+service = 3
+subservice = 25
+rate_hz = 1.0
+length_bytes = 31
+crc = true
+description = "S-band TT&C transceiver and X-band transmitter housekeeping"
+
+  [[packet.field]]
+  name = "rx_rssi"
+  offset_bits = 0
+  type = "i16"
+  calibration = { kind = "poly", coeffs = [0.0, 0.1] }
+  unit = "dBm"
+  limits = { warn = [-120.0, -40.0], alarm = [-130.0, -30.0] }
+  description = "Uplink RSSI"
+
+  [[packet.field]]
+  name = "rx_locked"
+  offset_bits = 16
+  type = "u1"
+  enum = { 0 = "UNLOCKED", 1 = "LOCKED" }
+  description = "Uplink carrier lock"
+
+  [[packet.field]]
+  name = "tx_on"
+  offset_bits = 17
+  type = "u1"
+  enum = { 0 = "OFF", 1 = "ON" }
+  description = "S-band transmitter"
+
+  [[packet.field]]
+  name = "beacon_enabled"
+  offset_bits = 18
+  type = "u1"
+  enum = { 0 = "OFF", 1 = "ON" }
+  description = "Beacon enabled"
+
+  [[packet.field]]
+  name = "xband_on"
+  offset_bits = 19
+  type = "u1"
+  enum = { 0 = "OFF", 1 = "ON" }
+  description = "X-band transmitter"
+
+  [[packet.field]]
+  name = "sband_rate"
+  offset_bits = 20
+  type = "u2"
+  enum = { 0 = "R9K6", 1 = "R38K4", 2 = "R115K2", 3 = "R1M" }
+  description = "S-band downlink rate"
+
+  [[packet.field]]
+  name = "xband_rate"
+  offset_bits = 22
+  type = "u2"
+  enum = { 0 = "R25M", 1 = "R50M", 2 = "R100M", 3 = "R150M" }
+  description = "X-band downlink rate"
+
+  [[packet.field]]
+  name = "rf_fwd_power"
+  offset_bits = 24
+  type = "u16"
+  unit = "mW"
+  limits = { warn = [0.0, 2200.0], alarm = [0.0, 2500.0] }
+  description = "S-band forward power"
+
+  [[packet.field]]
+  name = "rf_refl_power"
+  offset_bits = 40
+  type = "u16"
+  unit = "mW"
+  limits = { warn = [0.0, 200.0], alarm = [0.0, 400.0] }
+  description = "S-band reflected power"
+
+  [[packet.field]]
+  name = "pa_temp"
+  offset_bits = 56
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-10.0, 55.0], alarm = [-20.0, 70.0] }
+  description = "S-band PA temperature"
+
+  [[packet.field]]
+  name = "xband_pa_temp"
+  offset_bits = 72
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-10.0, 55.0], alarm = [-20.0, 70.0] }
+  description = "X-band PA temperature"
+
+  [[packet.field]]
+  name = "doppler"
+  offset_bits = 88
+  type = "i32"
+  unit = "Hz"
+  description = "Measured uplink Doppler offset"
+
+  [[packet.field]]
+  name = "uplink_frames"
+  offset_bits = 120
+  type = "u16"
+  description = "Uplink frames received"
+
+  [[packet.field]]
+  name = "frame_err_count"
+  offset_bits = 136
+  type = "u16"
+  unit = "count"
+  limits = { warn = [0.0, 10.0], alarm = [0.0, 100.0] }
+  description = "Uplink frames with errors"
+
+  [[packet.field]]
+  name = "downlink_frames"
+  offset_bits = 152
+  type = "u32"
+  description = "Downlink frames sent"
+
+  [[packet.field]]
+  name = "xband_bytes"
+  offset_bits = 184
+  type = "u32"
+  unit = "B"
+  description = "X-band bytes sent this pass"
+
+  [[packet.field]]
+  name = "ttc_board_temp"
+  offset_bits = 216
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-10.0, 45.0], alarm = [-20.0, 60.0] }
+  description = "TT&C board temperature"
+
+  [[packet.field]]
+  name = "ttc_current"
+  offset_bits = 232
+  type = "u16"
+  calibration = "milliamps"
+  unit = "A"
+  limits = { warn = [0.0, 1.2], alarm = [0.0, 1.5] }
+  description = "TT&C current"
+
+# --------------------------------------------------------------------------
+[[packet]]
+name = "THERMAL_HK"
+apid = 0x068
+secondary_header = "pus_tm_v2"
+service = 3
+subservice = 25
+rate_hz = 0.2
+length_bytes = 55
+crc = true
+description = "Thermal control housekeeping"
+
+  [[packet.field]]
+  name = "t_px_panel"
+  offset_bits = 0
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-30.0, 70.0], alarm = [-40.0, 85.0] }
+  description = "Temperature px_panel"
+
+  [[packet.field]]
+  name = "t_mx_panel"
+  offset_bits = 16
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-30.0, 70.0], alarm = [-40.0, 85.0] }
+  description = "Temperature mx_panel"
+
+  [[packet.field]]
+  name = "t_py_panel"
+  offset_bits = 32
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-30.0, 70.0], alarm = [-40.0, 85.0] }
+  description = "Temperature py_panel"
+
+  [[packet.field]]
+  name = "t_my_panel"
+  offset_bits = 48
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-30.0, 70.0], alarm = [-40.0, 85.0] }
+  description = "Temperature my_panel"
+
+  [[packet.field]]
+  name = "t_pz_panel"
+  offset_bits = 64
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-30.0, 70.0], alarm = [-40.0, 85.0] }
+  description = "Temperature pz_panel"
+
+  [[packet.field]]
+  name = "t_mz_panel"
+  offset_bits = 80
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-30.0, 70.0], alarm = [-40.0, 85.0] }
+  description = "Temperature mz_panel"
+
+  [[packet.field]]
+  name = "t_dep1"
+  offset_bits = 96
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-30.0, 70.0], alarm = [-40.0, 85.0] }
+  description = "Temperature dep1"
+
+  [[packet.field]]
+  name = "t_dep2"
+  offset_bits = 112
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-30.0, 70.0], alarm = [-40.0, 85.0] }
+  description = "Temperature dep2"
+
+  [[packet.field]]
+  name = "t_dep3"
+  offset_bits = 128
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-30.0, 70.0], alarm = [-40.0, 85.0] }
+  description = "Temperature dep3"
+
+  [[packet.field]]
+  name = "t_dep4"
+  offset_bits = 144
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-30.0, 70.0], alarm = [-40.0, 85.0] }
+  description = "Temperature dep4"
+
+  [[packet.field]]
+  name = "t_batt_a"
+  offset_bits = 160
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-5.0, 40.0], alarm = [-15.0, 50.0] }
+  description = "Temperature batt_a"
+
+  [[packet.field]]
+  name = "t_batt_b"
+  offset_bits = 176
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-5.0, 40.0], alarm = [-15.0, 50.0] }
+  description = "Temperature batt_b"
+
+  [[packet.field]]
+  name = "t_obc_frame"
+  offset_bits = 192
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-5.0, 40.0], alarm = [-15.0, 50.0] }
+  description = "Temperature obc_frame"
+
+  [[packet.field]]
+  name = "t_rw_bracket"
+  offset_bits = 208
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-5.0, 40.0], alarm = [-15.0, 50.0] }
+  description = "Temperature rw_bracket"
+
+  [[packet.field]]
+  name = "t_st_baffle"
+  offset_bits = 224
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-5.0, 40.0], alarm = [-15.0, 50.0] }
+  description = "Temperature st_baffle"
+
+  [[packet.field]]
+  name = "t_cam_lens"
+  offset_bits = 240
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-5.0, 40.0], alarm = [-15.0, 50.0] }
+  description = "Temperature cam_lens"
+
+  [[packet.field]]
+  name = "t_cam_body"
+  offset_bits = 256
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-5.0, 40.0], alarm = [-15.0, 50.0] }
+  description = "Temperature cam_body"
+
+  [[packet.field]]
+  name = "t_cam_fpa"
+  offset_bits = 272
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-5.0, 40.0], alarm = [-15.0, 50.0] }
+  description = "Temperature cam_fpa"
+
+  [[packet.field]]
+  name = "t_xband_base"
+  offset_bits = 288
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-5.0, 40.0], alarm = [-15.0, 50.0] }
+  description = "Temperature xband_base"
+
+  [[packet.field]]
+  name = "t_sband_base"
+  offset_bits = 304
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-5.0, 40.0], alarm = [-15.0, 50.0] }
+  description = "Temperature sband_base"
+
+  [[packet.field]]
+  name = "t_prop_bay"
+  offset_bits = 320
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-5.0, 40.0], alarm = [-15.0, 50.0] }
+  description = "Temperature prop_bay"
+
+  [[packet.field]]
+  name = "t_gnss_ant"
+  offset_bits = 336
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-30.0, 70.0], alarm = [-40.0, 85.0] }
+  description = "Temperature gnss_ant"
+
+  [[packet.field]]
+  name = "t_radiator_a"
+  offset_bits = 352
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-30.0, 70.0], alarm = [-40.0, 85.0] }
+  description = "Temperature radiator_a"
+
+  [[packet.field]]
+  name = "t_radiator_b"
+  offset_bits = 368
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-30.0, 70.0], alarm = [-40.0, 85.0] }
+  description = "Temperature radiator_b"
+
+  [[packet.field]]
+  name = "htr1_duty"
+  offset_bits = 384
+  type = "u8"
+  unit = "%"
+  limits = { warn = [0.0, 90.0], alarm = [0.0, 100.0] }
+  description = "Heater 1 duty cycle"
+
+  [[packet.field]]
+  name = "htr2_duty"
+  offset_bits = 392
+  type = "u8"
+  unit = "%"
+  limits = { warn = [0.0, 90.0], alarm = [0.0, 100.0] }
+  description = "Heater 2 duty cycle"
+
+  [[packet.field]]
+  name = "htr3_duty"
+  offset_bits = 400
+  type = "u8"
+  unit = "%"
+  limits = { warn = [0.0, 90.0], alarm = [0.0, 100.0] }
+  description = "Heater 3 duty cycle"
+
+  [[packet.field]]
+  name = "htr4_duty"
+  offset_bits = 408
+  type = "u8"
+  unit = "%"
+  limits = { warn = [0.0, 90.0], alarm = [0.0, 100.0] }
+  description = "Heater 4 duty cycle"
+
+  [[packet.field]]
+  name = "htr5_duty"
+  offset_bits = 416
+  type = "u8"
+  unit = "%"
+  limits = { warn = [0.0, 90.0], alarm = [0.0, 100.0] }
+  description = "Heater 5 duty cycle"
+
+  [[packet.field]]
+  name = "htr6_duty"
+  offset_bits = 424
+  type = "u8"
+  unit = "%"
+  limits = { warn = [0.0, 90.0], alarm = [0.0, 100.0] }
+  description = "Heater 6 duty cycle"
+
+  [[packet.field]]
+  name = "htr_enable_mask"
+  offset_bits = 432
+  type = "u6"
+  description = "Heater enable bit mask"
+
+  [[packet.field]]
+  name = "tcs_mode"
+  offset_bits = 438
+  type = "u2"
+  enum = { 0 = "OFF", 1 = "AUTO", 2 = "MANUAL" }
+  description = "Thermal control mode"
+
+# --------------------------------------------------------------------------
+[[packet]]
+name = "PAYLOAD_HK"
+apid = 0x069
+secondary_header = "pus_tm_v2"
+service = 3
+subservice = 25
+rate_hz = 1.0
+length_bytes = 29
+crc = true
+description = "Multispectral imager housekeeping"
+
+  [[packet.field]]
+  name = "pl_mode"
+  offset_bits = 0
+  type = "u3"
+  enum = { 0 = "OFF", 1 = "STANDBY", 2 = "IMAGING", 3 = "READOUT", 4 = "CALIBRATION" }
+  description = "Imager mode"
+
+  [[packet.field]]
+  name = "pl_power"
+  offset_bits = 3
+  type = "u1"
+  enum = { 0 = "OFF", 1 = "ON" }
+  description = "Imager power"
+
+  [[packet.field]]
+  name = "band_blue"
+  offset_bits = 4
+  type = "u1"
+  enum = { 0 = "OFF", 1 = "ON" }
+  description = "Blue band enabled"
+
+  [[packet.field]]
+  name = "band_green"
+  offset_bits = 5
+  type = "u1"
+  enum = { 0 = "OFF", 1 = "ON" }
+  description = "Green band enabled"
+
+  [[packet.field]]
+  name = "band_red"
+  offset_bits = 6
+  type = "u1"
+  enum = { 0 = "OFF", 1 = "ON" }
+  description = "Red band enabled"
+
+  [[packet.field]]
+  name = "band_nir"
+  offset_bits = 7
+  type = "u1"
+  enum = { 0 = "OFF", 1 = "ON" }
+  description = "NIR band enabled"
+
+  [[packet.field]]
+  name = "gain"
+  offset_bits = 8
+  type = "u2"
+  enum = { 0 = "X1", 1 = "X2", 2 = "X4", 3 = "X8" }
+  description = "Detector gain"
+
+  [[packet.field]]
+  name = "compression"
+  offset_bits = 10
+  type = "u2"
+  enum = { 0 = "NONE", 1 = "LOSSLESS", 2 = "CCSDS122" }
+  description = "Image compression"
+
+  [[packet.field]]
+  name = "fpa_temp"
+  offset_bits = 16
+  type = "i16"
+  calibration = "centidegrees"
+  unit = "degC"
+  limits = { warn = [-10.0, 25.0], alarm = [-20.0, 35.0] }
+  description = "Focal plane temperature"
+
+  [[packet.field]]
+  name = "optics_temp_a"
+  offset_bits = 32
+  type = "i16"
+  calibration = "centidegrees"
+  unit = "degC"
+  limits = { warn = [10.0, 30.0], alarm = [5.0, 35.0] }
+  description = "Optics temperature A"
+
+  [[packet.field]]
+  name = "optics_temp_b"
+  offset_bits = 48
+  type = "i16"
+  calibration = "centidegrees"
+  unit = "degC"
+  limits = { warn = [10.0, 30.0], alarm = [5.0, 35.0] }
+  description = "Optics temperature B"
+
+  [[packet.field]]
+  name = "fpga_temp"
+  offset_bits = 64
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-10.0, 45.0], alarm = [-20.0, 60.0] }
+  description = "Payload FPGA temperature"
+
+  [[packet.field]]
+  name = "focus_position"
+  offset_bits = 80
+  type = "u16"
+  unit = "step"
+  limits = { warn = [100.0, 3900.0], alarm = [0.0, 4095.0] }
+  description = "Focus mechanism position"
+
+  [[packet.field]]
+  name = "exposure"
+  offset_bits = 96
+  type = "u32"
+  unit = "us"
+  description = "Exposure time"
+
+  [[packet.field]]
+  name = "images_captured"
+  offset_bits = 128
+  type = "u16"
+  description = "Images captured since power-on"
+
+  [[packet.field]]
+  name = "images_stored"
+  offset_bits = 144
+  type = "u16"
+  description = "Images in mass memory"
+
+  [[packet.field]]
+  name = "storage_used"
+  offset_bits = 160
+  type = "u8"
+  unit = "%"
+  limits = { warn = [0.0, 85.0], alarm = [0.0, 95.0] }
+  description = "Mass memory used"
+
+  [[packet.field]]
+  name = "ccd_voltage"
+  offset_bits = 168
+  type = "u16"
+  calibration = "millivolts"
+  unit = "V"
+  limits = { warn = [14.5, 15.5], alarm = [14.0, 16.0] }
+  description = "Detector bias voltage"
+
+  [[packet.field]]
+  name = "pl_current"
+  offset_bits = 184
+  type = "u16"
+  calibration = "milliamps"
+  unit = "A"
+  limits = { warn = [0.0, 1.8], alarm = [0.0, 2.2] }
+  description = "Payload current"
+
+  [[packet.field]]
+  name = "last_image_id"
+  offset_bits = 200
+  type = "u32"
+  description = "Identifier of the last image"
+
+# --------------------------------------------------------------------------
+[[packet]]
+name = "GNSS_NAV"
+apid = 0x06A
+secondary_header = "pus_tm_v2"
+service = 3
+subservice = 25
+rate_hz = 1.0
+length_bytes = 36
+crc = true
+description = "GNSS receiver navigation solution (receiver block is little-endian)"
+
+  [[packet.field]]
+  name = "fix_type"
+  offset_bits = 0
+  type = "u2"
+  enum = { 0 = "NONE", 1 = "FIX_2D", 2 = "FIX_3D" }
+  description = "Fix type"
+
+  [[packet.field]]
+  name = "gnss_antenna_ok"
+  offset_bits = 2
+  type = "u1"
+  enum = { 0 = "FAULT", 1 = "OK" }
+  description = "Antenna status"
+
+  [[packet.field]]
+  name = "num_sats"
+  offset_bits = 8
+  type = "u8"
+  description = "Satellites used"
+
+  [[packet.field]]
+  name = "pos_x"
+  offset_bits = 16
+  type = "i32"
+  calibration = { kind = "poly", coeffs = [0.0, 0.01] }
+  unit = "m"
+  description = "ECEF position x"
+
+  [[packet.field]]
+  name = "pos_y"
+  offset_bits = 48
+  type = "i32"
+  calibration = { kind = "poly", coeffs = [0.0, 0.01] }
+  unit = "m"
+  description = "ECEF position y"
+
+  [[packet.field]]
+  name = "pos_z"
+  offset_bits = 80
+  type = "i32"
+  calibration = { kind = "poly", coeffs = [0.0, 0.01] }
+  unit = "m"
+  description = "ECEF position z"
+
+  [[packet.field]]
+  name = "vel_x"
+  offset_bits = 112
+  type = "i32"
+  calibration = { kind = "poly", coeffs = [0.0, 0.001] }
+  unit = "m/s"
+  description = "ECEF velocity x"
+
+  [[packet.field]]
+  name = "vel_y"
+  offset_bits = 144
+  type = "i32"
+  calibration = { kind = "poly", coeffs = [0.0, 0.001] }
+  unit = "m/s"
+  description = "ECEF velocity y"
+
+  [[packet.field]]
+  name = "vel_z"
+  offset_bits = 176
+  type = "i32"
+  calibration = { kind = "poly", coeffs = [0.0, 0.001] }
+  unit = "m/s"
+  description = "ECEF velocity z"
+
+  [[packet.field]]
+  name = "gps_week"
+  offset_bits = 208
+  type = "u16"
+  endianness = "little"
+  description = "GPS week number"
+
+  [[packet.field]]
+  name = "gps_tow"
+  offset_bits = 224
+  type = "u32"
+  endianness = "little"
+  calibration = { kind = "poly", coeffs = [0.0, 0.001] }
+  unit = "s"
+  description = "GPS time of week"
+
+  [[packet.field]]
+  name = "pdop"
+  offset_bits = 256
+  type = "u16"
+  endianness = "little"
+  calibration = { kind = "poly", coeffs = [0.0, 0.01] }
+  unit = "1"
+  limits = { warn = [0.0, 4.0], alarm = [0.0, 10.0] }
+  description = "Position dilution of precision"
+
+  [[packet.field]]
+  name = "gnss_temp"
+  offset_bits = 272
+  type = "i16"
+  endianness = "little"
+  calibration = "centidegrees"
+  unit = "degC"
+  limits = { warn = [-10.0, 45.0], alarm = [-20.0, 60.0] }
+  description = "Receiver temperature"
+
+# --------------------------------------------------------------------------
+[[packet]]
+name = "BEACON"
+apid = 0x06B
+secondary_header = "pus_tm_v2"
+service = 3
+subservice = 25
+rate_hz = 0.1
+length_bytes = 18
+crc = true
+description = "Low-rate health beacon (summary of platform state)"
+
+  [[packet.field]]
+  name = "sat_mode"
+  offset_bits = 0
+  type = "u3"
+  enum = { 0 = "BOOT", 1 = "SAFE", 2 = "NOMINAL", 3 = "PAYLOAD", 4 = "SURVIVAL" }
+  description = "Spacecraft mode"
+
+  [[packet.field]]
+  name = "bc_eclipse"
+  offset_bits = 3
+  type = "u1"
+  enum = { 0 = "SUNLIT", 1 = "ECLIPSE" }
+  description = "In eclipse"
+
+  [[packet.field]]
+  name = "bc_adcs_mode"
+  offset_bits = 4
+  type = "u4"
+  enum = { 0 = "OFF", 1 = "DETUMBLE", 2 = "SUN_POINT", 3 = "NADIR", 4 = "TARGET", 5 = "SAFE" }
+  description = "ADCS mode"
+
+  [[packet.field]]
+  name = "bc_batt_voltage"
+  offset_bits = 8
+  type = "u16"
+  calibration = "millivolts"
+  unit = "V"
+  limits = { warn = [6.8, 8.4], alarm = [6.4, 8.6] }
+  description = "Battery voltage"
+
+  [[packet.field]]
+  name = "bc_batt_soc"
+  offset_bits = 24
+  type = "u8"
+  unit = "%"
+  limits = { warn = [30.0, 100.0], alarm = [20.0, 100.0] }
+  description = "Battery state of charge"
+
+  [[packet.field]]
+  name = "bc_obc_temp"
+  offset_bits = 32
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [-10.0, 45.0], alarm = [-20.0, 60.0] }
+  description = "OBC temperature"
+
+  [[packet.field]]
+  name = "bc_batt_temp"
+  offset_bits = 48
+  type = "u16"
+  calibration = "thermistor_10k"
+  unit = "degC"
+  limits = { warn = [0.0, 40.0], alarm = [-5.0, 45.0] }
+  description = "Battery temperature"
+
+  [[packet.field]]
+  name = "bc_uptime"
+  offset_bits = 64
+  type = "u32"
+  unit = "s"
+  description = "OBC uptime"
+
+  [[packet.field]]
+  name = "bc_boot_count"
+  offset_bits = 96
+  type = "u16"
+  description = "Boot counter"
+
+  [[packet.field]]
+  name = "bc_rx_rssi"
+  offset_bits = 112
+  type = "i16"
+  calibration = { kind = "poly", coeffs = [0.0, 0.1] }
+  unit = "dBm"
+  description = "Last uplink RSSI"
+
+  [[packet.field]]
+  name = "bc_tc_count"
+  offset_bits = 128
+  type = "u16"
+  description = "Telecommands accepted"
+
+# ==========================================================================
+# Telecommands (all on APID 0x0C8, PUS-C TC secondary header)
+
+[[command]]
+name = "PING"
+apid = 0x0C8
+service = 17
+subservice = 1
+description = "Connection test (PUS 17,1)"
+
+[[command]]
+name = "EPS_SWITCH_ON"
+apid = 0x0C8
+service = 130
+subservice = 1
+description = "Switch a power channel on"
+
+  [[command.arg]]
+  name = "channel"
+  offset_bits = 0
+  type = "u8"
+  enum = { 0 = "OBC", 1 = "ADCS", 2 = "TTC", 3 = "PAYLOAD", 4 = "XBAND", 5 = "GNSS", 6 = "RW", 7 = "HEATERS", 8 = "MTQ", 9 = "ST", 10 = "SPARE1", 11 = "SPARE2" }
+  description = "Power channel"
+
+[[command]]
+name = "EPS_SWITCH_OFF"
+apid = 0x0C8
+service = 130
+subservice = 2
+description = "Switch a power channel off"
+
+  [[command.arg]]
+  name = "channel"
+  offset_bits = 0
+  type = "u8"
+  enum = { 0 = "OBC", 1 = "ADCS", 2 = "TTC", 3 = "PAYLOAD", 4 = "XBAND", 5 = "GNSS", 6 = "RW", 7 = "HEATERS", 8 = "MTQ", 9 = "ST", 10 = "SPARE1", 11 = "SPARE2" }
+  description = "Power channel"
+
+[[command]]
+name = "EPS_SET_MODE"
+apid = 0x0C8
+service = 130
+subservice = 3
+description = "Set EPS mode"
+
+  [[command.arg]]
+  name = "mode"
+  offset_bits = 0
+  type = "u8"
+  enum = { 0 = "SAFE", 1 = "NOMINAL", 2 = "PAYLOAD", 3 = "CRITICAL", 4 = "SURVIVAL" }
+  description = "EPS mode"
+
+[[command]]
+name = "EPS_RESET_LATCHUP_COUNT"
+apid = 0x0C8
+service = 130
+subservice = 4
+description = "Reset the latch-up counter"
+
+[[command]]
+name = "EPS_SET_BATT_HEATER"
+apid = 0x0C8
+service = 130
+subservice = 5
+description = "Configure the battery heater"
+
+  [[command.arg]]
+  name = "state"
+  offset_bits = 0
+  type = "u8"
+  enum = { 0 = "DISABLE", 1 = "ENABLE" }
+  description = "Heater state"
+
+  [[command.arg]]
+  name = "setpoint"
+  offset_bits = 8
+  type = "i16"
+  calibration = "centidegrees"
+  unit = "degC"
+  range = [-10.0, 20.0]
+  default = 5.0
+  description = "Heater setpoint"
+
+[[command]]
+name = "ADCS_SET_MODE"
+apid = 0x0C8
+service = 131
+subservice = 1
+description = "Set ADCS mode"
+
+  [[command.arg]]
+  name = "mode"
+  offset_bits = 0
+  type = "u8"
+  enum = { 0 = "OFF", 1 = "DETUMBLE", 2 = "SUN_POINT", 3 = "NADIR", 4 = "TARGET", 5 = "SAFE" }
+  description = "ADCS mode"
+
+[[command]]
+name = "ADCS_SET_TARGET_QUAT"
+apid = 0x0C8
+service = 131
+subservice = 2
+description = "Set target attitude quaternion"
+
+  [[command.arg]]
+  name = "q1"
+  offset_bits = 0
+  type = "f32"
+  unit = "1"
+  range = [-1.0, 1.0]
+  description = "Quaternion 1"
+
+  [[command.arg]]
+  name = "q2"
+  offset_bits = 32
+  type = "f32"
+  unit = "1"
+  range = [-1.0, 1.0]
+  description = "Quaternion 2"
+
+  [[command.arg]]
+  name = "q3"
+  offset_bits = 64
+  type = "f32"
+  unit = "1"
+  range = [-1.0, 1.0]
+  description = "Quaternion 3"
+
+  [[command.arg]]
+  name = "q4"
+  offset_bits = 96
+  type = "f32"
+  unit = "1"
+  range = [-1.0, 1.0]
+  description = "Quaternion 4"
+
+[[command]]
+name = "ADCS_SET_RW_SPEED"
+apid = 0x0C8
+service = 131
+subservice = 3
+description = "Command a reaction wheel speed"
+
+  [[command.arg]]
+  name = "wheel"
+  offset_bits = 0
+  type = "u8"
+  unit = "1"
+  range = [1.0, 4.0]
+  description = "Wheel index"
+
+  [[command.arg]]
+  name = "speed"
+  offset_bits = 8
+  type = "i16"
+  unit = "rpm"
+  range = [-6000.0, 6000.0]
+  default = 0.0
+  description = "Target speed"
+
+[[command]]
+name = "ADCS_DESATURATE"
+apid = 0x0C8
+service = 131
+subservice = 4
+description = "Start momentum desaturation"
+
+[[command]]
+name = "ADCS_STAR_TRACKER"
+apid = 0x0C8
+service = 131
+subservice = 5
+description = "Enable or disable the star tracker"
+
+  [[command.arg]]
+  name = "enable"
+  offset_bits = 0
+  type = "u8"
+  enum = { 0 = "DISABLE", 1 = "ENABLE" }
+  description = "Enable flag"
+
+[[command]]
+name = "ADCS_SET_MTQ_DIPOLE"
+apid = 0x0C8
+service = 131
+subservice = 6
+description = "Command magnetorquer dipoles"
+
+  [[command.arg]]
+  name = "x"
+  offset_bits = 0
+  type = "i16"
+  calibration = { kind = "poly", coeffs = [0.0, 0.0001] }
+  unit = "A.m2"
+  range = [-0.25, 0.25]
+  description = "Dipole x"
+
+  [[command.arg]]
+  name = "y"
+  offset_bits = 16
+  type = "i16"
+  calibration = { kind = "poly", coeffs = [0.0, 0.0001] }
+  unit = "A.m2"
+  range = [-0.25, 0.25]
+  description = "Dipole y"
+
+  [[command.arg]]
+  name = "z"
+  offset_bits = 32
+  type = "i16"
+  calibration = { kind = "poly", coeffs = [0.0, 0.0001] }
+  unit = "A.m2"
+  range = [-0.25, 0.25]
+  description = "Dipole z"
+
+[[command]]
+name = "OBC_REBOOT"
+apid = 0x0C8
+service = 132
+subservice = 1
+description = "Reboot the OBC"
+
+  [[command.arg]]
+  name = "image"
+  offset_bits = 0
+  type = "u8"
+  enum = { 0 = "GOLDEN", 1 = "UPDATE" }
+  description = "Image to boot"
+
+[[command]]
+name = "OBC_SET_MODE"
+apid = 0x0C8
+service = 132
+subservice = 2
+description = "Set OBC mode"
+
+  [[command.arg]]
+  name = "mode"
+  offset_bits = 0
+  type = "u8"
+  enum = { 1 = "SAFE", 2 = "NOMINAL", 3 = "MAINTENANCE" }
+  description = "OBC mode"
+
+[[command]]
+name = "OBC_TIME_SYNC"
+apid = 0x0C8
+service = 132
+subservice = 3
+description = "Set onboard time (CUC coarse + fine)"
+
+  [[command.arg]]
+  name = "coarse"
+  offset_bits = 0
+  type = "u32"
+  unit = "s"
+  description = "Seconds since mission epoch"
+
+  [[command.arg]]
+  name = "fine"
+  offset_bits = 32
+  type = "u16"
+  unit = "1"
+  description = "Fraction of a second, 2^-16 s units"
+
+[[command]]
+name = "OBC_CLEAR_EDAC"
+apid = 0x0C8
+service = 132
+subservice = 4
+description = "Clear EDAC counters"
+
+[[command]]
+name = "OBC_DUMP_HK"
+apid = 0x0C8
+service = 132
+subservice = 5
+description = "Generate one housekeeping packet now"
+
+  [[command.arg]]
+  name = "apid"
+  offset_bits = 0
+  type = "u16"
+  unit = "1"
+  range = [0.0, 2046.0]
+  description = "APID to dump"
+
+[[command]]
+name = "OBC_SET_HK_RATE"
+apid = 0x0C8
+service = 132
+subservice = 6
+description = "Set housekeeping interval for an APID"
+
+  [[command.arg]]
+  name = "apid"
+  offset_bits = 0
+  type = "u16"
+  unit = "1"
+  range = [0.0, 2046.0]
+  description = "APID"
+
+  [[command.arg]]
+  name = "interval"
+  offset_bits = 16
+  type = "u16"
+  unit = "s"
+  range = [1.0, 3600.0]
+  default = 1.0
+  description = "Interval"
+
+[[command]]
+name = "TTC_SET_TX_POWER"
+apid = 0x0C8
+service = 133
+subservice = 1
+description = "Set S-band transmit power"
+
+  [[command.arg]]
+  name = "power"
+  offset_bits = 0
+  type = "u8"
+  unit = "dBm"
+  range = [20.0, 33.0]
+  default = 30.0
+  description = "Output power"
+
+[[command]]
+name = "TTC_TX_ENABLE"
+apid = 0x0C8
+service = 133
+subservice = 2
+description = "Enable or disable the S-band transmitter"
+
+  [[command.arg]]
+  name = "enable"
+  offset_bits = 0
+  type = "u8"
+  enum = { 0 = "DISABLE", 1 = "ENABLE" }
+  description = "Enable flag"
+
+[[command]]
+name = "TTC_SET_DOWNLINK_RATE"
+apid = 0x0C8
+service = 133
+subservice = 3
+description = "Set S-band downlink rate"
+
+  [[command.arg]]
+  name = "rate"
+  offset_bits = 0
+  type = "u8"
+  enum = { 0 = "R9K6", 1 = "R38K4", 2 = "R115K2", 3 = "R1M" }
+  description = "Rate"
+
+[[command]]
+name = "TTC_BEACON_ENABLE"
+apid = 0x0C8
+service = 133
+subservice = 4
+description = "Enable or disable the beacon"
+
+  [[command.arg]]
+  name = "enable"
+  offset_bits = 0
+  type = "u8"
+  enum = { 0 = "DISABLE", 1 = "ENABLE" }
+  description = "Enable flag"
+
+[[command]]
+name = "TCS_SET_HEATER"
+apid = 0x0C8
+service = 134
+subservice = 1
+description = "Switch a heater"
+
+  [[command.arg]]
+  name = "heater"
+  offset_bits = 0
+  type = "u8"
+  unit = "1"
+  range = [1.0, 6.0]
+  description = "Heater index"
+
+  [[command.arg]]
+  name = "state"
+  offset_bits = 8
+  type = "u8"
+  enum = { 0 = "OFF", 1 = "ON" }
+  description = "Heater state"
+
+[[command]]
+name = "TCS_SET_SETPOINT"
+apid = 0x0C8
+service = 134
+subservice = 2
+description = "Set a heater thermostat setpoint"
+
+  [[command.arg]]
+  name = "heater"
+  offset_bits = 0
+  type = "u8"
+  unit = "1"
+  range = [1.0, 6.0]
+  description = "Heater index"
+
+  [[command.arg]]
+  name = "setpoint"
+  offset_bits = 8
+  type = "i16"
+  calibration = "centidegrees"
+  unit = "degC"
+  range = [-20.0, 40.0]
+  default = 10.0
+  description = "Setpoint"
+
+[[command]]
+name = "PL_POWER"
+apid = 0x0C8
+service = 135
+subservice = 1
+description = "Switch imager power"
+
+  [[command.arg]]
+  name = "state"
+  offset_bits = 0
+  type = "u8"
+  enum = { 0 = "OFF", 1 = "ON" }
+  description = "Power state"
+
+[[command]]
+name = "PL_SET_MODE"
+apid = 0x0C8
+service = 135
+subservice = 2
+description = "Set imager mode"
+
+  [[command.arg]]
+  name = "mode"
+  offset_bits = 0
+  type = "u8"
+  enum = { 1 = "STANDBY", 2 = "IMAGING", 3 = "READOUT", 4 = "CALIBRATION" }
+  description = "Imager mode"
+
+[[command]]
+name = "PL_CAPTURE"
+apid = 0x0C8
+service = 135
+subservice = 3
+description = "Capture images"
+
+  [[command.arg]]
+  name = "exposure"
+  offset_bits = 0
+  type = "u32"
+  unit = "us"
+  range = [10.0, 100000.0]
+  default = 2000.0
+  description = "Exposure time"
+
+  [[command.arg]]
+  name = "gain"
+  offset_bits = 32
+  type = "u8"
+  enum = { 0 = "X1", 1 = "X2", 2 = "X4", 3 = "X8" }
+  description = "Detector gain"
+
+  [[command.arg]]
+  name = "count"
+  offset_bits = 40
+  type = "u16"
+  unit = "1"
+  range = [1.0, 100.0]
+  default = 1.0
+  description = "Number of images"
+
+[[command]]
+name = "PL_SET_FOCUS"
+apid = 0x0C8
+service = 135
+subservice = 4
+description = "Move the focus mechanism"
+
+  [[command.arg]]
+  name = "position"
+  offset_bits = 0
+  type = "u16"
+  unit = "step"
+  range = [0.0, 4095.0]
+  description = "Target position"
+
+[[command]]
+name = "PL_START_STRIP"
+apid = 0x0C8
+service = 135
+subservice = 5
+description = "Start a push-broom strip acquisition"
+
+  [[command.arg]]
+  name = "duration"
+  offset_bits = 0
+  type = "u16"
+  unit = "s"
+  range = [1.0, 600.0]
+  default = 60.0
+  description = "Strip duration"
+
+  [[command.arg]]
+  name = "bands"
+  offset_bits = 16
+  type = "u8"
+  unit = "1"
+  range = [1.0, 15.0]
+  default = 15.0
+  description = "Band mask (bit0 blue .. bit3 NIR)"
+
+[[command]]
+name = "PL_DELETE_IMAGE"
+apid = 0x0C8
+service = 135
+subservice = 6
+description = "Delete an image from mass memory"
+
+  [[command.arg]]
+  name = "image_id"
+  offset_bits = 0
+  type = "u32"
+  description = "Image identifier"
