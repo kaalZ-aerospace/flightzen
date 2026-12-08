@@ -5,7 +5,7 @@
 Please **do not open a public issue** for a security problem.
 
 - Use GitHub's private vulnerability reporting: the **Security** tab of this repository, then **Report a vulnerability**.
-- Or email `[security contact]`.
+- Or email `team@theproduct.city`.
 
 Include the FlightZen version, the command or API you used, and an input that reproduces the problem. Use synthetic or sanitised data only: never send real ICDs, captures or export-controlled material. We will acknowledge your report, keep you updated while we fix it, and credit you in the release notes unless you prefer otherwise.
 
