@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/flightzen-core", "crates/flightzen"]
+members = ["crates/flightzen-core", "crates/flightzen", "wasm"]
 exclude = ["fuzz"]
 
 [workspace.package]

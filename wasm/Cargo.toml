@@ -1,0 +1,25 @@
+[package]
+name = "flightzen-wasm"
+description = "WebAssembly build of flightzen-core for the FlightZen browser playground."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# Zero dependencies: plain C-ABI exports, no wasm-bindgen.
+[dependencies]
+flightzen-core = { path = "../crates/flightzen-core" }
+
+# Not the workspace lints: `#[no_mangle]` exports trip `unsafe_code`, which the
+# workspace forbids. This crate denies it and allows it only on the exports.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
