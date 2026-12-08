@@ -141,7 +141,13 @@ The full format is documented in [docs/dictionary-format.md](docs/dictionary-for
 
 ## Contributing
 
-FlightZen lives at [github.com/kaalZ-aerospace/flightzen](https://github.com/kaalZ-aerospace/flightzen). Issues and pull requests are welcome. FlightZen covers the *grammar* of spacecraft packets (parse, lint, diff, generate, explain). Replay, verdict and storage features are out of scope for this repository. Please do not attach real ICDs or captures that you are not allowed to share; use synthetic data.
+Issues and pull requests are welcome at [github.com/kaalZ-aerospace/flightzen](https://github.com/kaalZ-aerospace/flightzen).
+
+- [CONTRIBUTING.md](CONTRIBUTING.md): build and test, adding a lint rule, data rules and contribution terms (Apache-2.0, inbound = outbound).
+- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md): Contributor Covenant 2.1.
+- [SECURITY.md](SECURITY.md): report vulnerabilities privately.
+
+FlightZen covers the *grammar* of spacecraft packets (parse, lint, diff, generate, explain). Replay, verdict and storage features are out of scope for this repository. Use synthetic data only: never attach real ICDs, captures or export-controlled material.
 
 ## License
 
