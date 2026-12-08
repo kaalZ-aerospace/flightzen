@@ -13,6 +13,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
+mod ci;
 mod json;
 #[cfg(feature = "xlsx")]
 mod xlsx;
@@ -21,7 +22,7 @@ const USAGE: &str = "\
 FlightZen: spacecraft packet dictionaries as code
 
 Usage:
-  flightzen lint <DICT> [--format text|json] [--deny-warnings]
+  flightzen lint <DICT>... [--format text|json|github|gitlab] [--deny-warnings]
   flightzen decode --dict <DICT> [INPUT|-] [--frames] [--binary]
                    [--format jsonl|csv] [--keep-idle] [--fail-on-anomaly]
   flightzen import <ICD.csv|ICD.xlsx|XTCE.xml|EDS.xml...|FPRIME.json|HEADER.h...>
@@ -32,9 +33,9 @@ Usage:
                    [--epoch <YYYY-MM-DDThh:mm:ss TAI>] [--sheet <NAME>] [-o <OUT>]
   flightzen explain [--dict <DICT>] [HEX... | --input <FILE> | -] [--binary]
                     [--packets | --frames] [--format text|json]
-  flightzen diff <OLD> <NEW> [--format text|json] [--allow-breaking]
+  flightzen diff <OLD> <NEW> [--format text|json|github|gitlab] [--allow-breaking]
                  [--no-version-check]
-  flightzen fmt <DICT> [--check | --write]
+  flightzen fmt <DICT>... [--check | --write]
   flightzen gen <DICT> --target c|python|xtce [-o <OUT>]
   flightzen rules
   flightzen --help | --version
@@ -45,6 +46,9 @@ use --binary for raw bytes. --frames reads ASM/TM frames as laid out in
 
 gen writes code from the dictionary: a C99 header, a Python 3 module (stdlib
 only) or an XTCE 1.2 document. It refuses a dictionary with lint errors.
+
+--format github prints GitHub Actions annotations; --format gitlab prints a
+GitLab Code Quality report. Both point at the line in the dictionary.
 
 explain prints a bit-by-bit breakdown of packets (or frames). Without
 --dict it explains headers only.
@@ -201,54 +205,106 @@ fn write_out(s: &str) -> Result<(), Fail> {
 fn cmd_lint(mut a: Args) -> CliResult {
     let format = a.value(&["--format"])?.unwrap_or_else(|| "text".into());
     let deny_warnings = a.flag(&["--deny-warnings", "-D"]);
-    let pos = a.positionals(1)?;
-    let path = pos
-        .first()
-        .ok_or_else(|| usage_err("lint needs a dictionary file"))?;
-    let d = load_dict(path)?;
-    let diags = lint::lint(&d);
-    let errors = lint::error_count(&diags);
-    let warnings = diags.len() - errors;
-    let fail = errors > 0 || (deny_warnings && warnings > 0);
+    let paths = a.positionals(usize::MAX)?;
+    if paths.is_empty() {
+        return Err(usage_err("lint needs a dictionary file"));
+    }
+    if !matches!(format.as_str(), "text" | "json" | "github" | "gitlab") {
+        return Err(usage_err(format!("unknown lint format `{format}`")));
+    }
+    let mut any_fail = false;
     let mut s = String::new();
-    match format.as_str() {
-        "text" => {
-            for x in &diags {
+    let mut issues = Vec::new();
+    for path in &paths {
+        let text = read_text(path)?;
+        let d = dict::from_str(&text).map_err(|e| input_err(format!("{path}: {e}")))?;
+        let diags = lint::lint(&d);
+        let errors = lint::error_count(&diags);
+        let warnings = diags.len() - errors;
+        let fail = errors > 0 || (deny_warnings && warnings > 0);
+        any_fail |= fail;
+        match format.as_str() {
+            "text" => {
+                for x in &diags {
+                    let _ = writeln!(
+                        s,
+                        "{}[{}]: {}\n  --> {path}: {}",
+                        x.severity.as_str(),
+                        x.code,
+                        x.message,
+                        x.path
+                    );
+                }
+                if paths.len() > 1 {
+                    let _ = write!(s, "{path}: ");
+                }
                 let _ = writeln!(
                     s,
-                    "{}[{}]: {}\n  --> {path}: {}",
-                    x.severity.as_str(),
-                    x.code,
-                    x.message,
-                    x.path
+                    "{}: {} v{}: {} packets, {} parameters, {} commands; {errors} error(s), {warnings} warning(s)",
+                    if fail { "FAIL" } else { "ok" },
+                    d.mission.name,
+                    d.mission.version,
+                    d.packets.len(),
+                    d.parameter_count(),
+                    d.commands.len(),
                 );
             }
-            let _ = writeln!(
-                s,
-                "{}: {} v{}: {} packets, {} parameters, {} commands; {errors} error(s), {warnings} warning(s)",
-                if fail { "FAIL" } else { "ok" },
-                d.mission.name,
-                d.mission.version,
-                d.packets.len(),
-                d.parameter_count(),
-                d.commands.len(),
-            );
-        }
-        "json" => {
-            for x in &diags {
-                let mut o = json::Obj::new();
-                o.str("code", x.code);
-                o.str("severity", x.severity.as_str());
-                o.str("path", &x.path);
-                o.str("message", &x.message);
-                s.push_str(&o.finish());
-                s.push('\n');
+            "json" => {
+                for x in &diags {
+                    let mut o = json::Obj::new();
+                    if paths.len() > 1 {
+                        o.str("file", path);
+                    }
+                    o.str("code", x.code);
+                    o.str("severity", x.severity.as_str());
+                    o.str("path", &x.path);
+                    o.str("message", &x.message);
+                    s.push_str(&o.finish());
+                    s.push('\n');
+                }
+            }
+            "github" => {
+                for x in &diags {
+                    let is_error = x.severity == lint::Severity::Error;
+                    let level = if is_error || deny_warnings {
+                        "error"
+                    } else {
+                        "warning"
+                    };
+                    let msg = format!("{} ({})", x.message, x.path);
+                    s.push_str(&ci::github(
+                        level,
+                        path,
+                        ci::locate(&text, &x.path),
+                        x.code,
+                        &msg,
+                    ));
+                }
+            }
+            _ => {
+                for x in &diags {
+                    let sev = if x.severity == lint::Severity::Error {
+                        "major"
+                    } else {
+                        "minor"
+                    };
+                    let msg = format!("{}: {} ({})", x.code, x.message, x.path);
+                    issues.push(ci::gitlab(
+                        x.code,
+                        sev,
+                        path,
+                        ci::locate(&text, &x.path),
+                        &msg,
+                    ));
+                }
             }
         }
-        other => return Err(usage_err(format!("unknown lint format `{other}`"))),
+    }
+    if format == "gitlab" {
+        let _ = writeln!(s, "[{}]", issues.join(","));
     }
     write_out(&s)?;
-    Ok(u8::from(fail))
+    Ok(u8::from(any_fail))
 }
 
 // ---------------------------------------------------------------------------
@@ -759,7 +815,8 @@ fn cmd_diff(mut a: Args) -> CliResult {
         return Err(usage_err("diff needs <OLD> and <NEW> dictionaries"));
     };
     let old = load_dict(old_path)?;
-    let new = load_dict(new_path)?;
+    let new_text = read_text(new_path)?;
+    let new = dict::from_str(&new_text).map_err(|e| input_err(format!("{new_path}: {e}")))?;
     let r = diff::diff(&old, &new);
     let breaking = r.count(diff::Class::Breaking);
     let version_ok = no_version_check || r.version_ok();
@@ -834,6 +891,53 @@ fn cmd_diff(mut a: Args) -> CliResult {
             s.push_str(&o.finish());
             s.push('\n');
         }
+        "github" | "gitlab" => {
+            let mut issues = Vec::new();
+            let mut emit = |level: &str, title: &str, path: &str, msg: &str| {
+                let line = ci::locate(&new_text, path);
+                if format == "github" {
+                    s.push_str(&ci::github(level, new_path, line, title, msg));
+                } else {
+                    let sev = match level {
+                        "error" => "critical",
+                        "warning" => "major",
+                        _ => "info",
+                    };
+                    issues.push(ci::gitlab(title, sev, new_path, line, msg));
+                }
+            };
+            for c in &r.changes {
+                let level = match c.class {
+                    diff::Class::Breaking if !breaking_ok => "error",
+                    diff::Class::Breaking => "warning",
+                    _ => "notice",
+                };
+                let title = format!("{} change", c.class.as_str());
+                emit(
+                    level,
+                    &title,
+                    &c.path,
+                    &format!("{}: {}", c.path, c.message),
+                );
+            }
+            if !version_ok {
+                emit(
+                    "error",
+                    "version bump",
+                    "mission.version",
+                    &format!(
+                        "version {} -> {} declares {}, but the changes need {}",
+                        r.old_version,
+                        r.new_version,
+                        bump_text(r.bump()),
+                        bump_text(r.required_bump())
+                    ),
+                );
+            }
+            if format == "gitlab" {
+                let _ = writeln!(s, "[{}]", issues.join(","));
+            }
+        }
         other => return Err(usage_err(format!("unknown diff format `{other}`"))),
     }
     write_out(&s)?;
@@ -877,26 +981,32 @@ fn cmd_gen(mut a: Args) -> CliResult {
 fn cmd_fmt(mut a: Args) -> CliResult {
     let check = a.flag(&["--check"]);
     let write = a.flag(&["--write", "-w"]);
-    let pos = a.positionals(1)?;
-    let path = pos
-        .first()
-        .ok_or_else(|| usage_err("fmt needs a dictionary file"))?;
-    let text = read_text(path)?;
-    let d = dict::from_str(&text).map_err(|e| input_err(format!("{path}: {e}")))?;
-    let canonical = dict::to_string(&d);
-    if check {
-        if canonical != text {
-            eprintln!("{path}: not in canonical form (run `flightzen fmt --write {path}`)");
-            return Ok(1);
+    let paths = a.positionals(usize::MAX)?;
+    if paths.is_empty() {
+        return Err(usage_err("fmt needs a dictionary file"));
+    }
+    if paths.len() > 1 && !check && !write {
+        return Err(usage_err("fmt with several files needs --check or --write"));
+    }
+    let mut differ = false;
+    for path in &paths {
+        let text = read_text(path)?;
+        let d = dict::from_str(&text).map_err(|e| input_err(format!("{path}: {e}")))?;
+        let canonical = dict::to_string(&d);
+        if check {
+            if canonical != text {
+                eprintln!("{path}: not in canonical form (run `flightzen fmt --write {path}`)");
+                differ = true;
+            }
+        } else if write {
+            if canonical != text {
+                std::fs::write(path, canonical).map_err(|e| input_err(format!("{path}: {e}")))?;
+            }
+        } else {
+            write_out(&canonical)?;
         }
-        return Ok(0);
     }
-    if write {
-        std::fs::write(path, canonical).map_err(|e| input_err(format!("{path}: {e}")))?;
-        return Ok(0);
-    }
-    write_out(&canonical)?;
-    Ok(0)
+    Ok(u8::from(differ))
 }
 
 fn cmd_rules() -> CliResult {

@@ -462,3 +462,62 @@ fn gen_targets() {
     assert_eq!(o.status.code(), Some(1));
     assert!(o.stdout.is_empty());
 }
+
+#[test]
+fn ci_formats_point_at_lines() {
+    let moved = "fixtures/diff/kz-sim-1-moved-field.flightzen";
+    let o = fz(&["diff", DICT, moved, "--format", "github"]);
+    assert_eq!(o.status.code(), Some(1));
+    let out = stdout(&o);
+    assert!(
+        out.contains(&format!(
+            "::error file={moved},line=88,title=BREAKING change::packet[EPS_HK].field[batt_soc]"
+        )),
+        "{out}"
+    );
+    assert!(out.contains("title=version bump::"), "{out}");
+    let gl = stdout(&fz(&["diff", DICT, moved, "--format", "gitlab"]));
+    assert!(gl.starts_with('[') && gl.trim_end().ends_with(']'), "{gl}");
+    assert_eq!(gl.matches("\"check_name\"").count(), 3, "{gl}");
+    assert!(gl.contains("\"severity\":\"critical\""), "{gl}");
+    // A clean dictionary: no annotations, an empty report.
+    let o = fz(&["lint", DICT, "--format", "github"]);
+    assert_eq!((o.status.code(), stdout(&o)), (Some(0), String::new()));
+    assert_eq!(stdout(&fz(&["lint", DICT, "--format", "gitlab"])), "[]\n");
+}
+
+#[test]
+fn lint_and_fmt_take_several_files() {
+    let v11 = "fixtures/diff/kz-sim-1-v1.1.0.flightzen";
+    let o = fz(&["lint", DICT, v11]);
+    assert_eq!(o.status.code(), Some(0));
+    let out = stdout(&o);
+    assert!(
+        out.contains(&format!("{v11}: ok: KZ-SIM-1 v1.1.0")),
+        "{out}"
+    );
+    let dir = std::env::temp_dir().join(format!("fz-multi-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bad = dir.join("bad.flightzen");
+    std::fs::write(
+        &bad,
+        "[mission]\nname = \"x\"\nversion = \"0.1.0\"\n\n[[packet]]\nname = \"a\"\napid = 1\n\n[[packet]]\nname = \"b\"\napid = 1\n",
+    )
+    .unwrap();
+    let o = fz(&["lint", DICT, bad.to_str().unwrap(), "--format", "github"]);
+    assert_eq!(o.status.code(), Some(1));
+    let out = stdout(&o);
+    assert!(out.contains("title=FZ002::"), "{out}");
+    assert!(out.contains(",line=10,title=FZ002"), "{out}");
+    // fmt: several files need --check or --write.
+    assert_eq!(fz(&["fmt", DICT, v11]).status.code(), Some(2));
+    let a = dir.join("a.flightzen");
+    let b = dir.join("b.flightzen");
+    for p in [&a, &b] {
+        std::fs::write(p, std::fs::read_to_string(root().join(DICT)).unwrap()).unwrap();
+    }
+    let (a, b) = (a.to_str().unwrap(), b.to_str().unwrap());
+    assert_eq!(fz(&["fmt", "--check", a, b]).status.code(), Some(1));
+    assert_eq!(fz(&["fmt", "--write", a, b]).status.code(), Some(0));
+    assert_eq!(fz(&["fmt", "--check", a, b]).status.code(), Some(0));
+}
