@@ -26,6 +26,7 @@ pub mod crc;
 pub mod decode;
 pub mod dict;
 pub mod hex;
+pub mod icd;
 pub mod lint;
 pub mod model;
 pub mod spp;
