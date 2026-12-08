@@ -5,7 +5,7 @@
 use flightzen_core::decode::{Anomaly, DecodedPacket, Decoder, Definition, Event};
 use flightzen_core::lint;
 use flightzen_core::{
-    bits::Raw, dict, diff, explain, hex, icd, Dictionary, Endianness, TimeCode, Version,
+    bits::Raw, dict, diff, explain, hex, icd, xtce, Dictionary, Endianness, TimeCode, Version,
 };
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
@@ -23,7 +23,7 @@ Usage:
   flightzen lint <DICT> [--format text|json] [--deny-warnings]
   flightzen decode --dict <DICT> [INPUT|-] [--frames] [--binary]
                    [--format jsonl|csv] [--keep-idle] [--fail-on-anomaly]
-  flightzen import <ICD.csv|ICD.xlsx> --mission <NAME> [--version <SEMVER>]
+  flightzen import <ICD.csv|ICD.xlsx|XTCE.xml> [--mission <NAME>] [--version <SEMVER>]
                    [--endianness big|little] [--cuc <COARSE>,<FINE>]
                    [--epoch <YYYY-MM-DDThh:mm:ss TAI>] [--sheet <NAME>] [-o <OUT>]
   flightzen explain [--dict <DICT>] [HEX... | --input <FILE> | -] [--binary]
@@ -432,13 +432,16 @@ fn cmd_decode(mut a: Args) -> CliResult {
 // import
 
 fn cmd_import(mut a: Args) -> CliResult {
-    let mission = a
-        .value(&["--mission"])?
-        .ok_or_else(|| usage_err("import needs --mission <NAME>"))?;
-    let version_s = a.value(&["--version"])?.unwrap_or_else(|| "0.1.0".into());
-    let version = Version::parse(&version_s)
-        .ok_or_else(|| usage_err(format!("--version `{version_s}` is not MAJOR.MINOR.PATCH")))?;
-    let endianness = match a.value(&["--endianness"])?.as_deref() {
+    let mission = a.value(&["--mission"])?;
+    let version = match a.value(&["--version"])? {
+        None => None,
+        Some(s) => Some(
+            Version::parse(&s)
+                .ok_or_else(|| usage_err(format!("--version `{s}` is not MAJOR.MINOR.PATCH")))?,
+        ),
+    };
+    let endianness_arg = a.value(&["--endianness"])?;
+    let endianness = match endianness_arg.as_deref() {
         None | Some("big") => Endianness::Big,
         Some("little") => Endianness::Little,
         Some(o) => {
@@ -486,17 +489,29 @@ fn cmd_import(mut a: Args) -> CliResult {
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    let rows = match ext.as_str() {
-        "xlsx" | "xlsm" | "xls" | "ods" => read_sheet(path, sheet.as_deref())?,
-        _ => icd::parse_csv(&read_text(path)?).map_err(|e| input_err(format!("{path}: {e}")))?,
+    let imported = if matches!(ext.as_str(), "xml" | "xtce") {
+        let opts = xtce::XtceOptions {
+            name: mission,
+            version,
+            endianness: endianness_arg.map(|_| endianness),
+            time_code,
+        };
+        xtce::import(&read_text(path)?, opts).map_err(|e| input_err(format!("{path}: {e}")))?
+    } else {
+        let rows = match ext.as_str() {
+            "xlsx" | "xlsm" | "xls" | "ods" => read_sheet(path, sheet.as_deref())?,
+            _ => {
+                icd::parse_csv(&read_text(path)?).map_err(|e| input_err(format!("{path}: {e}")))?
+            }
+        };
+        let info = icd::MissionInfo {
+            name: mission.ok_or_else(|| usage_err("import needs --mission <NAME>"))?,
+            version: version.unwrap_or(Version::new(0, 1, 0)),
+            endianness,
+            time_code,
+        };
+        icd::import_rows(&rows, info).map_err(|e| input_err(format!("{path}: {e}")))?
     };
-    let info = icd::MissionInfo {
-        name: mission,
-        version,
-        endianness,
-        time_code,
-    };
-    let imported = icd::import_rows(&rows, info).map_err(|e| input_err(format!("{path}: {e}")))?;
     for n in &imported.notes {
         eprintln!("note: {n}");
     }

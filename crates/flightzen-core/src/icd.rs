@@ -2,7 +2,7 @@
 //!
 //! Many teams keep their interface control document as a spreadsheet with one
 //! row per parameter. This module turns such rows into a [`Dictionary`]. XTCE
-//! import is planned for v0.2.
+//! files are imported by [`crate::xtce`].
 //!
 //! ## Columns
 //!

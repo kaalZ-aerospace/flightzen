@@ -36,3 +36,10 @@ path = "fuzz_targets/parse_dictionary.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "import_xtce"
+path = "fuzz_targets/import_xtce.rs"
+test = false
+doc = false
+bench = false

@@ -12,6 +12,7 @@ Everything here is **synthetic**. KZ-SIM-1 is a made-up 6U Earth-observation cub
 | `frames/nominal.hex` | The nominal TM stream in ASM + 256-octet TM frames (OCF + FECF) |
 | `frames/faults.hex` / `.expected.tsv` | A frame with a bad FECF and a dropped frame (VC count gap) |
 | `icd/sample-icd.csv` / `.xlsx` | A small spreadsheet ICD for `flightzen import` |
+| `xtce/kz-sim-1-eps.xml` | KZ-SIM-1's EPS housekeeping packet and one command in XTCE 1.2, written by hand. Decoding `packets/nominal.hex` with the imported dictionary must match the reference values |
 | `tools/gen_fixtures.py` | Independent Python encoder that writes the golden hex and expected values |
 | `tools/make_sample_xlsx.py` | Builds `sample-icd.xlsx` from the CSV (stdlib only) |
 

@@ -2,6 +2,13 @@
 
 All notable changes to FlightZen. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **XTCE 1.2 import**: `flightzen import mission.xml` reads an XTCE `SpaceSystem` (nested systems, sequence-container inheritance with APID restrictions, meta-commands with argument assignments, integer/float/enumerated/boolean types, polynomial and linear-spline calibrators, units, static alarm ranges, valid ranges, little-endian encodings). Everything outside the v0 model (strings, arrays, aggregates, dynamic sizes, include conditions, context alarms, service restrictions) is reported as a note, never guessed. `--mission` and `--version` are optional for XTCE.
+- `flightzen_core::xml`: a small strict XML reader (no DTD or entity expansion, depth-limited), and a fuzz target for the importer.
+
 ## [0.1.0] - 2026-12-16
 
 First public release: **spacecraft packet dictionaries as code.** Keep your telemetry and telecommand definitions in a `.flightzen` file, lint and diff them in CI, and decode or explain CCSDS packets against them.

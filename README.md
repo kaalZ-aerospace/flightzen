@@ -22,11 +22,11 @@ FlightZen treats your telemetry and telecommand definitions like source code. Ke
 | :--- | :--- | :--- |
 | `flightzen lint` | Overlapping bit fields, APID collisions, impossible lengths, endianness mistakes, missing units, non-monotonic calibrations, out-of-range limits | ✅ |
 | `flightzen decode` | Space packets or TM frames to JSONL/CSV; flags `CRC_FAIL`, `SEQ_GAP`, `LEN_MISMATCH` | ✅ |
-| `flightzen import` | Spreadsheet ICD (CSV / XLSX) to `.flightzen` | ✅ |
+| `flightzen import` | Spreadsheet ICD (CSV / XLSX) or XTCE 1.2 (`.xml`) to `.flightzen`; anything XTCE can say that the model cannot is reported, never guessed | ✅ (XTCE: unreleased) |
 | `flightzen fmt` | Rewrite a dictionary in canonical form | ✅ |
 | `flightzen diff` | Classify dictionary changes as PATCH / MINOR / BREAKING; exits non-zero on breaking changes (CI gate) | ✅ |
 | `flightzen explain` | Paste hex, get a bit-by-bit breakdown; also runs in the browser [playground](playground/) | ✅ |
-| `flightzen gen`, XTCE import | Code generation; XTCE 1.2 import | v0.2 |
+| `flightzen gen` | Code generation (C, Python), XTCE export | v0.2 |
 
 ## 10-second demo
 

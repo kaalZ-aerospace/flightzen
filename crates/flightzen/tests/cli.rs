@@ -210,6 +210,30 @@ fn import_csv_then_lint() {
 }
 
 #[test]
+fn import_xtce_then_lint() {
+    let dir = std::env::temp_dir().join(format!("fz-xtce-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("eps.flightzen");
+    // No --mission needed: XTCE carries the SpaceSystem name and version.
+    let o = fz(&[
+        "import",
+        "fixtures/xtce/kz-sim-1-eps.xml",
+        "-o",
+        out.to_str().unwrap(),
+    ]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(0), "{err}");
+    assert!(err.contains("note: packet `DEBUG_DUMP`"), "{err}");
+    assert!(
+        err.contains("imported 2 packets (18 parameters), 1 commands; lint: 0 error(s)"),
+        "{err}"
+    );
+    let l = fz(&["lint", out.to_str().unwrap()]);
+    assert_eq!(l.status.code(), Some(0), "{}", stdout(&l));
+    assert!(stdout(&l).contains("KZ-SIM-1 v1.0.0"));
+}
+
+#[test]
 fn fmt_check() {
     let o = fz(&["fmt", "--check", DICT]);
     // The reference dictionary keeps comments, so it is not canonical...

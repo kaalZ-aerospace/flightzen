@@ -1,0 +1,273 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  KZ-SIM-1 EPS subset in XTCE 1.2. Written by hand for FlightZen's tests, from
+  fixtures/kz-sim-1.flightzen; fully synthetic. Packet layout matches EPS_HK
+  (CCSDS primary header + 13-octet PUS-C TM secondary header with CUC 4+2),
+  so decoding with the imported dictionary must give the same values.
+-->
+<xtce:SpaceSystem xmlns:xtce="http://www.omg.org/spec/XTCE/20180204" name="KZ-SIM-1">
+  <xtce:Header version="1.0.0" validationStatus="Working"/>
+  <xtce:LongDescription>Synthetic 6U Earth-observation cubesat (EPS subset)</xtce:LongDescription>
+  <xtce:TelemetryMetaData>
+    <xtce:ParameterTypeSet>
+      <xtce:IntegerParameterType name="U1" signed="false"><xtce:IntegerDataEncoding sizeInBits="1"/></xtce:IntegerParameterType>
+      <xtce:IntegerParameterType name="U2" signed="false"><xtce:IntegerDataEncoding sizeInBits="2"/></xtce:IntegerParameterType>
+      <xtce:IntegerParameterType name="U3" signed="false"><xtce:IntegerDataEncoding sizeInBits="3"/></xtce:IntegerParameterType>
+      <xtce:IntegerParameterType name="U8" signed="false"><xtce:IntegerDataEncoding sizeInBits="8"/></xtce:IntegerParameterType>
+      <xtce:IntegerParameterType name="U11" signed="false"><xtce:IntegerDataEncoding sizeInBits="11"/></xtce:IntegerParameterType>
+      <xtce:IntegerParameterType name="U14" signed="false"><xtce:IntegerDataEncoding sizeInBits="14"/></xtce:IntegerParameterType>
+      <xtce:IntegerParameterType name="U16" signed="false"><xtce:IntegerDataEncoding sizeInBits="16"/></xtce:IntegerParameterType>
+      <xtce:IntegerParameterType name="U32" signed="false"><xtce:IntegerDataEncoding sizeInBits="32"/></xtce:IntegerParameterType>
+      <xtce:FloatParameterType name="BattVoltage">
+        <xtce:UnitSet><xtce:Unit>V</xtce:Unit></xtce:UnitSet>
+        <xtce:IntegerDataEncoding sizeInBits="16" encoding="unsigned">
+          <xtce:DefaultCalibrator><xtce:PolynomialCalibrator>
+            <xtce:Term coefficient="0.0" exponent="0"/><xtce:Term coefficient="0.001" exponent="1"/>
+          </xtce:PolynomialCalibrator></xtce:DefaultCalibrator>
+        </xtce:IntegerDataEncoding>
+        <xtce:DefaultAlarm><xtce:StaticAlarmRanges>
+          <xtce:WarningRange minInclusive="6.8" maxInclusive="8.4"/>
+          <xtce:CriticalRange minInclusive="6.4" maxInclusive="8.6"/>
+        </xtce:StaticAlarmRanges></xtce:DefaultAlarm>
+      </xtce:FloatParameterType>
+      <xtce:FloatParameterType name="BattCurrent">
+        <xtce:UnitSet><xtce:Unit>A</xtce:Unit></xtce:UnitSet>
+        <xtce:IntegerDataEncoding sizeInBits="16" encoding="twosComplement">
+          <xtce:DefaultCalibrator><xtce:PolynomialCalibrator>
+            <xtce:Term coefficient="0.001" exponent="1"/>
+          </xtce:PolynomialCalibrator></xtce:DefaultCalibrator>
+        </xtce:IntegerDataEncoding>
+        <xtce:DefaultAlarm><xtce:StaticAlarmRanges>
+          <xtce:WarningRange minInclusive="-3.0" maxInclusive="3.0"/>
+          <xtce:CriticalRange minInclusive="-4.0" maxInclusive="4.0"/>
+        </xtce:StaticAlarmRanges></xtce:DefaultAlarm>
+      </xtce:FloatParameterType>
+      <xtce:FloatParameterType name="Thermistor10k">
+        <xtce:UnitSet><xtce:Unit>degC</xtce:Unit></xtce:UnitSet>
+        <xtce:IntegerDataEncoding sizeInBits="16">
+          <xtce:DefaultCalibrator><xtce:SplineCalibrator>
+            <xtce:SplinePoint raw="0" calibrated="150"/><xtce:SplinePoint raw="400" calibrated="95"/>
+            <xtce:SplinePoint raw="1000" calibrated="55"/><xtce:SplinePoint raw="2000" calibrated="25"/>
+            <xtce:SplinePoint raw="3000" calibrated="0"/><xtce:SplinePoint raw="3600" calibrated="-20"/>
+            <xtce:SplinePoint raw="4095" calibrated="-55"/>
+          </xtce:SplineCalibrator></xtce:DefaultCalibrator>
+        </xtce:IntegerDataEncoding>
+        <xtce:DefaultAlarm><xtce:StaticAlarmRanges>
+          <xtce:WarningRange minInclusive="0.0" maxInclusive="40.0"/>
+          <xtce:CriticalRange minInclusive="-5.0" maxInclusive="45.0"/>
+        </xtce:StaticAlarmRanges></xtce:DefaultAlarm>
+      </xtce:FloatParameterType>
+      <xtce:IntegerParameterType name="Percent" signed="false">
+        <xtce:UnitSet><xtce:Unit>%</xtce:Unit></xtce:UnitSet>
+        <xtce:IntegerDataEncoding sizeInBits="8"/>
+        <xtce:DefaultAlarm><xtce:StaticAlarmRanges>
+          <xtce:WarningRange minInclusive="30" maxInclusive="100"/>
+          <xtce:CriticalRange minInclusive="20" maxInclusive="100"/>
+        </xtce:StaticAlarmRanges></xtce:DefaultAlarm>
+      </xtce:IntegerParameterType>
+      <xtce:EnumeratedParameterType name="ChargeState">
+        <xtce:IntegerDataEncoding sizeInBits="2"/>
+        <xtce:EnumerationList>
+          <xtce:Enumeration value="0" label="IDLE"/><xtce:Enumeration value="1" label="CHARGING"/>
+          <xtce:Enumeration value="2" label="DISCHARGING"/><xtce:Enumeration value="3" label="FAULT"/>
+        </xtce:EnumerationList>
+      </xtce:EnumeratedParameterType>
+      <xtce:EnumeratedParameterType name="EpsMode">
+        <xtce:IntegerDataEncoding sizeInBits="3"/>
+        <xtce:EnumerationList>
+          <xtce:Enumeration value="0" label="SAFE"/><xtce:Enumeration value="1" label="NOMINAL"/>
+          <xtce:Enumeration value="2" label="PAYLOAD"/><xtce:Enumeration value="3" label="CRITICAL"/>
+          <xtce:Enumeration value="4" label="SURVIVAL"/>
+        </xtce:EnumerationList>
+      </xtce:EnumeratedParameterType>
+      <xtce:BooleanParameterType name="OnOff" zeroStringValue="OFF" oneStringValue="ON">
+        <xtce:IntegerDataEncoding sizeInBits="1"/>
+      </xtce:BooleanParameterType>
+      <xtce:FloatParameterType name="SaVoltage">
+        <xtce:UnitSet><xtce:Unit>V</xtce:Unit></xtce:UnitSet>
+        <xtce:IntegerDataEncoding sizeInBits="16">
+          <xtce:DefaultCalibrator><xtce:PolynomialCalibrator><xtce:Term coefficient="0.001" exponent="1"/></xtce:PolynomialCalibrator></xtce:DefaultCalibrator>
+        </xtce:IntegerDataEncoding>
+        <xtce:DefaultAlarm><xtce:StaticAlarmRanges>
+          <xtce:WarningRange minInclusive="0.0" maxInclusive="18.0"/>
+          <xtce:CriticalRange minInclusive="0.0" maxInclusive="20.0"/>
+        </xtce:StaticAlarmRanges></xtce:DefaultAlarm>
+      </xtce:FloatParameterType>
+      <xtce:FloatParameterType name="SaCurrent">
+        <xtce:UnitSet><xtce:Unit>A</xtce:Unit></xtce:UnitSet>
+        <xtce:IntegerDataEncoding sizeInBits="16">
+          <xtce:DefaultCalibrator><xtce:PolynomialCalibrator><xtce:Term coefficient="0.001" exponent="1"/></xtce:PolynomialCalibrator></xtce:DefaultCalibrator>
+        </xtce:IntegerDataEncoding>
+        <xtce:DefaultAlarm><xtce:StaticAlarmRanges>
+          <xtce:WarningRange minInclusive="0.0" maxInclusive="1.5"/>
+          <xtce:CriticalRange minInclusive="0.0" maxInclusive="2.0"/>
+        </xtce:StaticAlarmRanges></xtce:DefaultAlarm>
+      </xtce:FloatParameterType>
+      <xtce:StringParameterType name="Label">
+        <xtce:StringDataEncoding><xtce:SizeInBits><xtce:Fixed><xtce:FixedValue>32</xtce:FixedValue></xtce:Fixed></xtce:SizeInBits></xtce:StringDataEncoding>
+      </xtce:StringParameterType>
+    </xtce:ParameterTypeSet>
+    <xtce:ParameterSet>
+      <xtce:Parameter name="ccsds_version" parameterTypeRef="U3"/>
+      <xtce:Parameter name="ccsds_type" parameterTypeRef="U1"/>
+      <xtce:Parameter name="ccsds_sec_hdr_flag" parameterTypeRef="U1"/>
+      <xtce:Parameter name="ccsds_apid" parameterTypeRef="U11"/>
+      <xtce:Parameter name="ccsds_seq_flags" parameterTypeRef="U2"/>
+      <xtce:Parameter name="ccsds_seq_count" parameterTypeRef="U14"/>
+      <xtce:Parameter name="ccsds_length" parameterTypeRef="U16"/>
+      <xtce:Parameter name="pus_version_time_status" parameterTypeRef="U8"/>
+      <xtce:Parameter name="pus_service" parameterTypeRef="U8"/>
+      <xtce:Parameter name="pus_subservice" parameterTypeRef="U8"/>
+      <xtce:Parameter name="pus_msg_counter" parameterTypeRef="U16"/>
+      <xtce:Parameter name="pus_destination" parameterTypeRef="U16"/>
+      <xtce:Parameter name="obt_coarse" parameterTypeRef="U32"/>
+      <xtce:Parameter name="obt_fine" parameterTypeRef="U16"/>
+      <xtce:Parameter name="batt_voltage" parameterTypeRef="BattVoltage"><xtce:LongDescription>Battery pack voltage</xtce:LongDescription></xtce:Parameter>
+      <xtce:Parameter name="batt_current" parameterTypeRef="BattCurrent" shortDescription="Battery current (positive = charging)"/>
+      <xtce:Parameter name="batt_temp" parameterTypeRef="/KZ-SIM-1/Thermistor10k"/>
+      <xtce:Parameter name="batt_soc" parameterTypeRef="Percent"/>
+      <xtce:Parameter name="batt_charge_state" parameterTypeRef="ChargeState"/>
+      <xtce:Parameter name="eps_mode" parameterTypeRef="EpsMode"/>
+      <xtce:Parameter name="batt_heater_on" parameterTypeRef="OnOff"/>
+      <xtce:Parameter name="batt_balancing" parameterTypeRef="OnOff"/>
+      <xtce:Parameter name="sa_px_voltage" parameterTypeRef="SaVoltage"/>
+      <xtce:Parameter name="sa_px_current" parameterTypeRef="SaCurrent"/>
+      <xtce:Parameter name="debug_label" parameterTypeRef="Label"/>
+    </xtce:ParameterSet>
+    <xtce:ContainerSet>
+      <xtce:SequenceContainer name="CCSDSPacket" abstract="true">
+        <xtce:EntryList>
+          <xtce:ParameterRefEntry parameterRef="ccsds_version"/>
+          <xtce:ParameterRefEntry parameterRef="ccsds_type"/>
+          <xtce:ParameterRefEntry parameterRef="ccsds_sec_hdr_flag"/>
+          <xtce:ParameterRefEntry parameterRef="ccsds_apid"/>
+          <xtce:ParameterRefEntry parameterRef="ccsds_seq_flags"/>
+          <xtce:ParameterRefEntry parameterRef="ccsds_seq_count"/>
+          <xtce:ParameterRefEntry parameterRef="ccsds_length"/>
+        </xtce:EntryList>
+      </xtce:SequenceContainer>
+      <xtce:SequenceContainer name="PusTm" abstract="true">
+        <xtce:EntryList>
+          <xtce:ParameterRefEntry parameterRef="pus_version_time_status"/>
+          <xtce:ParameterRefEntry parameterRef="pus_service"/>
+          <xtce:ParameterRefEntry parameterRef="pus_subservice"/>
+          <xtce:ParameterRefEntry parameterRef="pus_msg_counter"/>
+          <xtce:ParameterRefEntry parameterRef="pus_destination"/>
+          <xtce:ParameterRefEntry parameterRef="obt_coarse"/>
+          <xtce:ParameterRefEntry parameterRef="obt_fine"/>
+        </xtce:EntryList>
+        <xtce:BaseContainer containerRef="CCSDSPacket"/>
+      </xtce:SequenceContainer>
+      <xtce:SequenceContainer name="EPS_HK">
+        <xtce:LongDescription>Electrical power system housekeeping</xtce:LongDescription>
+        <xtce:EntryList>
+          <xtce:ParameterRefEntry parameterRef="batt_voltage"/>
+          <xtce:ParameterRefEntry parameterRef="batt_current"/>
+          <xtce:ParameterRefEntry parameterRef="batt_temp"/>
+          <xtce:ParameterRefEntry parameterRef="batt_soc"/>
+          <xtce:ParameterRefEntry parameterRef="batt_charge_state"/>
+          <xtce:ParameterRefEntry parameterRef="eps_mode"/>
+          <xtce:ParameterRefEntry parameterRef="batt_heater_on"/>
+          <xtce:ParameterRefEntry parameterRef="batt_balancing"/>
+          <xtce:ParameterRefEntry parameterRef="sa_px_voltage">
+            <xtce:LocationInContainerInBits referenceLocation="containerStart"><xtce:FixedValue>216</xtce:FixedValue></xtce:LocationInContainerInBits>
+          </xtce:ParameterRefEntry>
+          <xtce:ParameterRefEntry parameterRef="sa_px_current"/>
+        </xtce:EntryList>
+        <xtce:BaseContainer containerRef="/KZ-SIM-1/PusTm">
+          <xtce:RestrictionCriteria>
+            <xtce:ComparisonList>
+              <xtce:Comparison parameterRef="ccsds_apid" value="100"/>
+              <xtce:Comparison parameterRef="pus_service" value="3"/>
+              <xtce:Comparison parameterRef="pus_subservice" value="25"/>
+            </xtce:ComparisonList>
+          </xtce:RestrictionCriteria>
+        </xtce:BaseContainer>
+      </xtce:SequenceContainer>
+      <xtce:SequenceContainer name="DEBUG_DUMP">
+        <xtce:EntryList>
+          <xtce:ParameterRefEntry parameterRef="debug_label"/>
+          <xtce:ParameterRefEntry parameterRef="batt_soc"/>
+        </xtce:EntryList>
+        <xtce:BaseContainer containerRef="CCSDSPacket">
+          <xtce:RestrictionCriteria><xtce:Comparison parameterRef="ccsds_apid" value="0x1F0"/></xtce:RestrictionCriteria>
+        </xtce:BaseContainer>
+      </xtce:SequenceContainer>
+    </xtce:ContainerSet>
+  </xtce:TelemetryMetaData>
+  <xtce:CommandMetaData>
+    <xtce:ArgumentTypeSet>
+      <xtce:IntegerArgumentType name="U3a" signed="false"><xtce:IntegerDataEncoding sizeInBits="3"/></xtce:IntegerArgumentType>
+      <xtce:IntegerArgumentType name="U1a" signed="false"><xtce:IntegerDataEncoding sizeInBits="1"/></xtce:IntegerArgumentType>
+      <xtce:IntegerArgumentType name="U2a" signed="false"><xtce:IntegerDataEncoding sizeInBits="2"/></xtce:IntegerArgumentType>
+      <xtce:IntegerArgumentType name="U8a" signed="false"><xtce:IntegerDataEncoding sizeInBits="8"/></xtce:IntegerArgumentType>
+      <xtce:IntegerArgumentType name="U11a" signed="false"><xtce:IntegerDataEncoding sizeInBits="11"/></xtce:IntegerArgumentType>
+      <xtce:IntegerArgumentType name="U14a" signed="false"><xtce:IntegerDataEncoding sizeInBits="14"/></xtce:IntegerArgumentType>
+      <xtce:IntegerArgumentType name="U16a" signed="false"><xtce:IntegerDataEncoding sizeInBits="16"/></xtce:IntegerArgumentType>
+      <xtce:EnumeratedArgumentType name="HeaterState">
+        <xtce:IntegerDataEncoding sizeInBits="8"/>
+        <xtce:EnumerationList><xtce:Enumeration value="0" label="DISABLE"/><xtce:Enumeration value="1" label="ENABLE"/></xtce:EnumerationList>
+      </xtce:EnumeratedArgumentType>
+      <xtce:FloatArgumentType name="Setpoint">
+        <xtce:UnitSet><xtce:Unit>degC</xtce:Unit></xtce:UnitSet>
+        <xtce:IntegerDataEncoding sizeInBits="16" encoding="twosComplement">
+          <xtce:DefaultCalibrator><xtce:PolynomialCalibrator><xtce:Term coefficient="0.01" exponent="1"/></xtce:PolynomialCalibrator></xtce:DefaultCalibrator>
+        </xtce:IntegerDataEncoding>
+        <xtce:ValidRangeSet><xtce:ValidRange minInclusive="-10.0" maxInclusive="20.0"/></xtce:ValidRangeSet>
+      </xtce:FloatArgumentType>
+    </xtce:ArgumentTypeSet>
+    <xtce:MetaCommandSet>
+      <xtce:MetaCommand name="CCSDSCommand" abstract="true">
+        <xtce:ArgumentList>
+          <xtce:Argument name="ccsds_version" argumentTypeRef="U3a"/>
+          <xtce:Argument name="ccsds_type" argumentTypeRef="U1a"/>
+          <xtce:Argument name="ccsds_sec_hdr_flag" argumentTypeRef="U1a"/>
+          <xtce:Argument name="ccsds_apid" argumentTypeRef="U11a"/>
+          <xtce:Argument name="ccsds_seq_flags" argumentTypeRef="U2a"/>
+          <xtce:Argument name="ccsds_seq_count" argumentTypeRef="U14a"/>
+          <xtce:Argument name="ccsds_length" argumentTypeRef="U16a"/>
+          <xtce:Argument name="pus_ack_version" argumentTypeRef="U8a"/>
+          <xtce:Argument name="pus_service" argumentTypeRef="U8a"/>
+          <xtce:Argument name="pus_subservice" argumentTypeRef="U8a"/>
+          <xtce:Argument name="pus_source_id" argumentTypeRef="U16a"/>
+        </xtce:ArgumentList>
+        <xtce:CommandContainer name="CCSDSCommandContainer">
+          <xtce:EntryList>
+            <xtce:ArgumentRefEntry argumentRef="ccsds_version"/>
+            <xtce:ArgumentRefEntry argumentRef="ccsds_type"/>
+            <xtce:ArgumentRefEntry argumentRef="ccsds_sec_hdr_flag"/>
+            <xtce:ArgumentRefEntry argumentRef="ccsds_apid"/>
+            <xtce:ArgumentRefEntry argumentRef="ccsds_seq_flags"/>
+            <xtce:ArgumentRefEntry argumentRef="ccsds_seq_count"/>
+            <xtce:ArgumentRefEntry argumentRef="ccsds_length"/>
+            <xtce:ArgumentRefEntry argumentRef="pus_ack_version"/>
+            <xtce:ArgumentRefEntry argumentRef="pus_service"/>
+            <xtce:ArgumentRefEntry argumentRef="pus_subservice"/>
+            <xtce:ArgumentRefEntry argumentRef="pus_source_id"/>
+          </xtce:EntryList>
+        </xtce:CommandContainer>
+      </xtce:MetaCommand>
+      <xtce:MetaCommand name="EPS_SET_BATT_HEATER">
+        <xtce:LongDescription>Configure the battery heater</xtce:LongDescription>
+        <xtce:BaseMetaCommand metaCommandRef="CCSDSCommand">
+          <xtce:ArgumentAssignmentList>
+            <xtce:ArgumentAssignment argumentName="ccsds_apid" argumentValue="200"/>
+            <xtce:ArgumentAssignment argumentName="pus_service" argumentValue="130"/>
+            <xtce:ArgumentAssignment argumentName="pus_subservice" argumentValue="5"/>
+          </xtce:ArgumentAssignmentList>
+        </xtce:BaseMetaCommand>
+        <xtce:ArgumentList>
+          <xtce:Argument name="state" argumentTypeRef="HeaterState" shortDescription="Heater state"/>
+          <xtce:Argument name="setpoint" argumentTypeRef="Setpoint" initialValue="5.0" shortDescription="Heater setpoint"/>
+        </xtce:ArgumentList>
+        <xtce:CommandContainer name="EPS_SET_BATT_HEATER_Container">
+          <xtce:EntryList>
+            <xtce:ArgumentRefEntry argumentRef="state"/>
+            <xtce:ArgumentRefEntry argumentRef="setpoint"/>
+          </xtce:EntryList>
+          <xtce:BaseContainer containerRef="CCSDSCommandContainer"/>
+        </xtce:CommandContainer>
+      </xtce:MetaCommand>
+    </xtce:MetaCommandSet>
+  </xtce:CommandMetaData>
+</xtce:SpaceSystem>
