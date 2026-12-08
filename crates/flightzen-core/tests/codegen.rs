@@ -265,76 +265,73 @@ fn python_module_decodes_like_the_rust_decoder() {
 }
 
 #[test]
-fn xtce_reads_back_with_the_same_layout() {
+fn xtce_reads_back_to_the_same_dictionary() {
     let d = kz();
     let text = gen_xtce::generate(&d);
-    let back = xtce::import(&text, xtce::XtceOptions::default()).unwrap();
+    let opts = xtce::XtceOptions {
+        time_code: d.mission.time_code.clone(),
+        ..xtce::XtceOptions::default()
+    };
+    let back = xtce::import(&text, opts).unwrap();
     let b = &back.dictionary;
     assert_eq!(b.mission.name, d.mission.name);
     assert_eq!(b.mission.version, d.mission.version);
-    // The PUS TM secondary header comes back as ordinary fields at the start of
-    // the payload: 7 octets of PUS data field header plus a 4+2 CUC.
-    let sh = 8 * d.packets[0]
-        .secondary_header
-        .len(d.mission.time_code.as_ref()) as u32;
+    let diags = lint::lint(b);
+    assert_eq!(lint::error_count(&diags), 0, "{diags:?}");
+    assert!(
+        !back.notes.iter().any(|n| n.contains("dropped")),
+        "{:?}",
+        back.notes
+    );
+    let cal = |d: &Dictionary, c: &Option<_>| c.as_ref().and_then(|c| d.resolve(c)).cloned();
+    let labels = |e: &[flightzen_core::EnumEntry]| {
+        e.iter()
+            .map(|x| (x.raw, x.label.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(b.packets.len(), d.packets.len());
     for p in &d.packets {
-        let q = b
-            .packets
-            .iter()
-            .find(|q| q.name == p.name)
-            .unwrap_or_else(|| panic!("{}", p.name));
-        assert_eq!(q.apid, p.apid);
-        for f in &p.fields {
-            let g = q
-                .fields
-                .iter()
-                .find(|g| g.name == f.name)
-                .unwrap_or_else(|| panic!("{}.{}", p.name, f.name));
+        let q = b.packets.iter().find(|q| q.name == p.name).unwrap();
+        assert_eq!(
+            (q.apid, q.secondary_header, q.service, q.subservice, &q.id),
+            (p.apid, p.secondary_header, p.service, p.subservice, &p.id),
+            "{}",
+            p.name
+        );
+        assert_eq!(q.fields.len(), p.fields.len(), "{}", p.name);
+        for (f, g) in p.fields.iter().zip(&q.fields) {
+            let at = format!("{}.{}", p.name, f.name);
+            assert_eq!(g.name, f.name, "{at}");
             assert_eq!(
-                (g.offset_bits, g.ty, g.endianness),
-                (f.offset_bits + sh, f.ty, f.endianness),
-                "{}.{}",
-                p.name,
-                f.name
+                (g.offset_bits, g.ty, g.endianness, &g.unit, g.limits),
+                (f.offset_bits, f.ty, f.endianness, &f.unit, f.limits),
+                "{at}"
             );
-            assert_eq!(g.unit, f.unit, "{}.{}", p.name, f.name);
-            let cal =
-                |d: &'_ Dictionary, c: &Option<_>| c.as_ref().and_then(|c| d.resolve(c)).cloned();
-            assert_eq!(
-                cal(b, &g.calibration),
-                cal(&d, &f.calibration),
-                "{}.{}",
-                p.name,
-                f.name
-            );
-            assert_eq!(g.limits, f.limits, "{}.{}", p.name, f.name);
-            let labels = |e: &[flightzen_core::EnumEntry]| {
-                e.iter()
-                    .map(|x| (x.raw, x.label.clone()))
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(labels(&g.enumeration), labels(&f.enumeration));
+            assert_eq!(cal(b, &g.calibration), cal(&d, &f.calibration), "{at}");
+            assert_eq!(labels(&g.enumeration), labels(&f.enumeration), "{at}");
         }
     }
+    assert_eq!(b.commands.len(), d.commands.len());
     for c in &d.commands {
-        let q = b
-            .commands
-            .iter()
-            .find(|q| q.name == c.name)
-            .unwrap_or_else(|| panic!("{}", c.name));
-        assert_eq!(q.apid, c.apid);
-        let ash = 8 * c.secondary_header.len(d.mission.time_code.as_ref()) as u32;
-        for a in &c.args {
-            let g = q.args.iter().find(|g| g.name == a.name).unwrap();
+        let q = b.commands.iter().find(|q| q.name == c.name).unwrap();
+        assert_eq!(
+            (q.apid, q.secondary_header, q.service, q.subservice),
+            (c.apid, c.secondary_header, c.service, c.subservice),
+            "{}",
+            c.name
+        );
+        assert_eq!(q.args.len(), c.args.len(), "{}", c.name);
+        for (a, g) in c.args.iter().zip(&q.args) {
+            let at = format!("{}.{}", c.name, a.name);
             assert_eq!(
-                (g.offset_bits, g.ty),
-                (a.offset_bits + ash, a.ty),
-                "{}.{}",
-                c.name,
-                a.name
+                (&g.name, g.offset_bits, g.ty, g.range, g.default),
+                (&a.name, a.offset_bits, a.ty, a.range, a.default),
+                "{at}"
             );
         }
     }
+    // And the imported dictionary decodes the fixtures identically.
+    assert_eq!(rust_lines(b), rust_lines(&d));
 }
 
 #[test]

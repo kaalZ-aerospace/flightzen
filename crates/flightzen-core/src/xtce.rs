@@ -31,17 +31,22 @@
 //!   the 6-octet CCSDS primary header: entries inside it are dropped and the
 //!   rest get `offset_bits = position - 48`. Otherwise the containers are taken
 //!   to describe application data only, and positions are used as they are.
-//! * Secondary-header parameters in the XTCE become ordinary fields, so
-//!   decoding stays exact. A packet whose base containers reach past the
-//!   primary header gets `secondary_header = "custom"` (flag set, header
-//!   described by its fields); otherwise `"none"`.
+//! * Base containers holding a PUS-C TM header (service and subservice
+//!   restricted at bits 56 and 64, 7 octets plus the time code given in
+//!   [`XtceOptions::time_code`]) give `secondary_header = "pus_tm_v2"` with
+//!   that service and subservice. A PUS-C TC header (5 octets, service and
+//!   subservice assigned at bits 56 and 64) gives `"pus_tc_v2"` likewise.
+//! * Other secondary-header parameters become ordinary fields, so decoding
+//!   stays exact: the packet gets `secondary_header = "custom"` (flag set,
+//!   header described by its fields); otherwise `"none"`.
+//! * A restriction on a field of the data becomes the packet's `id`.
 //!
 //! ## Not read (reported as notes)
 //!
 //! String, binary, array and aggregate parameters, dynamic sizes, include
 //! conditions, context calibrators and alarms, non-linear splines, one-sided
-//! alarm ranges and service/subservice restrictions (packets sharing an APID
-//! need a PUS secondary header added by hand).
+//! alarm ranges, and restrictions that are neither APID, PUS service and
+//! subservice, nor a single data field.
 
 use crate::icd::Imported;
 use crate::model::*;
@@ -174,11 +179,6 @@ fn description(e: &Element) -> Option<String> {
 
 fn is_apid(name: &str) -> bool {
     name.to_ascii_lowercase().contains("apid")
-}
-
-fn is_service_like(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    n.contains("service") || n.contains("subtype") || n.ends_with("_type") || n == "type"
 }
 
 // ---------------------------------------------------------------------------
@@ -675,6 +675,19 @@ fn data_origin(placed: &[Placed], apid_name: &str) -> u32 {
     }
 }
 
+/// The restricted parameter that is the octet at `start`, with its value.
+fn restricted_octet<'a>(
+    placed: &[Placed],
+    restrictions: &'a [(String, f64)],
+    start: u32,
+) -> Option<(&'a str, u8)> {
+    restrictions.iter().find_map(|(n, v)| {
+        let p = placed.iter().find(|p| &p.name == n)?;
+        (p.start == start && p.bits == 8 && is_int(*v) && (0.0..=255.0).contains(v))
+            .then_some((n.as_str(), *v as u8))
+    })
+}
+
 fn field_from(p: &Placed, origin: u32, item: &Item, ty: &Ty) -> Field {
     Field {
         name: p.name.clone(),
@@ -689,7 +702,11 @@ fn field_from(p: &Placed, origin: u32, item: &Item, ty: &Ty) -> Field {
     }
 }
 
-fn import_packets(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Packet>, XtceError> {
+fn import_packets(
+    d: &Defs<'_>,
+    time_code: Option<&TimeCode>,
+    cx: &mut Ctx,
+) -> Result<Vec<Packet>, XtceError> {
     let mut packets = Vec::new();
     for (name, c) in &d.containers {
         if c.attr("abstract") == Some("true") || d.used_as_base.iter().any(|b| b == name) {
@@ -708,13 +725,6 @@ fn import_packets(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Packet>, XtceError> 
                 format!("container `{name}`: APID {apid} out of range"),
             ));
         }
-        for (p, _) in &restrictions {
-            if is_service_like(p) {
-                cx.note(format!(
-                    "container `{name}`: restriction on `{p}` dropped; packets sharing an APID need a PUS secondary header and service/subservice added by hand"
-                ));
-            }
-        }
         let mut placed = Vec::new();
         let mut cursor = 0;
         let mut base_end = 0;
@@ -724,15 +734,63 @@ fn import_packets(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Packet>, XtceError> 
                 base_end = placed.iter().map(|p| p.start + p.bits).max().unwrap_or(0);
             }
         }
-        let origin = data_origin(&placed, &apid_name);
+        let mut origin = data_origin(&placed, &apid_name);
         // Base containers that reach past the primary header describe a
         // secondary header: its parameters become fields, and the packet is
-        // marked `custom` so the header flag is expected.
-        let secondary_header = if origin == 48 && base_end > 48 {
+        // marked `custom` so the header flag is expected...
+        let mut secondary_header = if origin == 48 && base_end > 48 {
             SecondaryHeader::Custom
         } else {
             SecondaryHeader::None
         };
+        // ...unless it is a PUS-C TM header (service and subservice octets at
+        // bits 56 and 64, 7 octets plus the onboard time code), which becomes
+        // `pus_tm_v2` with service and subservice taken from the restrictions.
+        let mut used: Vec<&str> = vec![apid_name.as_str()];
+        let (mut service, mut subservice) = (None, None);
+        if secondary_header == SecondaryHeader::Custom {
+            let svc = restricted_octet(&placed, &restrictions, 56);
+            let sub = restricted_octet(&placed, &restrictions, 64);
+            if svc.is_some() || sub.is_some() {
+                let pus_end =
+                    time_code.map(|tc| 48 + 8 * SecondaryHeader::PusTmV2.len(Some(tc)) as u32);
+                match pus_end {
+                    Some(end) if end == base_end => {
+                        secondary_header = SecondaryHeader::PusTmV2;
+                        origin = end;
+                        used.extend([svc, sub].into_iter().flatten().map(|x| x.0));
+                        service = svc.map(|x| x.1);
+                        subservice = sub.map(|x| x.1);
+                    }
+                    Some(end) => cx.note(format!(
+                        "container `{name}`: the header before the data is {} octets, not the {} of a PUS-C TM header with this time code; kept as fields",
+                        (base_end - 48) / 8,
+                        (end - 48) / 8
+                    )),
+                    None => cx.note(format!(
+                        "container `{name}`: looks like a PUS-C TM header; pass the onboard time code (--cuc/--epoch) to read it as pus_tm_v2 with its service and subservice"
+                    )),
+                }
+            }
+        }
+        // A restriction on a field of the data becomes the packet's `id`.
+        let mut id = None;
+        for (p, v) in &restrictions {
+            if used.contains(&p.as_str()) {
+                continue;
+            }
+            let in_data = placed.iter().any(|x| &x.name == p && x.start >= origin);
+            if in_data && id.is_none() && is_int(*v) && *v >= 0.0 {
+                id = Some(IdMatch {
+                    field: p.clone(),
+                    value: *v as u64,
+                });
+            } else {
+                cx.note(format!(
+                    "container `{name}`: restriction `{p} == {v}` dropped; packets sharing an APID may need service, subservice or id added by hand"
+                ));
+            }
+        }
         let mut fields = Vec::new();
         for p in placed.iter().filter(|p| p.start >= origin) {
             let item = &d.params[&p.name];
@@ -759,9 +817,9 @@ fn import_packets(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Packet>, XtceError> 
             name: name.clone(),
             apid: apid as u16,
             secondary_header,
-            service: None,
-            subservice: None,
-            id: None,
+            service,
+            subservice,
+            id,
             rate_hz: None,
             length_bytes: None,
             crc: false,
@@ -914,7 +972,35 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
                 }
             }
         }
-        let origin = data_origin(&placed, &apid_name);
+        let mut origin = data_origin(&placed, &apid_name);
+        // A PUS-C TC header (5 octets, service and subservice assigned at bits
+        // 56 and 64) becomes `pus_tc_v2`.
+        let (mut secondary_header, mut service, mut subservice) =
+            (SecondaryHeader::None, None, None);
+        let fixed_octet = |at: u32| {
+            placed.iter().find_map(|p| {
+                let v = p.fixed?;
+                (p.start == at && p.bits == 8 && is_int(v) && (0.0..=255.0).contains(&v))
+                    .then_some(v as u8)
+            })
+        };
+        let pus_end = 48 + 8 * SecondaryHeader::PusTcV2.len(None) as u32;
+        let header_bits: u32 = placed
+            .iter()
+            .filter(|p| p.start >= 48 && p.start + p.bits <= pus_end)
+            .map(|p| p.bits)
+            .sum();
+        let straddles = placed
+            .iter()
+            .any(|p| p.start < pus_end && p.start + p.bits > pus_end);
+        if origin == 48 && header_bits == pus_end - 48 && !straddles {
+            if let (Some(svc), sub) = (fixed_octet(56), fixed_octet(64)) {
+                secondary_header = SecondaryHeader::PusTcV2;
+                service = Some(svc);
+                subservice = sub;
+                origin = pus_end;
+            }
+        }
         let mut args = Vec::new();
         for p in placed.iter().filter(|p| p.start >= origin) {
             let (item, _) = &args_decl[&p.name];
@@ -951,10 +1037,10 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
         commands.push(Command {
             name: name.clone(),
             apid: apid as u16,
-            service: None,
-            subservice: None,
+            service,
+            subservice,
             id: None,
-            secondary_header: SecondaryHeader::None,
+            secondary_header,
             description: description(c),
             args,
         });
@@ -980,7 +1066,7 @@ pub fn import(text: &str, opts: XtceOptions) -> Result<Imported, XtceError> {
     let mut cx = Ctx { notes: Vec::new() };
     let mut d = Defs::default();
     collect(&root, &mut d, &mut cx);
-    let packets = import_packets(&d, &mut cx)?;
+    let packets = import_packets(&d, opts.time_code.as_ref(), &mut cx)?;
     let commands = import_commands(&d, &mut cx)?;
     let xtce_version = root.child("Header").and_then(|h| h.attr("version"));
     let version = match (opts.version, xtce_version) {

@@ -12,6 +12,10 @@
 
 Common options: `--version`, `--endianness`, `--cuc COARSE,FINE` and `--epoch` (onboard time code, needed by `pus_tm_v2`), `-o OUT`.
 
+## XTCE
+
+Containers and meta-commands become packets and commands when their chain sets an APID. A PUS-C header in the base containers becomes `pus_tm_v2` or `pus_tc_v2`, with service and subservice from the restrictions or argument assignments. For telemetry this needs the onboard time code (`--cuc`, `--epoch`), since the header length depends on it; without it the header stays as ordinary fields and a note says so. A restriction on one field of the data becomes the packet's `id`.
+
 ## C headers
 
 C structs carry the layout but not the APID, so you say which structs are packets. Either put a `@flightzen` line in the comment right before the struct:

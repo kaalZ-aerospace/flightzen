@@ -62,7 +62,7 @@ One XTCE 1.2 `SpaceSystem`:
 - **Types**: one per field: integer, float or enumerated. Each carries its encoding (with `leastSignificantByteFirst` for little-endian fields), polynomial or spline calibrator, units and static alarm ranges.
 - **Names**: parameter names shared by several packets get the packet name as a prefix. Argument names stay as written, since XTCE scopes them to their command.
 
-Reading the output back with `flightzen import` gives the same field offsets (shifted by the secondary header, which comes back as ordinary fields), types, units, calibrations, limits and enumerations. That import does not yet rebuild service restrictions, so commands sharing an APID need their `service`/`subservice` added again by hand.
+Reading the output back with `flightzen import` gives the same dictionary: secondary headers, service and subservice, `id`, field offsets, types, units, calibrations, limits, enumerations, ranges and defaults. The test suite checks this on KZ-SIM-1. XTCE has no place for the mission's onboard time code in this layout, so pass it again on import (`--cuc 4,2 --epoch …`); without it, PUS TM headers come back as ordinary fields.
 
 ## Related
 

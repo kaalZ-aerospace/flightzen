@@ -35,7 +35,11 @@ fn imports_mission_packets_and_commands() {
     assert_eq!(d.packets[1].secondary_header, SecondaryHeader::None);
     assert_eq!(d.commands.len(), 1);
     assert!(r.notes.iter().any(|n| n.contains("StringParameterType")));
-    assert!(r.notes.iter().any(|n| n.contains("pus_service")));
+    // Without the onboard time code the PUS TM header cannot be confirmed.
+    assert!(r
+        .notes
+        .iter()
+        .any(|n| n.contains("pass the onboard time code")));
     // The skipped 32-bit string still moves later fields along.
     let dbg = &d.packets[1];
     assert_eq!(dbg.fields.len(), 1);
@@ -136,11 +140,13 @@ fn command_arguments_follow_the_header() {
     let c = &x.commands[0];
     assert_eq!((c.name.as_str(), c.apid), ("EPS_SET_BATT_HEATER", 200));
     let arg = |n: &str| c.args.iter().find(|a| a.name == n).unwrap();
-    // 5-octet PUS-C TC secondary header comes first.
-    assert_eq!(arg("pus_service").default, Some(130.0));
-    assert_eq!(arg("state").offset_bits, 40);
+    // The 5-octet PUS-C TC header becomes the secondary header.
+    assert_eq!(c.secondary_header, SecondaryHeader::PusTcV2);
+    assert_eq!((c.service, c.subservice), (Some(130), Some(5)));
+    assert!(c.args.iter().all(|a| !a.name.starts_with("pus_")));
+    assert_eq!(arg("state").offset_bits, 0);
     let sp = arg("setpoint");
-    assert_eq!((sp.offset_bits, sp.ty), (48, DataType::Int(16)));
+    assert_eq!((sp.offset_bits, sp.ty), (8, DataType::Int(16)));
     assert_eq!(sp.range, Some([-10.0, 20.0]));
     assert_eq!(sp.default, Some(5.0));
     assert_eq!(sp.unit.as_deref(), Some("degC"));
@@ -186,4 +192,78 @@ fn reports_errors_with_lines() {
     }
     let e = import("<SpaceSystem>\n<x>", XtceOptions::default()).unwrap_err();
     assert!(e.line >= 1);
+}
+
+#[test]
+fn time_code_turns_the_pus_header_into_pus_tm_v2() {
+    let reference = dict::from_str(DICT).unwrap();
+    let opts = XtceOptions {
+        time_code: reference.mission.time_code.clone(),
+        ..XtceOptions::default()
+    };
+    let r = import(XTCE, opts).unwrap();
+    let d = &r.dictionary;
+    let p = &d.packets[0];
+    assert_eq!(p.secondary_header, SecondaryHeader::PusTmV2);
+    assert_eq!((p.service, p.subservice), (Some(3), Some(25)));
+    assert!(p.fields.iter().all(|f| !f.name.starts_with("pus_")));
+    let want = reference
+        .packets
+        .iter()
+        .find(|p| p.name == "EPS_HK")
+        .unwrap();
+    for f in &p.fields {
+        let w = want.fields.iter().find(|w| w.name == f.name).unwrap();
+        assert_eq!(f.offset_bits, w.offset_bits, "{}", f.name);
+    }
+    assert!(!r.notes.iter().any(|n| n.contains("time code")));
+    assert_eq!(lint::error_count(&lint::lint(d)), 0);
+    assert_eq!(eps_values(d), eps_values(&reference));
+}
+
+#[test]
+fn a_restriction_on_a_data_field_becomes_the_id() {
+    let x = r#"<SpaceSystem name="m">
+  <TelemetryMetaData>
+    <ParameterTypeSet>
+      <IntegerParameterType name="U8" signed="false"><IntegerDataEncoding sizeInBits="8"/></IntegerParameterType>
+    </ParameterTypeSet>
+    <ParameterSet>
+      <Parameter name="apid" parameterTypeRef="U8"/>
+      <Parameter name="kind" parameterTypeRef="U8"/>
+      <Parameter name="extra" parameterTypeRef="U8"/>
+      <Parameter name="v" parameterTypeRef="U8"/>
+    </ParameterSet>
+    <ContainerSet>
+      <SequenceContainer name="base" abstract="true">
+        <EntryList><ParameterRefEntry parameterRef="apid"/></EntryList>
+      </SequenceContainer>
+      <SequenceContainer name="mid" abstract="true">
+        <EntryList><ParameterRefEntry parameterRef="kind"/><ParameterRefEntry parameterRef="extra"/></EntryList>
+        <BaseContainer containerRef="base"/>
+      </SequenceContainer>
+      <SequenceContainer name="A">
+        <EntryList><ParameterRefEntry parameterRef="v"/></EntryList>
+        <BaseContainer containerRef="mid">
+          <RestrictionCriteria><ComparisonList>
+            <Comparison parameterRef="apid" value="5"/>
+            <Comparison parameterRef="kind" value="7"/>
+            <Comparison parameterRef="extra" value="1"/>
+          </ComparisonList></RestrictionCriteria>
+        </BaseContainer>
+      </SequenceContainer>
+    </ContainerSet>
+  </TelemetryMetaData>
+</SpaceSystem>"#;
+    let r = import(x, XtceOptions::default()).unwrap();
+    let p = &r.dictionary.packets[0];
+    assert_eq!(p.apid, 5);
+    let id = p.id.as_ref().unwrap();
+    assert_eq!((id.field.as_str(), id.value), ("kind", 7));
+    // Only one id per packet: the second restriction is reported.
+    assert!(
+        r.notes.iter().any(|n| n.contains("`extra == 1` dropped")),
+        "{:?}",
+        r.notes
+    );
 }
