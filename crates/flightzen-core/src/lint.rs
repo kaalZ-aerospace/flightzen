@@ -1,0 +1,801 @@
+//! Dictionary lint: semantic checks a TOML schema cannot express.
+//!
+//! Every finding has a stable code (`FZ0xx`), a severity, a logical path and a
+//! message. Errors mean the dictionary will decode wrongly; warnings mean it
+//! is probably a mistake.
+
+use crate::model::*;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+impl Severity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warning => "warning",
+        }
+    }
+}
+
+/// One lint finding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub code: &'static str,
+    pub severity: Severity,
+    pub path: String,
+    pub message: String,
+}
+
+impl fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}[{}] {}: {}",
+            self.severity.as_str(),
+            self.code,
+            self.path,
+            self.message
+        )
+    }
+}
+
+/// The lint rules, for `--explain`-style docs and tests.
+pub const RULES: &[(&str, &str)] = &[
+    (
+        "FZ001",
+        "duplicate packet, command, field, argument or calibration name",
+    ),
+    (
+        "FZ002",
+        "APID collision: two definitions decode the same packets",
+    ),
+    ("FZ003", "overlapping bit fields"),
+    (
+        "FZ004",
+        "impossible length: field past declared length or packet too long",
+    ),
+    ("FZ005", "endianness inconsistency"),
+    (
+        "FZ006",
+        "missing unit on a calibrated or limited numeric value",
+    ),
+    ("FZ007", "non-monotonic calibration"),
+    ("FZ008", "out-of-range or inverted limits / ranges"),
+    ("FZ009", "unknown calibration reference"),
+    (
+        "FZ010",
+        "enum value does not fit the field, or duplicate enum entry",
+    ),
+    ("FZ011", "reserved APID (0x7FF idle)"),
+    (
+        "FZ012",
+        "secondary header inconsistent with mission time code or PUS ids",
+    ),
+    ("FZ013", "packet or command has no fields / arguments"),
+    ("FZ014", "TM frame layout inconsistent"),
+    ("FZ015", "named calibration is never used"),
+];
+
+struct Ctx<'a> {
+    d: &'a Dictionary,
+    out: Vec<Diagnostic>,
+}
+
+impl Ctx<'_> {
+    fn push(&mut self, code: &'static str, severity: Severity, path: &str, message: String) {
+        self.out.push(Diagnostic {
+            code,
+            severity,
+            path: path.into(),
+            message,
+        });
+    }
+    fn error(&mut self, code: &'static str, path: &str, message: String) {
+        self.push(code, Severity::Error, path, message);
+    }
+    fn warn(&mut self, code: &'static str, path: &str, message: String) {
+        self.push(code, Severity::Warning, path, message);
+    }
+}
+
+/// Lints a dictionary. Findings are ordered errors-first, then by path, so the
+/// output is deterministic.
+pub fn lint(d: &Dictionary) -> Vec<Diagnostic> {
+    let mut cx = Ctx { d, out: Vec::new() };
+    mission(&mut cx);
+    calibrations(&mut cx);
+    packets(&mut cx);
+    commands(&mut cx);
+    cx.out.sort_by(|a, b| {
+        (a.severity, &a.path, a.code, &a.message).cmp(&(b.severity, &b.path, b.code, &b.message))
+    });
+    cx.out
+}
+
+fn mission(cx: &mut Ctx<'_>) {
+    if let Some(f) = cx.d.mission.tm_frame {
+        let min = crate::tm::FRAME_HEADER_LEN + crate::tm::trailer_len(&f) + 1;
+        if (f.length as usize) < min {
+            cx.error(
+                "FZ014",
+                "mission.tm_frame",
+                format!(
+                    "frame length {} leaves no data field (minimum {min})",
+                    f.length
+                ),
+            );
+        }
+    }
+}
+
+fn calibrations(cx: &mut Ctx<'_>) {
+    let d = cx.d;
+    let mut seen = BTreeMap::new();
+    for c in &d.calibrations {
+        let path = format!("calibration[{}]", c.name);
+        if seen.insert(c.name.as_str(), ()).is_some() {
+            cx.error(
+                "FZ001",
+                &path,
+                format!("duplicate calibration name `{}`", c.name),
+            );
+        }
+        calibration_shape(cx, &path, &c.calibration);
+        let used = d
+            .packets
+            .iter()
+            .flat_map(|p| p.fields.iter().map(|f| &f.calibration))
+            .chain(
+                d.commands
+                    .iter()
+                    .flat_map(|c| c.args.iter().map(|a| &a.calibration)),
+            )
+            .any(|r| matches!(r, Some(CalibrationRef::Named(n)) if *n == c.name));
+        if !used {
+            cx.warn(
+                "FZ015",
+                &path,
+                format!("calibration `{}` is never used", c.name),
+            );
+        }
+    }
+}
+
+/// Structural checks on a calibration independent of the field type.
+fn calibration_shape(cx: &mut Ctx<'_>, path: &str, c: &Calibration) {
+    match c {
+        Calibration::Poly { coeffs } => {
+            if coeffs.is_empty() {
+                cx.error("FZ007", path, "polynomial has no coefficients".into());
+            }
+            if coeffs.iter().any(|c| !c.is_finite()) {
+                cx.error("FZ007", path, "polynomial coefficient is not finite".into());
+            }
+        }
+        Calibration::Table { points } => {
+            if points.len() < 2 {
+                cx.error(
+                    "FZ007",
+                    path,
+                    "table calibration needs at least 2 points".into(),
+                );
+            }
+            if points.windows(2).any(|w| w[1][0] <= w[0][0]) {
+                cx.error(
+                    "FZ007",
+                    path,
+                    "table raw values must be strictly increasing".into(),
+                );
+            }
+        }
+    }
+}
+
+/// Sample points across a raw range (inclusive of both ends).
+fn samples(lo: f64, hi: f64) -> impl Iterator<Item = f64> {
+    const N: u32 = 512;
+    (0..=N).map(move |i| lo + (hi - lo) * (i as f64) / (N as f64))
+}
+
+/// Checks monotonicity over the raw range of `ty` and returns the reachable
+/// engineering range.
+fn calibration_over_type(
+    cx: &mut Ctx<'_>,
+    path: &str,
+    cal: &Calibration,
+    ty: DataType,
+) -> Option<(f64, f64)> {
+    if ty.is_float() {
+        return None;
+    }
+    let (lo, hi) = ty.raw_range();
+    let mut prev: Option<f64> = None;
+    let mut dir = 0i8;
+    let mut monotonic = true;
+    let (mut emin, mut emax) = (f64::INFINITY, f64::NEG_INFINITY);
+    let check = |x: f64, prev: &mut Option<f64>, dir: &mut i8, mono: &mut bool| {
+        if let Some(p) = *prev {
+            let d = if x > p {
+                1
+            } else if x < p {
+                -1
+            } else {
+                0
+            };
+            if d != 0 {
+                if *dir == 0 {
+                    *dir = d;
+                } else if *dir != d {
+                    *mono = false;
+                }
+            }
+        }
+        *prev = Some(x);
+    };
+    let mut xs: Vec<f64> = samples(lo, hi).collect();
+    if let Calibration::Table { points } = cal {
+        xs.extend(points.iter().map(|p| p[0]).filter(|&x| x >= lo && x <= hi));
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
+    }
+    for x in xs {
+        let y = cal.apply(x);
+        if !y.is_finite() {
+            continue;
+        }
+        emin = emin.min(y);
+        emax = emax.max(y);
+        check(y, &mut prev, &mut dir, &mut monotonic);
+    }
+    if !monotonic {
+        cx.warn(
+            "FZ007",
+            path,
+            format!("calibration is not monotonic over the {ty} raw range"),
+        );
+    }
+    if emin <= emax {
+        Some((emin, emax))
+    } else {
+        None
+    }
+}
+
+fn band_checks(cx: &mut Ctx<'_>, path: &str, what: &str, band: [f64; 2], eng: Option<(f64, f64)>) {
+    let [lo, hi] = band;
+    if !(lo.is_finite() && hi.is_finite()) {
+        cx.error("FZ008", path, format!("{what} bounds must be finite"));
+        return;
+    }
+    if lo > hi {
+        cx.error("FZ008", path, format!("{what} low {lo} is above high {hi}"));
+    }
+    if let Some((emin, emax)) = eng {
+        let tol = (emax - emin).abs() * 1e-9;
+        if hi < emin - tol || lo > emax + tol {
+            cx.error(
+                "FZ008",
+                path,
+                format!("{what} [{lo}, {hi}] lies outside the reachable range [{emin}, {emax}]"),
+            );
+        }
+    }
+}
+
+struct ValueSpec<'a> {
+    path: String,
+    name: &'a str,
+    offset_bits: u32,
+    ty: DataType,
+    endianness: Option<Endianness>,
+    calibration: &'a Option<CalibrationRef>,
+    enumeration: &'a [EnumEntry],
+}
+
+/// Checks shared by fields and arguments; returns the reachable eng range.
+fn value_checks(cx: &mut Ctx<'_>, v: &ValueSpec<'_>) -> Option<(f64, f64)> {
+    let endian = v.endianness.unwrap_or(cx.d.mission.endianness);
+    let bits = v.ty.bits();
+    if endian == Endianness::Little {
+        if bits <= 8 && v.endianness.is_some() {
+            cx.warn(
+                "FZ005",
+                &v.path,
+                format!("little-endian has no effect on a {bits}-bit field"),
+            );
+        } else if bits > 8 && (v.offset_bits % 8 != 0 || bits % 8 != 0) {
+            cx.error(
+                "FZ005",
+                &v.path,
+                format!(
+                    "little-endian field must be octet-aligned and whole octets (offset {}, {bits} bits)",
+                    v.offset_bits
+                ),
+            );
+        }
+    }
+    if v.ty.is_float() && v.offset_bits % 8 != 0 {
+        cx.warn(
+            "FZ005",
+            &v.path,
+            "floating-point field is not octet-aligned".into(),
+        );
+    }
+
+    let cal = match v.calibration {
+        None => None,
+        Some(CalibrationRef::Named(n)) => match cx.d.calibration(n) {
+            Some(c) => Some(c),
+            None => {
+                cx.error("FZ009", &v.path, format!("unknown calibration `{n}`"));
+                None
+            }
+        },
+        Some(CalibrationRef::Inline(c)) => {
+            calibration_shape(cx, &v.path, c);
+            Some(c)
+        }
+    };
+    let eng = match cal {
+        Some(c) => calibration_over_type(cx, &v.path, c, v.ty),
+        None if !v.ty.is_float() => Some(v.ty.raw_range()),
+        None => None,
+    };
+
+    // Enumerations.
+    let (rlo, rhi) = v.ty.raw_range();
+    let mut raws = BTreeMap::new();
+    let mut labels = BTreeMap::new();
+    for e in v.enumeration {
+        if v.ty.is_float() {
+            cx.error("FZ010", &v.path, "enumerations need an integer type".into());
+            break;
+        }
+        if (e.raw as f64) < rlo || (e.raw as f64) > rhi {
+            cx.error(
+                "FZ010",
+                &v.path,
+                format!("enum value {} (`{}`) does not fit {}", e.raw, e.label, v.ty),
+            );
+        }
+        if raws.insert(e.raw, ()).is_some() {
+            cx.error("FZ010", &v.path, format!("duplicate enum value {}", e.raw));
+        }
+        if labels.insert(e.label.as_str(), ()).is_some() {
+            cx.warn(
+                "FZ010",
+                &v.path,
+                format!("duplicate enum label `{}`", e.label),
+            );
+        }
+    }
+
+    let _ = v.name;
+    eng
+}
+
+fn needs_unit(cal: &Option<CalibrationRef>, has_limits: bool, enumeration: &[EnumEntry]) -> bool {
+    enumeration.is_empty() && (cal.is_some() || has_limits)
+}
+
+fn overlap_checks<'a>(
+    cx: &mut Ctx<'_>,
+    owner: &str,
+    kind: &str,
+    items: impl Iterator<Item = (&'a str, u32, u32)>,
+) {
+    let mut spans: Vec<(u64, u64, &str)> = items
+        .map(|(n, off, bits)| (off as u64, off as u64 + bits as u64, n))
+        .collect();
+    spans.sort();
+    for i in 0..spans.len() {
+        for j in i + 1..spans.len() {
+            let (a0, a1, an) = spans[i];
+            let (b0, _, bn) = spans[j];
+            if b0 >= a1 {
+                break;
+            }
+            let _ = a0;
+            cx.error(
+                "FZ003",
+                &format!("{owner}.{kind}[{bn}]"),
+                format!("bits overlap {kind} `{an}` (bit {b0} is already used)"),
+            );
+        }
+    }
+}
+
+fn packets(cx: &mut Ctx<'_>) {
+    let d = cx.d;
+    let mut names = BTreeMap::new();
+    let mut keys: BTreeMap<(u16, Option<u8>, Option<u8>), &str> = BTreeMap::new();
+    for p in &d.packets {
+        let path = format!("packet[{}]", p.name);
+        if names.insert(p.name.as_str(), ()).is_some() {
+            cx.error(
+                "FZ001",
+                &path,
+                format!("duplicate packet name `{}`", p.name),
+            );
+        }
+        if p.apid == crate::spp::IDLE_APID {
+            cx.error(
+                "FZ011",
+                &path,
+                "APID 0x7FF is reserved for idle packets".into(),
+            );
+        }
+        let key = (p.apid, p.service, p.subservice);
+        if let Some(other) = keys.insert(key, &p.name) {
+            cx.error(
+                "FZ002",
+                &path,
+                format!(
+                    "APID 0x{:03X}{} collides with packet `{other}`",
+                    p.apid,
+                    match (p.service, p.subservice) {
+                        (Some(s), Some(ss)) => format!(" ({s},{ss})"),
+                        _ => String::new(),
+                    }
+                ),
+            );
+        }
+        match p.secondary_header {
+            SecondaryHeader::PusTmV2 => {
+                if d.mission.time_code.is_none() {
+                    cx.error(
+                        "FZ012",
+                        &path,
+                        "pus_tm_v2 needs [mission].time_code for the onboard time field".into(),
+                    );
+                }
+            }
+            SecondaryHeader::PusTcV2 => cx.error(
+                "FZ012",
+                &path,
+                "telemetry packet uses the telecommand secondary header pus_tc_v2".into(),
+            ),
+            SecondaryHeader::None => {
+                if p.service.is_some() || p.subservice.is_some() {
+                    cx.error(
+                        "FZ012",
+                        &path,
+                        "service/subservice need a PUS secondary header to be identified".into(),
+                    );
+                }
+            }
+        }
+        if p.service.is_some() != p.subservice.is_some() {
+            cx.warn(
+                "FZ012",
+                &path,
+                "set both service and subservice, or neither".into(),
+            );
+        }
+        if p.fields.is_empty() {
+            cx.warn("FZ013", &path, "packet has no fields".into());
+        }
+
+        let mut fnames = BTreeMap::new();
+        let mut max_end: u64 = 0;
+        for f in &p.fields {
+            let fpath = format!("{path}.field[{}]", f.name);
+            if fnames.insert(f.name.as_str(), ()).is_some() {
+                cx.error(
+                    "FZ001",
+                    &fpath,
+                    format!("duplicate field name `{}`", f.name),
+                );
+            }
+            let end = f.offset_bits as u64 + f.ty.bits() as u64;
+            max_end = max_end.max(end);
+            if let Some(len) = p.length_bytes {
+                if end > len as u64 * 8 {
+                    cx.error(
+                        "FZ004",
+                        &fpath,
+                        format!(
+                            "ends at bit {end}, past the declared length of {len} octets ({} bits)",
+                            len as u64 * 8
+                        ),
+                    );
+                }
+            }
+            let eng = value_checks(
+                cx,
+                &ValueSpec {
+                    path: fpath.clone(),
+                    name: &f.name,
+                    offset_bits: f.offset_bits,
+                    ty: f.ty,
+                    endianness: f.endianness,
+                    calibration: &f.calibration,
+                    enumeration: &f.enumeration,
+                },
+            );
+            if needs_unit(&f.calibration, f.limits.is_some(), &f.enumeration) && f.unit.is_none() {
+                cx.warn(
+                    "FZ006",
+                    &fpath,
+                    "calibrated or limited value has no unit".into(),
+                );
+            }
+            if let Some(l) = &f.limits {
+                if l.warn.is_none() && l.alarm.is_none() {
+                    cx.warn(
+                        "FZ008",
+                        &fpath,
+                        "limits table sets neither warn nor alarm".into(),
+                    );
+                }
+                if let Some(w) = l.warn {
+                    band_checks(cx, &fpath, "warn", w, eng);
+                }
+                if let Some(a) = l.alarm {
+                    band_checks(cx, &fpath, "alarm", a, eng);
+                }
+                if let (Some([wl, wh]), Some([al, ah])) = (l.warn, l.alarm) {
+                    if wl < al || wh > ah {
+                        cx.error(
+                            "FZ008",
+                            &fpath,
+                            format!("warn band [{wl}, {wh}] is not inside alarm band [{al}, {ah}]"),
+                        );
+                    }
+                }
+                if !f.enumeration.is_empty() && f.calibration.is_none() {
+                    cx.warn(
+                        "FZ008",
+                        &fpath,
+                        "limits on an uncalibrated enum compare raw values".into(),
+                    );
+                }
+            }
+        }
+        // Total packet length: header + secondary header + user data + CRC.
+        let user_bytes = p.length_bytes.map_or(max_end.div_ceil(8), |l| l as u64);
+        let total = 6
+            + p.secondary_header.len(d.mission.time_code.as_ref()) as u64
+            + user_bytes
+            + if p.crc { 2 } else { 0 };
+        if total > crate::spp::MAX_PACKET_LEN as u64 {
+            cx.error(
+                "FZ004",
+                &path,
+                format!("packet would be {total} octets; the CCSDS maximum is 65542"),
+            );
+        }
+        if total == 6 {
+            cx.error(
+                "FZ004",
+                &path,
+                "packet data field would be empty; CCSDS requires at least 1 octet".into(),
+            );
+        }
+        overlap_checks(
+            cx,
+            &path,
+            "field",
+            p.fields
+                .iter()
+                .map(|f| (f.name.as_str(), f.offset_bits, f.ty.bits())),
+        );
+    }
+}
+
+fn commands(cx: &mut Ctx<'_>) {
+    let d = cx.d;
+    let mut names = BTreeMap::new();
+    let mut keys: BTreeMap<(u16, Option<u8>, Option<u8>), &str> = BTreeMap::new();
+    for c in &d.commands {
+        let path = format!("command[{}]", c.name);
+        if names.insert(c.name.as_str(), ()).is_some() {
+            cx.error(
+                "FZ001",
+                &path,
+                format!("duplicate command name `{}`", c.name),
+            );
+        }
+        if c.apid == crate::spp::IDLE_APID {
+            cx.error(
+                "FZ011",
+                &path,
+                "APID 0x7FF is reserved for idle packets".into(),
+            );
+        }
+        if let Some(other) = keys.insert((c.apid, c.service, c.subservice), &c.name) {
+            cx.error(
+                "FZ002",
+                &path,
+                format!("APID/service/subservice collides with command `{other}`"),
+            );
+        }
+        match c.secondary_header {
+            SecondaryHeader::PusTmV2 => cx.error(
+                "FZ012",
+                &path,
+                "command uses the telemetry secondary header pus_tm_v2".into(),
+            ),
+            SecondaryHeader::None if c.service.is_some() || c.subservice.is_some() => cx.error(
+                "FZ012",
+                &path,
+                "service/subservice need a PUS secondary header to be identified".into(),
+            ),
+            _ => {}
+        }
+        if c.service.is_some() != c.subservice.is_some() {
+            cx.warn(
+                "FZ012",
+                &path,
+                "set both service and subservice, or neither".into(),
+            );
+        }
+        let mut anames = BTreeMap::new();
+        for a in &c.args {
+            let apath = format!("{path}.arg[{}]", a.name);
+            if anames.insert(a.name.as_str(), ()).is_some() {
+                cx.error(
+                    "FZ001",
+                    &apath,
+                    format!("duplicate argument name `{}`", a.name),
+                );
+            }
+            let eng = value_checks(
+                cx,
+                &ValueSpec {
+                    path: apath.clone(),
+                    name: &a.name,
+                    offset_bits: a.offset_bits,
+                    ty: a.ty,
+                    endianness: a.endianness,
+                    calibration: &a.calibration,
+                    enumeration: &a.enumeration,
+                },
+            );
+            if needs_unit(&a.calibration, a.range.is_some(), &a.enumeration) && a.unit.is_none() {
+                cx.warn(
+                    "FZ006",
+                    &apath,
+                    "calibrated or ranged argument has no unit".into(),
+                );
+            }
+            if let Some(r) = a.range {
+                band_checks(cx, &apath, "range", r, eng);
+                if let Some(def) = a.default {
+                    if def < r[0] || def > r[1] {
+                        cx.error(
+                            "FZ008",
+                            &apath,
+                            format!("default {def} is outside range [{}, {}]", r[0], r[1]),
+                        );
+                    }
+                }
+            }
+        }
+        overlap_checks(
+            cx,
+            &path,
+            "arg",
+            c.args
+                .iter()
+                .map(|a| (a.name.as_str(), a.offset_bits, a.ty.bits())),
+        );
+    }
+}
+
+/// Number of findings at `Error` severity.
+pub fn error_count(diags: &[Diagnostic]) -> usize {
+    diags
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dict::from_str;
+
+    fn codes(src: &str) -> Vec<(&'static str, Severity, String)> {
+        let d = from_str(src).unwrap();
+        lint(&d)
+            .into_iter()
+            .map(|x| (x.code, x.severity, x.path))
+            .collect()
+    }
+
+    const HEAD: &str = r#"
+[mission]
+name = "T"
+version = "0.1.0"
+time_code = { kind = "CUC", coarse_octets = 4, fine_octets = 2, epoch = "2000-01-01T00:00:00 TAI" }
+"#;
+
+    #[test]
+    fn clean_dictionary() {
+        let src = alloc::format!(
+            "{HEAD}
+[[packet]]
+name = \"A\"
+apid = 0x10
+secondary_header = \"pus_tm_v2\"
+service = 3
+subservice = 25
+  [[packet.field]]
+  name = \"v\"
+  offset_bits = 0
+  type = \"u16\"
+  calibration = {{ kind = \"poly\", coeffs = [0.0, 0.001] }}
+  unit = \"V\"
+  limits = {{ warn = [6.8, 8.4], alarm = [6.4, 8.6] }}
+"
+        );
+        assert_eq!(codes(&src), []);
+    }
+
+    #[test]
+    fn finds_problems() {
+        let src = alloc::format!(
+            "{HEAD}
+[[calibration]]
+name = \"unused\"
+kind = \"poly\"
+coeffs = [1.0]
+
+[[packet]]
+name = \"A\"
+apid = 0x10
+length_bytes = 2
+  [[packet.field]]
+  name = \"a\"
+  offset_bits = 0
+  type = \"u16\"
+  calibration = {{ kind = \"poly\", coeffs = [0.0, 0.0, -1.0, 0.0001] }}
+  limits = {{ warn = [5.0, 1.0] }}
+  [[packet.field]]
+  name = \"b\"
+  offset_bits = 8
+  type = \"u12\"
+  endianness = \"little\"
+  [[packet.field]]
+  name = \"c\"
+  offset_bits = 16
+  type = \"u2\"
+  enum = {{ 0 = \"X\", 4 = \"Y\" }}
+  calibration = \"missing\"
+
+[[packet]]
+name = \"B\"
+apid = 0x10
+  [[packet.field]]
+  name = \"x\"
+  offset_bits = 0
+  type = \"u8\"
+"
+        );
+        let got = codes(&src);
+        let has = |c: &str, p: &str| got.iter().any(|(code, _, path)| *code == c && path == p);
+        assert!(has("FZ002", "packet[B]"), "{got:?}");
+        assert!(has("FZ003", "packet[A].field[b]"), "{got:?}");
+        assert!(has("FZ004", "packet[A].field[b]"), "{got:?}");
+        assert!(has("FZ004", "packet[A].field[c]"), "{got:?}");
+        assert!(has("FZ005", "packet[A].field[b]"), "{got:?}");
+        assert!(has("FZ006", "packet[A].field[a]"), "{got:?}");
+        assert!(has("FZ007", "packet[A].field[a]"), "{got:?}");
+        assert!(has("FZ008", "packet[A].field[a]"), "{got:?}");
+        assert!(has("FZ009", "packet[A].field[c]"), "{got:?}");
+        assert!(has("FZ010", "packet[A].field[c]"), "{got:?}");
+        assert!(has("FZ015", "calibration[unused]"), "{got:?}");
+        // Errors sort before warnings.
+        let first_warn = got.iter().position(|x| x.1 == Severity::Warning).unwrap();
+        assert!(got[first_warn..].iter().all(|x| x.1 == Severity::Warning));
+    }
+}
