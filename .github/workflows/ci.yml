@@ -69,6 +69,31 @@ jobs:
       - name: CLI builds with no third-party deps
         run: cargo build -p flightzen --no-default-features
 
+  wasm-playground:
+    # Builds flightzen-core to WebAssembly and checks the playground in Node.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: scripts/build-playground.sh target/playground
+      - name: Playground smoke test
+        run: FZ_TEXT_OUT=target/wasm-explain.txt node playground/smoke.mjs target/playground
+      - name: WASM and native CLI give identical output
+        run: |
+          cargo run -q -p flightzen -- explain --dict fixtures/kz-sim-1.flightzen \
+            --input target/playground/examples/eps-hk.hex > target/cli-explain.txt
+          diff target/cli-explain.txt target/wasm-explain.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: playground
+          path: target/playground
+
   fuzz-build:
     runs-on: ubuntu-latest
     steps:

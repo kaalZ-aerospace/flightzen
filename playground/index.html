@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FlightZen playground: explain a packet bit by bit</title>
+<meta name="description" content="Paste CCSDS space packet or TM frame hex and see every bit explained. Runs locally in your browser via WebAssembly.">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<header>
+  <h1>FlightZen <span>playground</span></h1>
+  <p>Spacecraft packet dictionaries as code. Paste hex, see every bit. Nothing leaves your browser.</p>
+</header>
+
+<main>
+  <section class="input">
+    <div class="controls">
+      <label>Example
+        <select id="example">
+          <option value="">(your own hex)</option>
+          <option value="examples/eps-hk.hex">EPS housekeeping packet</option>
+          <option value="examples/command.hex">PING telecommand</option>
+          <option value="examples/frame.hex">TM frame with ASM</option>
+          <option value="examples/crc-fail.hex">Packet with a bad CRC</option>
+        </select>
+      </label>
+      <label>Read as
+        <select id="mode">
+          <option value="auto">auto</option>
+          <option value="packets">space packets</option>
+          <option value="frames">TM frames</option>
+        </select>
+      </label>
+      <label>Dictionary
+        <select id="dict-choice">
+          <option value="kz">KZ-SIM-1 (sample)</option>
+          <option value="none">none (headers only)</option>
+          <option value="custom">paste your own…</option>
+        </select>
+      </label>
+    </div>
+    <textarea id="hex" spellcheck="false" placeholder="18 c8 c0 00 00 04 2f 11 01 00 01   (# comments and whitespace are ignored)"></textarea>
+    <details id="custom-dict" hidden open>
+      <summary>Your .flightzen dictionary</summary>
+      <textarea id="dict" spellcheck="false" placeholder="[mission]&#10;name = &quot;MY-SAT&quot;&#10;…"></textarea>
+    </details>
+    <p id="dict-status" class="muted"></p>
+  </section>
+
+  <section class="output">
+    <p id="summary" class="muted">Loading WebAssembly…</p>
+    <ul id="problems"></ul>
+    <div id="sections"></div>
+  </section>
+</main>
+
+<footer>
+  <p>Same core as the <code>flightzen explain</code> CLI, compiled to WebAssembly: same bytes in, same text out.
+  The sample KZ-SIM-1 dictionary is synthetic. Apache-2.0 · People of Product ·
+  <a href="https://github.com/kaalZ-aerospace/flightzen">source</a> · <span id="version"></span></p>
+</footer>
+</body>
+</html>
