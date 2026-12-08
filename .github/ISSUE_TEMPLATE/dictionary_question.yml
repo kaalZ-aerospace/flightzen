@@ -1,0 +1,32 @@
+name: Dictionary / format question
+description: How do I describe this packet, field, calibration or frame in .flightzen?
+labels: [question, format]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Sanitise before you paste.** Rename the mission, packets and parameters and change the values. Never paste real ICDs, captures or export-controlled material.
+        The format is documented in docs/dictionary-format.md.
+  - type: textarea
+    id: question
+    attributes:
+      label: Your question
+    validations:
+      required: true
+  - type: textarea
+    id: dictionary
+    attributes:
+      label: Dictionary excerpt (sanitised)
+      render: toml
+  - type: textarea
+    id: hex
+    attributes:
+      label: Example packet hex (sanitised)
+      render: text
+  - type: checkboxes
+    id: data
+    attributes:
+      label: Data check
+      options:
+        - label: Everything I pasted is synthetic or sanitised
+          required: true

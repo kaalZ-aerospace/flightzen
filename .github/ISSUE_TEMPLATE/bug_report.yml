@@ -1,0 +1,55 @@
+name: Bug report
+description: Something FlightZen does wrong (a crash, a wrong decode, a lint false positive)
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Sanitise before you paste.** Use synthetic data only. Never paste real ICDs, real telemetry or command captures, or anything export-controlled (ITAR/EAR) or under NDA. Rename the mission and parameters and change the values.
+        Security problems (for example a crafted input that crashes the parser): please report them privately instead, see SECURITY.md.
+  - type: input
+    id: version
+    attributes:
+      label: FlightZen version
+      description: Output of `flightzen --version`, or the commit hash
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command or API call
+      render: console
+      placeholder: flightzen decode --dict my-sat.flightzen packets.hex
+    validations:
+      required: true
+  - type: textarea
+    id: input
+    attributes:
+      label: Minimal input (sanitised hex and/or dictionary excerpt)
+      render: text
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened instead
+      description: Full output, including any error or panic message
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: OS and Rust version
+      placeholder: Ubuntu 24.04, rustc 1.89
+  - type: checkboxes
+    id: data
+    attributes:
+      label: Data check
+      options:
+        - label: Everything I pasted is synthetic or sanitised, with no real ICDs, captures or export-controlled material
+          required: true
