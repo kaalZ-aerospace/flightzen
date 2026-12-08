@@ -86,6 +86,36 @@ fn days_in_month(y: u32, m: u32) -> u32 {
     }
 }
 
+/// Proleptic Gregorian date for days since 1970-01-01.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Formats TAI nanoseconds since 1958 as `YYYY-MM-DDThh:mm:ss.fffffffff TAI`.
+/// This is a TAI calendar date: no leap seconds are applied (it is not UTC).
+pub fn format_tai(tai_ns_since_1958: i128) -> String {
+    let days = tai_ns_since_1958.div_euclid(NS_PER_DAY);
+    let rem = tai_ns_since_1958.rem_euclid(NS_PER_DAY);
+    let (y, m, d) = civil_from_days(days as i64 - DAYS_1958_TO_1970);
+    let secs = rem / NS_PER_S;
+    let ns = rem % NS_PER_S;
+    alloc::format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{ns:09} TAI",
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60
+    )
+}
+
 /// Raw onboard time read from a secondary header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OnboardTime {
@@ -161,6 +191,26 @@ mod tests {
         ] {
             assert!(parse_epoch(bad).is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn format_roundtrips_epoch() {
+        for t in [
+            "1958-01-01T00:00:00 TAI",
+            "2000-01-01T00:00:00 TAI",
+            "2026-12-16T09:30:15.25 TAI",
+            "2400-02-29T23:59:59.999999999 TAI",
+        ] {
+            let e = parse_epoch(t).unwrap();
+            let f = format_tai(e.tai_ns_since_1958);
+            assert_eq!(
+                parse_epoch(&f).unwrap().tai_ns_since_1958,
+                e.tai_ns_since_1958,
+                "{f}"
+            );
+        }
+        assert_eq!(format_tai(0), "1958-01-01T00:00:00.000000000 TAI");
+        assert_eq!(format_tai(-1), "1957-12-31T23:59:59.999999999 TAI");
     }
 
     #[test]
