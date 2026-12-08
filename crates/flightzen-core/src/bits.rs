@@ -111,7 +111,7 @@ fn swap_octets(v: u64, width: u32) -> u64 {
 }
 
 fn check_le(offset: u64, width: u32) -> Result<(), BitError> {
-    if offset % 8 != 0 || width % 8 != 0 {
+    if !offset.is_multiple_of(8) || !width.is_multiple_of(8) {
         return Err(BitError::Misaligned);
     }
     Ok(())

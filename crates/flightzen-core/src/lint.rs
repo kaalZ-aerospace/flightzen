@@ -311,7 +311,7 @@ fn value_checks(cx: &mut Ctx<'_>, v: &ValueSpec<'_>) -> Option<(f64, f64)> {
                 &v.path,
                 format!("little-endian has no effect on a {bits}-bit field"),
             );
-        } else if bits > 8 && (v.offset_bits % 8 != 0 || bits % 8 != 0) {
+        } else if bits > 8 && (!v.offset_bits.is_multiple_of(8) || !bits.is_multiple_of(8)) {
             cx.error(
                 "FZ005",
                 &v.path,
@@ -322,7 +322,7 @@ fn value_checks(cx: &mut Ctx<'_>, v: &ValueSpec<'_>) -> Option<(f64, f64)> {
             );
         }
     }
-    if v.ty.is_float() && v.offset_bits % 8 != 0 {
+    if v.ty.is_float() && !v.offset_bits.is_multiple_of(8) {
         cx.warn(
             "FZ005",
             &v.path,
