@@ -4,7 +4,9 @@
 
 use flightzen_core::decode::{Anomaly, DecodedPacket, Decoder, Definition, Event};
 use flightzen_core::lint;
-use flightzen_core::{bits::Raw, dict, diff, hex, icd, Dictionary, Endianness, TimeCode, Version};
+use flightzen_core::{
+    bits::Raw, dict, diff, explain, hex, icd, Dictionary, Endianness, TimeCode, Version,
+};
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -24,6 +26,8 @@ Usage:
   flightzen import <ICD.csv|ICD.xlsx> --mission <NAME> [--version <SEMVER>]
                    [--endianness big|little] [--cuc <COARSE>,<FINE>]
                    [--epoch <YYYY-MM-DDThh:mm:ss TAI>] [--sheet <NAME>] [-o <OUT>]
+  flightzen explain [--dict <DICT>] [HEX... | --input <FILE> | -] [--binary]
+                    [--packets | --frames] [--format text|json]
   flightzen diff <OLD> <NEW> [--format text|json] [--allow-breaking]
                  [--no-version-check]
   flightzen fmt <DICT> [--check | --write]
@@ -33,6 +37,9 @@ Usage:
 Input for decode is hex text by default (whitespace and # comments ignored);
 use --binary for raw bytes. --frames reads ASM/TM frames as laid out in
 [mission].tm_frame.
+
+explain prints a bit-by-bit breakdown of packets (or frames). Without
+--dict it explains headers only.
 
 diff classifies changes as PATCH / MINOR / BREAKING. It exits 1 on any
 BREAKING change (use --allow-breaking to accept them when the version has a
@@ -532,6 +539,55 @@ fn read_sheet(path: &str, _sheet: Option<&str>) -> Result<Vec<Vec<String>>, Fail
 }
 
 // ---------------------------------------------------------------------------
+// explain
+
+fn cmd_explain(mut a: Args) -> CliResult {
+    let dict_path = a.value(&["--dict", "-d"])?;
+    let input = a.value(&["--input", "-i"])?;
+    let format = a.value(&["--format"])?.unwrap_or_else(|| "text".into());
+    let binary = a.flag(&["--binary"]);
+    let mode = match (a.flag(&["--packets"]), a.flag(&["--frames"])) {
+        (true, true) => return Err(usage_err("choose one of --packets and --frames")),
+        (true, false) => explain::Mode::Packets,
+        (false, true) => explain::Mode::Frames,
+        (false, false) => explain::Mode::Auto,
+    };
+    // Hex digits may be passed as arguments, so accept anything positional.
+    let hex_args: Vec<String> = std::mem::take(&mut a.items);
+    let d = dict_path.as_deref().map(load_dict).transpose()?;
+    let bytes = match (input, hex_args.as_slice()) {
+        (Some(_), [_, ..]) => return Err(usage_err("give hex arguments or --input, not both")),
+        (Some(path), []) if binary => read_bytes(&path)?,
+        (Some(path), []) => {
+            hex::decode(&read_text(&path)?).map_err(|e| input_err(format!("{path}: {e}")))?
+        }
+        (None, []) | (None, [_]) if binary => read_bytes("-")?,
+        (None, []) => {
+            hex::decode(&read_text("-")?).map_err(|e| input_err(format!("stdin: {e}")))?
+        }
+        (None, [one]) if one == "-" => {
+            hex::decode(&read_text("-")?).map_err(|e| input_err(format!("stdin: {e}")))?
+        }
+        (None, many) => {
+            hex::decode(&many.join(" ")).map_err(|e| input_err(format!("hex argument: {e}")))?
+        }
+    };
+    let e = explain::explain(&bytes, d.as_ref(), mode);
+    match format.as_str() {
+        "text" => write_out(&(e.to_text() + "\n"))?,
+        "json" => write_out(&(e.to_json() + "\n"))?,
+        other => return Err(usage_err(format!("unknown explain format `{other}`"))),
+    }
+    let bad = !e.problems.is_empty()
+        || e.sections.iter().flat_map(|s| &s.rows).any(|r| {
+            r.problem
+                .as_deref()
+                .is_some_and(|p| !p.starts_with("WARN") && !p.starts_with("ALARM"))
+        });
+    Ok(u8::from(bad))
+}
+
+// ---------------------------------------------------------------------------
 // diff
 
 fn bump_text(b: diff::Bump) -> &'static str {
@@ -694,6 +750,7 @@ fn run(argv: Vec<String>) -> CliResult {
         Some("decode") => cmd_decode(args),
         Some("import") => cmd_import(args),
         Some("diff") => cmd_diff(args),
+        Some("explain") => cmd_explain(args),
         Some("fmt") => cmd_fmt(args),
         Some("rules") => cmd_rules(),
         Some(other) => Err(usage_err(format!("unknown command `{other}`"))),

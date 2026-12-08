@@ -263,3 +263,40 @@ fn diff_gates_breaking_changes() {
     assert!(s.contains("\"pass\":false"));
     assert_eq!(fz(&["diff", DICT]).status.code(), Some(2));
 }
+
+#[test]
+fn explain_hex_arguments_and_files() {
+    // PING telecommand as hex arguments, with and without a dictionary.
+    let o = fz(&[
+        "explain", "18", "c8", "c0", "00", "00", "04", "2f", "11", "01", "00", "01",
+    ]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(stdout(&o).contains("0x0C8 = 200"));
+    let o = fz(&["explain", "--dict", DICT, "18c8c00000042f11010001"]);
+    let s = stdout(&o);
+    assert!(s.contains("PING — primary header"), "{s}");
+    assert!(s.contains("service type"), "{s}");
+
+    let o = fz(&[
+        "explain",
+        "--dict",
+        DICT,
+        "--input",
+        "fixtures/frames/nominal.hex",
+    ]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(stdout(&o).contains("frame 4 — TM transfer frame (256 octets)"));
+
+    let o = fz(&[
+        "explain",
+        "--dict",
+        DICT,
+        "--input",
+        "fixtures/packets/faults.hex",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stdout(&o).contains("CRC_FAIL"));
+    assert_eq!(fz(&["explain", "zz"]).status.code(), Some(2));
+}
