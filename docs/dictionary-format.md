@@ -1,0 +1,112 @@
+# The `.flightzen` dictionary format (model v0)
+
+A `.flightzen` file is TOML. It describes one mission: its onboard conventions, telemetry packets, telecommands and shared calibrations. FlightZen's loader is strict: unknown keys and wrong types are errors, so typos never pass silently. Semantic problems are reported by `flightzen lint`.
+
+Model v0 is frozen: keys are only ever added. Supported TOML: tables, arrays of tables, dotted keys, strings, integers (decimal, `0x`, `0o`, `0b`, `_`), floats, booleans, arrays, inline tables. Date-time values are not used (epochs are strings).
+
+## `[mission]`
+
+| Key | Type | Required | Meaning |
+| :--- | :--- | :-: | :--- |
+| `name` | string | ✓ | Mission name |
+| `version` | string | ✓ | Semantic version `MAJOR.MINOR.PATCH` of this dictionary |
+| `endianness` | `"big"` / `"little"` | | Default byte order (default `big`) |
+| `time_code` | inline table | | Onboard time code, see below. Needed by `pus_tm_v2` |
+| `spacecraft_id` | integer 0–1023 | | TM/TC frame SCID |
+| `tm_frame` | inline table | | `{ length, ocf, fecf, asm }`: TM frame length in octets (without ASM), OCF present, FECF present, ASM before each frame |
+| `description` | string | | Free text |
+
+Time codes (CCSDS 301.0-B), with the epoch always given in TAI:
+
+```toml
+time_code = { kind = "CUC", coarse_octets = 4, fine_octets = 2, epoch = "2000-01-01T00:00:00 TAI" }
+time_code = { kind = "CDS", day_octets = 2, submillis_octets = 2, epoch = "1958-01-01T00:00:00 TAI" }
+```
+
+Onboard time decodes to TAI nanoseconds since 1958-01-01T00:00:00 TAI.
+
+## `[[calibration]]` (shared)
+
+| Key | Meaning |
+| :--- | :--- |
+| `name` | Referenced from fields and arguments as `calibration = "name"` |
+| `kind` | `"poly"` (`coeffs = [c0, c1, ...]`, eng = c0 + c1·raw + c2·raw² ...) or `"table"` (`points = [[raw, eng], ...]`, piecewise linear, raw strictly increasing, extrapolated at the ends) |
+| `description` | Free text |
+
+The same `{ kind = ..., coeffs/points = ... }` shape can be written inline on a field.
+
+## `[[packet]]` (telemetry)
+
+| Key | Type | Required | Meaning |
+| :--- | :--- | :-: | :--- |
+| `name` | string | ✓ | Unique packet name |
+| `apid` | integer 0–0x7FE | ✓ | Application process id (0x7FF is idle) |
+| `secondary_header` | string | | `"none"` (default) or `"pus_tm_v2"` (PUS-C TM: 7 octets + time code) |
+| `service`, `subservice` | integer 0–255 | | PUS type/subtype; distinguishes packets sharing an APID |
+| `rate_hz` | number | | Nominal rate |
+| `length_bytes` | integer | | Application-data length in octets (after the secondary header, before the CRC). Enables `LEN_MISMATCH` |
+| `crc` | boolean | | Last two octets are a CRC-16-CCITT packet error control |
+| `description` | string | | Free text |
+
+### `[[packet.field]]`
+
+| Key | Type | Required | Meaning |
+| :--- | :--- | :-: | :--- |
+| `name` | string | ✓ | Unique within the packet |
+| `offset_bits` | integer | ✓ | Bit offset from the start of application data, MSB-first |
+| `type` | string | ✓ | `u1`–`u64`, `i2`–`i64`, `f32`, `f64` |
+| `endianness` | string | | Override; little-endian fields must be octet-aligned whole octets |
+| `calibration` | string or inline table | | Named or inline calibration |
+| `unit` | string | | Engineering unit |
+| `limits` | inline table | | `{ warn = [lo, hi], alarm = [lo, hi] }` in engineering units |
+| `enum` | inline table | | `{ 0 = "OFF", 1 = "ON" }` raw value to label |
+| `description` | string | | Free text |
+
+## `[[command]]` (telecommands)
+
+| Key | Required | Meaning |
+| :--- | :-: | :--- |
+| `name` | ✓ | Unique command name |
+| `apid` | ✓ | Destination APID |
+| `service`, `subservice` | | PUS type/subtype |
+| `secondary_header` | | `"pus_tc_v2"` (default, 5 octets) or `"none"` |
+| `description` | | Free text |
+
+`[[command.arg]]` takes the same keys as a field except `limits`, plus `range = [min, max]` (engineering) and `default` (engineering).
+
+## Decode output
+
+`flightzen decode` emits one JSON object per packet with `apid`, `name`, `type` (TM/TC), `seq`, `service`, `subservice`, `onboard_tai_ns`, `dictionary_version`, `anomalies` and `values`. Each value has `raw`, `eng`, and when relevant `unit`, `state` (enum label) and `limit` (`NOMINAL`, `WARN_LOW`, `WARN_HIGH`, `ALARM_LOW`, `ALARM_HIGH`).
+
+| Anomaly code | Meaning |
+| :--- | :--- |
+| `CRC_FAIL` | Packet error control or frame FECF mismatch |
+| `SEQ_GAP` | Sequence count jump on an APID |
+| `LEN_MISMATCH` | Data field length differs from the dictionary |
+| `UNKNOWN_PACKET` | No definition for this APID (and service/subservice) |
+| `BAD_SECONDARY_HEADER` | Secondary header flag or length disagrees with the dictionary |
+| `FIELD_OUT_OF_BOUNDS` | A field lies beyond the end of the packet (skipped) |
+| `MALFORMED` | Truncated or invalid packet/frame in the stream |
+| `VC_FRAME_GAP` / `VC_DISCARDED` | Virtual channel frame count jump / octets dropped while resynchronising |
+
+## Lint rules
+
+Run `flightzen rules` for the list. Codes are stable.
+
+| Code | Finding |
+| :--- | :--- |
+| FZ001 | Duplicate packet, command, field, argument or calibration name |
+| FZ002 | APID collision |
+| FZ003 | Overlapping bit fields |
+| FZ004 | Impossible length |
+| FZ005 | Endianness inconsistency |
+| FZ006 | Missing unit |
+| FZ007 | Non-monotonic or malformed calibration |
+| FZ008 | Inverted, unreachable or out-of-range limits and ranges |
+| FZ009 | Unknown calibration reference |
+| FZ010 | Enum value does not fit, or duplicate enum entry |
+| FZ011 | Reserved APID 0x7FF |
+| FZ012 | Secondary header inconsistent with time code or PUS ids |
+| FZ013 | Packet with no fields |
+| FZ014 | TM frame layout inconsistent |
+| FZ015 | Named calibration never used |
