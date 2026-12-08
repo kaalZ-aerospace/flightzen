@@ -41,7 +41,7 @@ The same `{ kind = ..., coeffs/points = ... }` shape can be written inline on a 
 | :--- | :--- | :-: | :--- |
 | `name` | string | ✓ | Unique packet name |
 | `apid` | integer 0–0x7FE | ✓ | Application process id (0x7FF is idle) |
-| `secondary_header` | string | | `"none"` (default) or `"pus_tm_v2"` (PUS-C TM: 7 octets + time code) |
+| `secondary_header` | string | | `"none"` (default), `"pus_tm_v2"` (PUS-C TM: 7 octets + time code) or `"custom"` (flag set; the header is described by the packet's own fields, which start right after the primary header) |
 | `service`, `subservice` | integer 0–255 | | PUS type/subtype; distinguishes packets sharing an APID |
 | `rate_hz` | number | | Nominal rate |
 | `length_bytes` | integer | | Application-data length in octets (after the secondary header, before the CRC). Enables `LEN_MISMATCH` |
@@ -69,7 +69,7 @@ The same `{ kind = ..., coeffs/points = ... }` shape can be written inline on a 
 | `name` | ✓ | Unique command name |
 | `apid` | ✓ | Destination APID |
 | `service`, `subservice` | | PUS type/subtype |
-| `secondary_header` | | `"pus_tc_v2"` (default, 5 octets) or `"none"` |
+| `secondary_header` | | `"pus_tc_v2"` (default, 5 octets), `"none"` or `"custom"` |
 | `description` | | Free text |
 
 `[[command.arg]]` takes the same keys as a field except `limits`, plus `range = [min, max]` (engineering) and `default` (engineering).

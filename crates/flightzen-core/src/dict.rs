@@ -178,7 +178,9 @@ fn secondary_header(s: Option<String>, default: SecondaryHeader, path: &str) -> 
             || {
                 err(
                     path,
-                    format!("unknown secondary_header \"{s}\" (none, pus_tm_v2, pus_tc_v2)"),
+                    format!(
+                        "unknown secondary_header \"{s}\" (none, pus_tm_v2, pus_tc_v2, custom)"
+                    ),
                 )
             },
             Ok,

@@ -243,6 +243,11 @@ pub enum SecondaryHeader {
     PusTmV2,
     /// PUS-C TC secondary header: version/ack flags, service, subservice, source id.
     PusTcV2,
+    /// Mission-specific secondary header (for example the cFE telemetry
+    /// header): the packet's secondary header flag is set, and the header
+    /// octets are described by the packet's own fields. Occupies no octets
+    /// of its own, so field offsets start right after the primary header.
+    Custom,
 }
 
 impl SecondaryHeader {
@@ -251,6 +256,7 @@ impl SecondaryHeader {
             Self::None => "none",
             Self::PusTmV2 => "pus_tm_v2",
             Self::PusTcV2 => "pus_tc_v2",
+            Self::Custom => "custom",
         }
     }
 
@@ -259,6 +265,7 @@ impl SecondaryHeader {
             "none" => Self::None,
             "pus_tm_v2" => Self::PusTmV2,
             "pus_tc_v2" => Self::PusTcV2,
+            "custom" => Self::Custom,
             _ => return None,
         })
     }
@@ -266,7 +273,7 @@ impl SecondaryHeader {
     /// Length in octets for a given mission time code.
     pub fn len(self, time_code: Option<&TimeCode>) -> usize {
         match self {
-            Self::None => 0,
+            Self::None | Self::Custom => 0,
             Self::PusTmV2 => 7 + time_code.map_or(0, TimeCode::len),
             Self::PusTcV2 => 5,
         }

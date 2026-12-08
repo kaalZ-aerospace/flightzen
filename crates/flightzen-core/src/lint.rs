@@ -463,7 +463,7 @@ fn packets(cx: &mut Ctx<'_>) {
                 &path,
                 "telemetry packet uses the telecommand secondary header pus_tc_v2".into(),
             ),
-            SecondaryHeader::None => {
+            SecondaryHeader::None | SecondaryHeader::Custom => {
                 if p.service.is_some() || p.subservice.is_some() {
                     cx.error(
                         "FZ012",
@@ -624,11 +624,15 @@ fn commands(cx: &mut Ctx<'_>) {
                 &path,
                 "command uses the telemetry secondary header pus_tm_v2".into(),
             ),
-            SecondaryHeader::None if c.service.is_some() || c.subservice.is_some() => cx.error(
-                "FZ012",
-                &path,
-                "service/subservice need a PUS secondary header to be identified".into(),
-            ),
+            SecondaryHeader::None | SecondaryHeader::Custom
+                if c.service.is_some() || c.subservice.is_some() =>
+            {
+                cx.error(
+                    "FZ012",
+                    &path,
+                    "service/subservice need a PUS secondary header to be identified".into(),
+                )
+            }
             _ => {}
         }
         if c.service.is_some() != c.subservice.is_some() {

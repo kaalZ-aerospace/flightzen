@@ -15,7 +15,7 @@
 //! | `kind` [`direction`] | `tm` (default) or `tc` |
 //! | `apid` | Decimal or `0x` hex (required on a packet's first row) |
 //! | `service`, `subservice` | PUS type and subtype |
-//! | `secondary_header` | `none`, `pus_tm_v2`, `pus_tc_v2` |
+//! | `secondary_header` | `none`, `pus_tm_v2`, `pus_tc_v2`, `custom` |
 //! | `rate_hz` | Packet rate |
 //! | `name` [`parameter`, `field`, `arg`, `mnemonic`] | Parameter / argument name (required) |
 //! | `offset_bits` [`bit_offset`] or `offset_bytes` [`byte_offset`] | Position in application data |

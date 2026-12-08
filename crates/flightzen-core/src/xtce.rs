@@ -31,8 +31,10 @@
 //!   the 6-octet CCSDS primary header: entries inside it are dropped and the
 //!   rest get `offset_bits = position - 48`. Otherwise the containers are taken
 //!   to describe application data only, and positions are used as they are.
-//! * Imported packets get `secondary_header = "none"`: any secondary-header
-//!   parameters in the XTCE become ordinary fields, so decoding stays exact.
+//! * Secondary-header parameters in the XTCE become ordinary fields, so
+//!   decoding stays exact. A packet whose base containers reach past the
+//!   primary header gets `secondary_header = "custom"` (flag set, header
+//!   described by its fields); otherwise `"none"`.
 //!
 //! ## Not read (reported as notes)
 //!
@@ -715,10 +717,22 @@ fn import_packets(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Packet>, XtceError> 
         }
         let mut placed = Vec::new();
         let mut cursor = 0;
-        for link in &chain {
+        let mut base_end = 0;
+        for (i, link) in chain.iter().enumerate() {
             layout_entries(link, d, &mut cursor, 0, &mut placed, 0)?;
+            if i + 1 < chain.len() {
+                base_end = placed.iter().map(|p| p.start + p.bits).max().unwrap_or(0);
+            }
         }
         let origin = data_origin(&placed, &apid_name);
+        // Base containers that reach past the primary header describe a
+        // secondary header: its parameters become fields, and the packet is
+        // marked `custom` so the header flag is expected.
+        let secondary_header = if origin == 48 && base_end > 48 {
+            SecondaryHeader::Custom
+        } else {
+            SecondaryHeader::None
+        };
         let mut fields = Vec::new();
         for p in placed.iter().filter(|p| p.start >= origin) {
             let item = &d.params[&p.name];
@@ -744,7 +758,7 @@ fn import_packets(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Packet>, XtceError> 
         packets.push(Packet {
             name: name.clone(),
             apid: apid as u16,
-            secondary_header: SecondaryHeader::None,
+            secondary_header,
             service: None,
             subservice: None,
             rate_hz: None,

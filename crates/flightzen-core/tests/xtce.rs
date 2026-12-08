@@ -5,7 +5,7 @@
 
 use flightzen_core::decode::{Decoder, Event, Value};
 use flightzen_core::xtce::{import, XtceOptions};
-use flightzen_core::{dict, hex, lint, DataType, Dictionary, Version};
+use flightzen_core::{dict, hex, lint, DataType, Dictionary, SecondaryHeader, Version};
 
 const XTCE: &str = include_str!("../../../fixtures/xtce/kz-sim-1-eps.xml");
 const DICT: &str = include_str!("../../../fixtures/kz-sim-1.flightzen");
@@ -30,6 +30,9 @@ fn imports_mission_packets_and_commands() {
         .map(|p| (p.name.as_str(), p.apid))
         .collect();
     assert_eq!(names, [("EPS_HK", 0x064), ("DEBUG_DUMP", 0x1F0)]);
+    // EPS_HK's base containers include the PUS header; DEBUG_DUMP's do not.
+    assert_eq!(d.packets[0].secondary_header, SecondaryHeader::Custom);
+    assert_eq!(d.packets[1].secondary_header, SecondaryHeader::None);
     assert_eq!(d.commands.len(), 1);
     assert!(r.notes.iter().any(|n| n.contains("StringParameterType")));
     assert!(r.notes.iter().any(|n| n.contains("pus_service")));
@@ -78,7 +81,10 @@ fn eps_values(d: &Dictionary) -> Vec<Vec<(String, String)>> {
     dec.decode_packets(&bytes)
         .into_iter()
         .filter_map(|e| match e {
-            Event::Packet(p) if p.definition.is_some_and(|d| d.name() == "EPS_HK") => Some(p),
+            Event::Packet(p) if p.definition.is_some_and(|d| d.name() == "EPS_HK") => {
+                assert!(p.anomalies.is_empty(), "{:?}", p.anomalies);
+                Some(p)
+            }
             _ => None,
         })
         .map(|p| {

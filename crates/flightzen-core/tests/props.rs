@@ -349,7 +349,8 @@ fn sec_hdr() -> impl Strategy<Value = SecondaryHeader> {
     prop_oneof![
         Just(SecondaryHeader::None),
         Just(SecondaryHeader::PusTmV2),
-        Just(SecondaryHeader::PusTcV2)
+        Just(SecondaryHeader::PusTcV2),
+        Just(SecondaryHeader::Custom)
     ]
 }
 
