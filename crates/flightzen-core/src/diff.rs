@@ -101,9 +101,7 @@ impl DiffReport {
             Bump::Major
         } else if n.minor > o.minor {
             Bump::Minor
-        } else if n.patch > o.patch {
-            Bump::Patch
-        } else if n.suffix != o.suffix {
+        } else if n.patch > o.patch || n.suffix != o.suffix {
             Bump::Patch
         } else {
             Bump::None
