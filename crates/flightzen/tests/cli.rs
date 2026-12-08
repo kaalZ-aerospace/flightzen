@@ -1,0 +1,236 @@
+//! End-to-end tests of the `flightzen` binary against the fixtures.
+
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn fz(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_flightzen"))
+        .args(args)
+        .current_dir(root())
+        .output()
+        .expect("run flightzen")
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8(o.stdout.clone()).unwrap()
+}
+
+const DICT: &str = "fixtures/kz-sim-1.flightzen";
+
+#[test]
+fn lint_reference_mission_is_clean() {
+    let o = fz(&["lint", DICT]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    let s = stdout(&o);
+    assert!(
+        s.starts_with(
+            "ok: KZ-SIM-1 v1.0.0: 8 packets, 201 parameters, 30 commands; 0 error(s), 0 warning(s)"
+        ),
+        "{s}"
+    );
+}
+
+#[test]
+fn lint_reports_errors_with_exit_1() {
+    let dir = std::env::temp_dir().join(format!("fz-lint-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bad = dir.join("bad.flightzen");
+    std::fs::write(
+        &bad,
+        r#"[mission]
+name = "BAD"
+version = "0.1.0"
+
+[[packet]]
+name = "A"
+apid = 0x10
+  [[packet.field]]
+  name = "x"
+  offset_bits = 0
+  type = "u16"
+  [[packet.field]]
+  name = "y"
+  offset_bits = 8
+  type = "u8"
+  calibration = { kind = "poly", coeffs = [0.0, 2.0] }
+"#,
+    )
+    .unwrap();
+    let o = fz(&["lint", bad.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1));
+    let s = stdout(&o);
+    assert!(s.contains("error[FZ003]"), "{s}");
+    assert!(s.contains("warning[FZ006]"), "{s}");
+    let o = fz(&["lint", bad.to_str().unwrap(), "--format", "json"]);
+    assert!(stdout(&o).lines().all(|l| l.starts_with("{\"code\":\"FZ")));
+}
+
+#[test]
+fn lint_bad_toml_is_exit_2() {
+    let dir = std::env::temp_dir().join(format!("fz-toml-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bad = dir.join("x.flightzen");
+    std::fs::write(&bad, "[mission\n").unwrap();
+    let o = fz(&["lint", bad.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("line 1"));
+}
+
+#[test]
+fn decode_packets_jsonl_matches_snapshot() {
+    let o = fz(&["decode", "--dict", DICT, "fixtures/packets/nominal.hex"]);
+    assert_eq!(o.status.code(), Some(0));
+    let s = stdout(&o);
+    assert_eq!(s.lines().count(), 16);
+    // Determinism: byte-identical to the committed snapshot on every OS.
+    let snap =
+        std::fs::read_to_string(root().join("fixtures/packets/nominal.decoded.jsonl")).unwrap();
+    assert_eq!(s, snap.replace("\r\n", "\n"));
+}
+
+#[test]
+fn decode_frames_gives_same_values() {
+    let p = fz(&[
+        "decode",
+        "--dict",
+        DICT,
+        "fixtures/packets/nominal.hex",
+        "--format",
+        "csv",
+    ]);
+    let f = fz(&[
+        "decode",
+        "--dict",
+        DICT,
+        "--frames",
+        "fixtures/frames/nominal.hex",
+        "--format",
+        "csv",
+    ]);
+    assert_eq!(f.status.code(), Some(0));
+    // Drop the position column (byte offset vs frame index) and compare.
+    let strip = |s: String| -> Vec<String> {
+        s.lines()
+            .skip(1)
+            .map(|l| l.split_once(',').unwrap().1.to_string())
+            .collect()
+    };
+    let (p, f) = (strip(stdout(&p)), strip(stdout(&f)));
+    assert_eq!(p.len(), 201 * 2);
+    assert_eq!(p, f);
+}
+
+#[test]
+fn decode_flags_anomalies() {
+    let o = fz(&[
+        "decode",
+        "--dict",
+        DICT,
+        "fixtures/packets/faults.hex",
+        "--fail-on-anomaly",
+    ]);
+    assert_eq!(o.status.code(), Some(1));
+    let s = stdout(&o);
+    for code in ["CRC_FAIL", "SEQ_GAP", "LEN_MISMATCH", "UNKNOWN_PACKET"] {
+        assert!(s.contains(code), "missing {code}");
+    }
+    let o = fz(&[
+        "decode",
+        "--dict",
+        DICT,
+        "--frames",
+        "fixtures/frames/faults.hex",
+    ]);
+    let s = stdout(&o);
+    assert!(
+        s.contains("{\"frame\":1,\"anomaly\":{\"code\":\"CRC_FAIL\""),
+        "{s}"
+    );
+    assert!(s.contains("VC_FRAME_GAP"));
+}
+
+#[test]
+fn decode_reads_stdin() {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_flightzen"))
+        .args(["decode", "--dict", DICT, "-"])
+        .current_dir(root())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // PING telecommand.
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"18 c8 c0 00 00 04 2f 11 01 00 01\n")
+        .unwrap();
+    let o = child.wait_with_output().unwrap();
+    assert!(stdout(&o).contains("\"name\":\"PING\""), "{}", stdout(&o));
+}
+
+#[test]
+fn import_csv_then_lint() {
+    let dir = std::env::temp_dir().join(format!("fz-import-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for ext in ["csv", "xlsx"] {
+        let out = dir.join(format!("sample-{ext}.flightzen"));
+        let icd = format!("fixtures/icd/sample-icd.{ext}");
+        let o = fz(&[
+            "import",
+            &icd,
+            "--mission",
+            "SAMPLE",
+            "--cuc",
+            "4,2",
+            "--epoch",
+            "2000-01-01T00:00:00 TAI",
+            "-o",
+            out.to_str().unwrap(),
+        ]);
+        if ext == "xlsx" && !cfg!(feature = "xlsx") {
+            assert_eq!(o.status.code(), Some(2));
+            continue;
+        }
+        assert_eq!(
+            o.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        let l = fz(&["lint", out.to_str().unwrap(), "--deny-warnings"]);
+        assert_eq!(l.status.code(), Some(0), "{}", stdout(&l));
+        assert!(stdout(&l).contains("1 packets, 5 parameters, 1 commands"));
+    }
+}
+
+#[test]
+fn fmt_check() {
+    let o = fz(&["fmt", "--check", DICT]);
+    // The reference dictionary keeps comments, so it is not canonical...
+    assert_eq!(o.status.code(), Some(1));
+    // ...but the canonical form is a fixed point.
+    let canon = stdout(&fz(&["fmt", DICT]));
+    let dir = std::env::temp_dir().join(format!("fz-fmt-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("c.flightzen");
+    std::fs::write(&p, canon).unwrap();
+    assert_eq!(
+        fz(&["fmt", "--check", p.to_str().unwrap()]).status.code(),
+        Some(0)
+    );
+}
+
+#[test]
+fn usage_errors() {
+    assert_eq!(fz(&["frobnicate"]).status.code(), Some(2));
+    assert_eq!(fz(&["decode"]).status.code(), Some(2));
+    assert_eq!(fz(&["lint", DICT, "--bogus"]).status.code(), Some(2));
+    assert_eq!(fz(&["--version"]).status.code(), Some(0));
+    assert!(stdout(&fz(&["rules"])).contains("FZ003"));
+}

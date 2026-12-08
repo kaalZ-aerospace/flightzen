@@ -1,0 +1,8 @@
+Packet,Kind,APID,Service,Subservice,Parameter,Byte Offset,Data Type,Units,Calibration,Warn Lo,Warn Hi,Alarm Lo,Alarm Hi,Range Min,Range Max,States,Description
+SAMPLE_HK,tm,0x070,3,25,bus_voltage,0,uint16,V,"poly:0,0.001",6.8,8.4,6.4,8.6,,,,Bus voltage
+SAMPLE_HK,tm,,,,bus_current,2,int16,A,"poly:0,0.001",-2,2,-3,3,,,,Bus current
+SAMPLE_HK,tm,,,,panel_temp,4,uint16,degC,"table:0=150;1000=55;2000=25;3000=0;4095=-55",-20,60,-30,70,,,,Panel temperature
+SAMPLE_HK,tm,,,,mode,6,uint8,,,,,,,,,0=SAFE;1=NOMINAL;2=PAYLOAD,Mode
+SAMPLE_HK,tm,,,,heater,7,bool,,,,,,,,,0=OFF;1=ON,Heater state
+SET_HEATER,tc,0x0C8,130,5,state,0,uint8,,,,,,,,,0=OFF;1=ON,Heater on/off
+SET_HEATER,tc,,,,setpoint,1,int16,degC,"poly:0,0.01",,,,,-10,20,,Setpoint
