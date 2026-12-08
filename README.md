@@ -18,9 +18,46 @@ FlightZen treats your telemetry and telecommand definitions like source code. Ke
 | `flightzen decode` | Space packets or TM frames to JSONL/CSV; flags `CRC_FAIL`, `SEQ_GAP`, `LEN_MISMATCH` | ✅ |
 | `flightzen import` | Spreadsheet ICD (CSV / XLSX) to `.flightzen` | ✅ |
 | `flightzen fmt` | Rewrite a dictionary in canonical form | ✅ |
-| `flightzen diff` | Classify dictionary changes as PATCH / MINOR / BREAKING (CI gate) | v0.1 |
-| `flightzen explain` | Paste hex, get a bit-by-bit breakdown; browser playground | v0.1 |
+| `flightzen diff` | Classify dictionary changes as PATCH / MINOR / BREAKING; exits non-zero on breaking changes (CI gate) | ✅ |
+| `flightzen explain` | Paste hex, get a bit-by-bit breakdown; also runs in the browser [playground](playground/) | ✅ |
 | `flightzen gen`, XTCE import | Code generation; XTCE 1.2 import | v0.2 |
+
+## 10-second demo
+
+Paste 11 bytes of hex, get every bit explained:
+
+```console
+$ flightzen explain --dict fixtures/kz-sim-1.flightzen 18c8c00000042f11010001
+packet 0 @ octet 0: PING — primary header
+          0-2  000                   version                       0
+            3  1                     type                          TC (telecommand)
+            4  1                     secondary header flag         present
+         5-15  000 1100 1000         APID                          0x0C8 = 200 PING
+        16-17  11                    sequence flags                unsegmented
+        18-31  00 0000 0000 0000     packet name / sequence count  0
+        32-47  0000 0000 0000 0100   packet data length            4 → data field is 5 octets (packet 11 octets)
+
+PUS-C TC secondary header
+        48-51  0010                  PUS version                   2
+        52-55  1111                  acknowledgement flags         1111
+        56-63  0001 0001             service type                  17
+        64-71  0000 0001             message subtype               1
+        72-87  0000 0000 0000 0001   source id                     1
+```
+
+Catch a silently moved field before it reaches orbit. Lint passes, `diff` fails the build:
+
+```console
+$ flightzen diff fixtures/kz-sim-1.flightzen fixtures/diff/kz-sim-1-moved-field.flightzen
+BREAKING packet[EPS_HK].field[batt_soc]: offset_bits 48 -> 32
+BREAKING packet[EPS_HK].field[batt_temp]: offset_bits 32 -> 40
+
+FAIL: KZ-SIM-1 1.0.0 -> 1.0.0: BREAKING (2 breaking, 0 minor, 0 patch)
+version: declares no bump, changes need a major bump (FAIL)
+breaking changes are not allowed (pass --allow-breaking with a major version bump)
+$ echo $?
+1
+```
 
 ## Quick start
 
@@ -29,6 +66,18 @@ cargo install --path crates/flightzen
 flightzen lint fixtures/kz-sim-1.flightzen
 flightzen decode --dict fixtures/kz-sim-1.flightzen fixtures/packets/nominal.hex
 flightzen decode --dict fixtures/kz-sim-1.flightzen --frames fixtures/frames/nominal.hex --format csv
+flightzen explain --dict fixtures/kz-sim-1.flightzen --input fixtures/packets/faults.hex
+flightzen diff fixtures/kz-sim-1.flightzen fixtures/diff/kz-sim-1-v1.1.0.flightzen
+```
+
+### Playground
+
+The same core compiles to WebAssembly (`wasm/`, no wasm-bindgen, no JS dependencies). [`playground/`](playground/) is a static page: paste hex, pick a dictionary, see every bit. Nothing leaves the browser.
+
+```bash
+rustup target add wasm32-unknown-unknown
+scripts/build-playground.sh            # writes target/playground/
+python3 -m http.server -d target/playground 8000
 ```
 
 ## A `.flightzen` dictionary
@@ -80,6 +129,7 @@ The full format is documented in [docs/dictionary-format.md](docs/dictionary-for
 | Crate | What |
 | :--- | :--- |
 | [`flightzen-core`](crates/flightzen-core) | The library. `no_std` + `alloc`, **zero dependencies**, deterministic. Runs in WASM and on embedded targets. |
+| [`flightzen-wasm`](wasm) | WebAssembly exports of `explain` and `lint` for the playground. Not published. |
 | [`flightzen`](crates/flightzen) | The CLI. Its only third-party dependency is `calamine` for XLSX import (default feature `xlsx`; build with `--no-default-features` for zero dependencies). |
 
 ## Design rules

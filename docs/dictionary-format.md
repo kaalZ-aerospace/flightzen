@@ -110,3 +110,15 @@ Run `flightzen rules` for the list. Codes are stable.
 | FZ013 | Packet with no fields |
 | FZ014 | TM frame layout inconsistent |
 | FZ015 | Named calibration never used |
+
+## Versioning: `flightzen diff`
+
+`flightzen diff OLD NEW` classifies every change by what existing telemetry and ground tools would see. The rule: if the same bytes now decode differently, it is breaking.
+
+| Class | Meaning | Examples |
+| :--- | :--- | :--- |
+| BREAKING | Same bytes decode differently, or something stops decoding or validating | Field moved, retyped or removed; calibration or unit changed; enum label changed; packet length or APID changed; argument range narrowed |
+| MINOR | Something new can be decoded or sent; old output unchanged | Packet, field, command or enum value added; limits changed; range widened |
+| PATCH | Documentation only | Descriptions, rates, unused calibrations |
+
+It also checks that `[mission] version` was bumped enough (major for breaking, minor for minor, patch for patch). Under `0.y.z`, a minor bump may carry breaking changes. Exit code 1 means a breaking change (unless `--allow-breaking` with a major bump) or a too-small version bump; skip the version check with `--no-version-check`.
