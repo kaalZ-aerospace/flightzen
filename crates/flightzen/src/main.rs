@@ -5,8 +5,8 @@
 use flightzen_core::decode::{Anomaly, DecodedPacket, Decoder, Definition, Event};
 use flightzen_core::lint;
 use flightzen_core::{
-    bits::Raw, cheader, dict, diff, eds, explain, fprime, hex, icd, xtce, Dictionary, Endianness,
-    TimeCode, Version,
+    bits::Raw, cheader, codegen, dict, diff, eds, explain, fprime, hex, icd, xtce, Dictionary,
+    Endianness, TimeCode, Version,
 };
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
@@ -35,12 +35,16 @@ Usage:
   flightzen diff <OLD> <NEW> [--format text|json] [--allow-breaking]
                  [--no-version-check]
   flightzen fmt <DICT> [--check | --write]
+  flightzen gen <DICT> --target c|python|xtce [-o <OUT>]
   flightzen rules
   flightzen --help | --version
 
 Input for decode is hex text by default (whitespace and # comments ignored);
 use --binary for raw bytes. --frames reads ASM/TM frames as laid out in
 [mission].tm_frame.
+
+gen writes code from the dictionary: a C99 header, a Python 3 module (stdlib
+only) or an XTCE 1.2 document. It refuses a dictionary with lint errors.
 
 explain prints a bit-by-bit breakdown of packets (or frames). Without
 --dict it explains headers only.
@@ -837,6 +841,37 @@ fn cmd_diff(mut a: Args) -> CliResult {
 }
 
 // ---------------------------------------------------------------------------
+// gen
+
+fn cmd_gen(mut a: Args) -> CliResult {
+    let target = a
+        .value(&["--target", "-t"])?
+        .ok_or_else(|| usage_err("gen needs --target c|python|xtce"))?;
+    let out = a.value(&["-o", "--output"])?;
+    let pos = a.positionals(1)?;
+    let path = pos
+        .first()
+        .ok_or_else(|| usage_err("gen needs a dictionary file"))?;
+    let gen: fn(&Dictionary) -> String = match target.as_str() {
+        "c" => codegen::c::generate,
+        "python" | "py" => codegen::python::generate,
+        "xtce" => codegen::xtce::generate,
+        other => return Err(usage_err(format!("unknown target `{other}`"))),
+    };
+    let d = load_dict(path)?;
+    let errors = lint::error_count(&lint::lint(&d));
+    if errors > 0 {
+        eprintln!("{path}: {errors} lint error(s); run `flightzen lint {path}` and fix them first");
+        return Ok(1);
+    }
+    let code = gen(&d);
+    match out {
+        Some(o) => std::fs::write(&o, code).map_err(|e| input_err(format!("{o}: {e}")))?,
+        None => write_out(&code)?,
+    }
+    Ok(0)
+}
+
 // fmt / rules
 
 fn cmd_fmt(mut a: Args) -> CliResult {
@@ -898,6 +933,7 @@ fn run(argv: Vec<String>) -> CliResult {
         Some("diff") => cmd_diff(args),
         Some("explain") => cmd_explain(args),
         Some("fmt") => cmd_fmt(args),
+        Some("gen") => cmd_gen(args),
         Some("rules") => cmd_rules(),
         Some(other) => Err(usage_err(format!("unknown command `{other}`"))),
     }

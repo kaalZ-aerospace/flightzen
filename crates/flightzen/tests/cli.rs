@@ -433,3 +433,32 @@ fn explain_hex_arguments_and_files() {
     assert!(stdout(&o).contains("CRC_FAIL"));
     assert_eq!(fz(&["explain", "zz"]).status.code(), Some(2));
 }
+
+#[test]
+fn gen_targets() {
+    let h = stdout(&fz(&["gen", DICT, "--target", "c"]));
+    assert!(h.contains("#ifndef KZ_SIM_1_FLIGHTZEN_H"), "{}", &h[..200]);
+    assert!(h.contains("kz_sim_1_eps_hk_decode"));
+    let py = stdout(&fz(&["gen", DICT, "-t", "python"]));
+    assert!(py.contains("class EpsHk:"));
+    let x = stdout(&fz(&["gen", DICT, "--target=xtce"]));
+    assert!(x.contains("<xtce:SpaceSystem"));
+    let dir = std::env::temp_dir().join(format!("fz-gen-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("kz.h");
+    let o = fz(&["gen", DICT, "-t", "c", "-o", out.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0));
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), h);
+    assert_eq!(fz(&["gen", DICT]).status.code(), Some(2));
+    assert_eq!(fz(&["gen", DICT, "-t", "rust"]).status.code(), Some(2));
+    // A dictionary with lint errors is refused.
+    let bad = dir.join("bad.flightzen");
+    std::fs::write(
+        &bad,
+        "[mission]\nname = \"x\"\nversion = \"0.1.0\"\n\n[[packet]]\nname = \"a\"\napid = 1\n\n[[packet]]\nname = \"b\"\napid = 1\n",
+    )
+    .unwrap();
+    let o = fz(&["gen", bad.to_str().unwrap(), "-t", "c"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(o.stdout.is_empty());
+}

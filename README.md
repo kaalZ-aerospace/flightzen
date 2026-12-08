@@ -26,7 +26,7 @@ FlightZen treats your telemetry and telecommand definitions like source code. Ke
 | `flightzen fmt` | Rewrite a dictionary in canonical form | ✅ |
 | `flightzen diff` | Classify dictionary changes as PATCH / MINOR / BREAKING; exits non-zero on breaking changes (CI gate) | ✅ |
 | `flightzen explain` | Paste hex, get a bit-by-bit breakdown; also runs in the browser [playground](playground/) | ✅ |
-| `flightzen gen` | Code generation (C, Python), XTCE export | v0.2 |
+| `flightzen gen` | A C99 header, a Python module or an XTCE 1.2 document from the dictionary; generated decoders match `flightzen decode` bit for bit ([docs](docs/codegen.md)) | ✅ (unreleased) |
 
 ## 10-second demo
 
@@ -120,7 +120,7 @@ rate_hz = 1
   enum = { 0 = "OFF", 1 = "ON" }
 ```
 
-The full format is documented in [docs/dictionary-format.md](docs/dictionary-format.md). Importing from spreadsheets, XTCE, cFS EDS, F Prime or C headers is covered in [docs/importing.md](docs/importing.md). `fixtures/kz-sim-1.flightzen` is a complete synthetic reference mission (a 6U Earth-observation cubesat with about 200 parameters and 30 commands).
+The full format is documented in [docs/dictionary-format.md](docs/dictionary-format.md). Importing from spreadsheets, XTCE, cFS EDS, F Prime or C headers is covered in [docs/importing.md](docs/importing.md), and generating C, Python and XTCE in [docs/codegen.md](docs/codegen.md). `fixtures/kz-sim-1.flightzen` is a complete synthetic reference mission (a 6U Earth-observation cubesat with about 200 parameters and 30 commands).
 
 ## Protocols
 

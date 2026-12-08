@@ -1,0 +1,70 @@
+# Generating code
+
+`flightzen gen` turns a `.flightzen` dictionary into code that other tools and teams use directly: a C99 header for flight or ground software, a Python module for scripts and test benches, or an XTCE 1.2 document for ground systems that read XTCE. The generated decoders give the same raw and engineering values as `flightzen decode`, bit for bit; the test suite checks that against the KZ-SIM-1 fixtures.
+
+```console
+$ flightzen gen fixtures/kz-sim-1.flightzen --target c -o kz_sim_1.h
+$ flightzen gen fixtures/kz-sim-1.flightzen --target python -o kz_sim_1.py
+$ flightzen gen fixtures/kz-sim-1.flightzen --target xtce -o kz-sim-1.xml
+```
+
+`gen` refuses a dictionary with lint errors (exit 1), so generated code never encodes an overlap or collision the linter would have caught. Output goes to stdout unless `-o` is given. Generated files carry a "Do not edit" banner with the dictionary name and version: regenerate them instead.
+
+## What every target shares
+
+| Rule | Detail |
+| :--- | :--- |
+| Scope | Application data only: the octets after the primary and secondary headers, where `offset_bits` counts from. Headers are left to your framing code. |
+| Names | Packet and field names become valid identifiers (`.`, `[`, `]` and other characters become `_`; keywords get a trailing `_`; clashes get `_2`, `_3` …). |
+| Calibration | Polynomials are evaluated with Horner's rule and tables by linear interpolation with end-segment extrapolation, in the same order as FlightZen, so results match exactly. |
+| Enumerations | Fields with an enumeration and no calibration have no engineering value, as in `flightzen decode`. |
+
+## C (`--target c`)
+
+One self-contained header: `<stdint.h>`, `<stddef.h>` and `<string.h>` only, no allocation, every function `static inline`. Decoding uses shifts and masks, so it works with any compiler and host byte order. Names start with the mission prefix (`KZ-SIM-1` → `kz_sim_1_`, `KZ_SIM_1_`).
+
+| Per packet or command | Example (KZ-SIM-1 `EPS_HK`) |
+| :--- | :--- |
+| Constants | `KZ_SIM_1_EPS_HK_APID`, `_SERVICE`, `_SUBSERVICE`, `_DATA_BYTES`, `_SECONDARY_HEADER`, `_ID_VALUE` |
+| Enumeration values | `KZ_SIM_1_EPS_HK_EPS_MODE_NOMINAL` |
+| Struct of raw values | `kz_sim_1_eps_hk_t` (smallest fitting `uint*_t`, `int*_t`, `float`, `double`) |
+| Decode | `int kz_sim_1_eps_hk_decode(const uint8_t *data, size_t len, kz_sim_1_eps_hk_t *out)`: 0, or -1 if `len` is too short |
+| Encode | `int kz_sim_1_eps_hk_encode(const kz_sim_1_eps_hk_t *in, uint8_t *data, size_t len)`: octets written, or -1 |
+| Engineering value | `double kz_sim_1_eps_hk_batt_voltage_eng(const kz_sim_1_eps_hk_t *v)` for each calibrated field |
+| Command defaults | `void kz_sim_1_eps_set_mode_init(kz_sim_1_eps_set_mode_t *c)` sets every argument to its `default` |
+
+Compile with `-ffp-contract=off` (GCC, Clang) for engineering values bit-identical to FlightZen; otherwise the compiler may fuse multiply-adds and change the last bit. The test suite builds the header with `-std=c99 -Wall -Wextra -Werror -pedantic`.
+
+## Python (`--target python`)
+
+One module, standard library only. Each packet and command is a `@dataclass` named in CamelCase (`EPS_HK` → `EpsHk`).
+
+| Member | What it is |
+| :--- | :--- |
+| `NAME`, `APID`, `SERVICE`, `SUBSERVICE`, `SECONDARY_HEADER`, `ID_FIELD`, `ID_VALUE`, `DATA_BYTES` | Identity and size |
+| `FIELDS`, `UNITS`, `STATES`, `LIMITS` | Field names in order, units, enumeration labels, warn/alarm ranges |
+| `decode(data)` (classmethod), `encode()` | Raw values from and to application data |
+| `eng()` | Engineering values by field name (`None` for an uncalibrated enumerated field) |
+| `states()` | Enumeration labels by field name |
+
+`PACKETS` and `COMMANDS` list every class. The module is written for Python 3.8 or later.
+
+> ⚠️ Unverified: the test suite runs the module on the Python 3 found on `PATH` (3.15 when this was written); older versions have not been tested.
+
+## XTCE (`--target xtce`)
+
+One XTCE 1.2 `SpaceSystem`:
+
+- **Telemetry**: an abstract `CCSDSPacket` container holds the primary header, and `PusTmHeader` (PUS-C TM data field header plus the mission's onboard time code) extends it for `pus_tm_v2` packets.
+  - Each packet is a container restricted by APID, plus service and subservice for PUS packets and the `id` field when set.
+  - Entries are placed with `previousEntry` offsets.
+- **Commands**: abstract `CCSDSCommand` and `PusTcCommand` meta-commands hold the headers. Each command assigns its APID, service and subservice, and lists its own arguments with `initialValue` (from `default`) and valid ranges.
+- **Types**: one per field: integer, float or enumerated. Each carries its encoding (with `leastSignificantByteFirst` for little-endian fields), polynomial or spline calibrator, units and static alarm ranges.
+- **Names**: parameter names shared by several packets get the packet name as a prefix. Argument names stay as written, since XTCE scopes them to their command.
+
+Reading the output back with `flightzen import` gives the same field offsets (shifted by the secondary header, which comes back as ordinary fields), types, units, calibrations, limits and enumerations. That import does not yet rebuild service restrictions, so commands sharing an APID need their `service`/`subservice` added again by hand.
+
+## Related
+
+- [Dictionary format](dictionary-format.md)
+- [Importing existing definitions](importing.md)
