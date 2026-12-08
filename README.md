@@ -14,7 +14,7 @@ Calm before flight: catch dictionary errors on the ground, so nothing surprises 
 
 FlightZen treats your telemetry and telecommand definitions like source code. Keep them in a `.flightzen` file, lint them in CI, and decode CCSDS packets and frames against them.
 
-> Status: pre-release (v0.1 in development). Interfaces may change before v0.1.
+> Status: v0.1.0, first public release. Interfaces may change before 1.0; breaking changes are listed in the [changelog](CHANGELOG.md).
 
 ## What it does
 
@@ -31,6 +31,8 @@ FlightZen treats your telemetry and telecommand definitions like source code. Ke
 ## 10-second demo
 
 Paste 11 bytes of hex, get every bit explained:
+
+![flightzen explain turning 11 bytes of hex into a bit-by-bit breakdown](assets/demo/flightzen-explain.gif)
 
 ```console
 $ flightzen explain --dict fixtures/kz-sim-1.flightzen 18c8c00000042f11010001
@@ -158,6 +160,12 @@ FlightZen covers the *grammar* of spacecraft packets (parse, lint, diff, generat
 ## Name and logo
 
 The FlightZen name and trident logo are in [assets/brand](assets/brand/), with usage notes. The Apache-2.0 licence covers the code, not the name or logo.
+
+## Scope & Export Compliance Notice
+
+This project is a ground-side developer utility implementing publicly available, international CCSDS data-exchange standards. It contains no cryptographic functionality, flight software, or proprietary mission data.
+
+By contributing to this repository, you confirm that your contributions are original or properly licensed under Apache-2.0 and do not contain proprietary, confidential, or export-controlled technical data (including ITAR, EAR, or SCOMET-controlled specifications).
 
 ## License
 
