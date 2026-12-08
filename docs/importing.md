@@ -1,0 +1,62 @@
+# Importing existing definitions
+
+`flightzen import` turns the files a team already has into a `.flightzen` dictionary. Anything the source can say that the model cannot is printed as a `note:` line, never guessed. The result is linted straight away. Review it before use.
+
+| Source | Command | Mission name and version |
+| :--- | :--- | :--- |
+| Spreadsheet ICD (CSV, XLSX) | `flightzen import icd.xlsx --mission NAME [--sheet TM]` | `--mission` required |
+| XTCE 1.2 | `flightzen import mission.xml` | From the `SpaceSystem`; options override |
+| cFS EDS | `flightzen import cfe_es.xml base_types.xml config.xml … [--define PKG/NAME=VALUE]` | From the package; options override |
+| F Prime JSON dictionary | `flightzen import MyTopologyDictionary.json` | From `metadata`; options override |
+| C headers | `flightzen import eps.h [more.h …] --mission NAME --endianness big\|little` | `--mission` required |
+
+Common options: `--version`, `--endianness`, `--cuc COARSE,FINE` and `--epoch` (onboard time code, needed by `pus_tm_v2`), `-o OUT`.
+
+## C headers
+
+C structs carry the layout but not the APID, so you say which structs are packets. Either put a `@flightzen` line in the comment right before the struct:
+
+```c
+/**
+ * EPS housekeeping.
+ * @flightzen packet apid=0x064 service=3 subservice=25 secondary_header=pus_tm_v2
+ */
+typedef struct __attribute__((packed)) {
+    uint16_t batt_voltage;   /**< [mV] battery voltage */
+    uint8_t  mode : 3;
+    uint8_t       : 5;       /* spare */
+} EpsHk_t;
+```
+
+or, for headers you cannot edit, pass `--packet EpsHk_t=0x064` (and `--command NAME=APID`).
+
+| `@flightzen` key | Meaning |
+| :--- | :--- |
+| `packet` / `command` | First word: what the struct is |
+| `apid=` | Required |
+| `service=`, `subservice=` | PUS type/subtype |
+| `secondary_header=` | `none` (default), `pus_tm_v2`, `pus_tc_v2` or `custom` |
+| `id=FIELD:VALUE` | Tells packets sharing an APID apart by one of their own fields |
+| `name=` | Packet name (default: the typedef or tag) |
+| `primary_header` | The struct starts with the 6-octet CCSDS primary header; its members are dropped |
+
+Layout rules, fixed rather than guessed per file:
+
+- **Byte order** is `--endianness`; a header does not say. Without it, big-endian is assumed and a note says so.
+- **Alignment** is natural (each type to its size, structs to their largest member, tail padding) unless `#pragma pack(N)` or a `packed` attribute (also `__packed`, or a `#define` that expands to one) says otherwise.
+- **Bit-fields** follow GCC and Clang (System V): MSB-first on big-endian targets, LSB-first on little-endian targets, where a field must sit within one octet. MSVC differs.
+- **Types**: `char`/`short`/`int`/`long long` are 8/16/32/64 bits, `<stdint.h>` types as named, `float`, `double`, `bool`. Plain `long` and pointers are rejected. An `enum` member is 32-bit unless the enum is GCC `packed` or has a C23 fixed type (`enum : uint8_t`).
+- **Units**: a member comment starting with `[unit]` sets the unit.
+- **Not decoded** (space kept, note printed): `char` arrays, unions, arrays over 64 elements. The preprocessor is not run: `#include` is ignored and both branches of `#if` are read.
+
+## F Prime
+
+Imports the packets F Prime's TlmPacketizer builds, plus events and commands, for a deployment on the F Prime v4 CCSDS stack. All packetized telemetry shares one APID, so each packet gets `id = { field = "packet_id", value = … }`. Channels outside packet sets have no fixed layout and are skipped with a note.
+
+## cFS EDS
+
+Pass every file the data sheets refer to, including the mission's `DesignParameters` files. The topic ID becomes the APID. Missing defines are named in a note; `--define` supplies them.
+
+## Related
+
+- [Dictionary format](dictionary-format.md)

@@ -22,7 +22,7 @@ FlightZen treats your telemetry and telecommand definitions like source code. Ke
 | :--- | :--- | :--- |
 | `flightzen lint` | Overlapping bit fields, APID collisions, impossible lengths, endianness mistakes, missing units, non-monotonic calibrations, out-of-range limits | ✅ |
 | `flightzen decode` | Space packets or TM frames to JSONL/CSV; flags `CRC_FAIL`, `SEQ_GAP`, `LEN_MISMATCH` | ✅ |
-| `flightzen import` | Spreadsheet ICD (CSV / XLSX), XTCE 1.2 or cFS EDS (`.xml`), or an F Prime JSON dictionary (`.json`) to `.flightzen`; anything the source can say that the model cannot is reported, never guessed | ✅ (XTCE, EDS, F Prime: unreleased) |
+| `flightzen import` | Spreadsheet ICD (CSV / XLSX), XTCE 1.2 or cFS EDS (`.xml`), an F Prime JSON dictionary (`.json`), or C header structs (`.h`) to `.flightzen`; anything the source can say that the model cannot is reported, never guessed | ✅ (XTCE, EDS, F Prime, C: unreleased) |
 | `flightzen fmt` | Rewrite a dictionary in canonical form | ✅ |
 | `flightzen diff` | Classify dictionary changes as PATCH / MINOR / BREAKING; exits non-zero on breaking changes (CI gate) | ✅ |
 | `flightzen explain` | Paste hex, get a bit-by-bit breakdown; also runs in the browser [playground](playground/) | ✅ |
@@ -120,7 +120,7 @@ rate_hz = 1
   enum = { 0 = "OFF", 1 = "ON" }
 ```
 
-The full format is documented in [docs/dictionary-format.md](docs/dictionary-format.md). `fixtures/kz-sim-1.flightzen` is a complete synthetic reference mission (a 6U Earth-observation cubesat with about 200 parameters and 30 commands).
+The full format is documented in [docs/dictionary-format.md](docs/dictionary-format.md). Importing from spreadsheets, XTCE, cFS EDS, F Prime or C headers is covered in [docs/importing.md](docs/importing.md). `fixtures/kz-sim-1.flightzen` is a complete synthetic reference mission (a 6U Earth-observation cubesat with about 200 parameters and 30 commands).
 
 ## Protocols
 

@@ -5,8 +5,8 @@
 use flightzen_core::decode::{Anomaly, DecodedPacket, Decoder, Definition, Event};
 use flightzen_core::lint;
 use flightzen_core::{
-    bits::Raw, dict, diff, eds, explain, fprime, hex, icd, xtce, Dictionary, Endianness, TimeCode,
-    Version,
+    bits::Raw, cheader, dict, diff, eds, explain, fprime, hex, icd, xtce, Dictionary, Endianness,
+    TimeCode, Version,
 };
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
@@ -24,9 +24,10 @@ Usage:
   flightzen lint <DICT> [--format text|json] [--deny-warnings]
   flightzen decode --dict <DICT> [INPUT|-] [--frames] [--binary]
                    [--format jsonl|csv] [--keep-idle] [--fail-on-anomaly]
-  flightzen import <ICD.csv|ICD.xlsx|XTCE.xml|EDS.xml...|FPRIME.json>
+  flightzen import <ICD.csv|ICD.xlsx|XTCE.xml|EDS.xml...|FPRIME.json|HEADER.h...>
                    [--mission <NAME>] [--version <SEMVER>]
                    [--define <PKG/NAME>=<VALUE>]...
+                   [--packet <STRUCT>=<APID>]... [--command <STRUCT>=<APID>]...
                    [--endianness big|little] [--cuc <COARSE>,<FINE>]
                    [--epoch <YYYY-MM-DDThh:mm:ss TAI>] [--sheet <NAME>] [-o <OUT>]
   flightzen explain [--dict <DICT>] [HEX... | --input <FILE> | -] [--binary]
@@ -520,6 +521,30 @@ fn cmd_import(mut a: Args) -> CliResult {
             .ok_or_else(|| usage_err(format!("--define `{d}` must be PKG/NAME=VALUE")))?;
         defines.insert(k.trim().to_string(), v.trim().to_string());
     }
+    let mut structs = |flag: &str| -> Result<std::collections::BTreeMap<String, u16>, Fail> {
+        let mut m = std::collections::BTreeMap::new();
+        for v in a.values(&[flag])? {
+            let (n, apid) = v
+                .split_once('=')
+                .and_then(|(n, x)| {
+                    let x = x.trim();
+                    let apid = match x.strip_prefix("0x").or_else(|| x.strip_prefix("0X")) {
+                        Some(h) => u16::from_str_radix(h, 16).ok(),
+                        None => x.parse().ok(),
+                    }?;
+                    (apid < 0x7FF).then(|| (n.trim().to_string(), apid))
+                })
+                .ok_or_else(|| {
+                    usage_err(format!(
+                        "{flag} `{v}` must be STRUCT=APID (APID below 0x7FF)"
+                    ))
+                })?;
+            m.insert(n, apid);
+        }
+        Ok(m)
+    };
+    let packets = structs("--packet")?;
+    let commands = structs("--command")?;
     let pos = a.positionals(64)?;
     let path = pos
         .first()
@@ -538,13 +563,41 @@ fn cmd_import(mut a: Args) -> CliResult {
     };
     let is_xml = matches!(ext.as_str(), "xml" | "xtce");
     let is_json = ext == "json";
-    if pos.len() > 1 && !(is_xml && xml_root(path)? != "SpaceSystem") {
-        return Err(usage_err("several input files are only accepted for EDS"));
+    let is_c = matches!(ext.as_str(), "h" | "hpp" | "hh");
+    if (!packets.is_empty() || !commands.is_empty()) && !is_c {
+        return Err(usage_err(
+            "--packet and --command are only used for C headers",
+        ));
+    }
+    if pos.len() > 1 && !is_c && !(is_xml && xml_root(path)? != "SpaceSystem") {
+        return Err(usage_err(
+            "several input files are only accepted for EDS and C headers",
+        ));
     }
     if !defines.is_empty() && !is_xml {
         return Err(usage_err("--define is only used for EDS"));
     }
-    let imported = if is_json {
+    let imported = if is_c {
+        let texts = pos
+            .iter()
+            .map(|p| read_text(p))
+            .collect::<Result<Vec<_>, _>>()?;
+        let sources: Vec<eds::Source<'_>> = pos
+            .iter()
+            .zip(&texts)
+            .map(|(label, text)| eds::Source { label, text })
+            .collect();
+        let opts = cheader::CHeaderOptions {
+            name: mission
+                .ok_or_else(|| usage_err("import needs --mission <NAME> for C headers"))?,
+            version: version.unwrap_or(Version::new(0, 1, 0)),
+            endianness: endianness_arg.as_ref().map(|_| endianness),
+            time_code,
+            packets,
+            commands,
+        };
+        cheader::import(&sources, opts).map_err(|e| input_err(e.to_string()))?
+    } else if is_json {
         let opts = fprime::FprimeOptions {
             name: mission,
             version,

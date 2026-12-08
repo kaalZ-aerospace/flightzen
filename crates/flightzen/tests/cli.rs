@@ -297,6 +297,52 @@ fn import_fprime_json_then_lint() {
 }
 
 #[test]
+fn import_c_header_then_lint() {
+    let dir = std::env::temp_dir().join(format!("fz-c-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("eps.flightzen");
+    let o = fz(&[
+        "import",
+        "fixtures/c/kz-sim-1-eps.h",
+        "--mission",
+        "KZ-SIM-1",
+        "--endianness",
+        "big",
+        "--cuc",
+        "4,2",
+        "--epoch",
+        "2000-01-01T00:00:00 TAI",
+        "-o",
+        out.to_str().unwrap(),
+    ]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(0), "{err}");
+    assert!(!err.contains("conditionals"), "{err}");
+    assert!(
+        err.contains("imported 1 packets (48 parameters), 1 commands; lint: 0 error(s)"),
+        "{err}"
+    );
+    let l = fz(&["lint", out.to_str().unwrap()]);
+    assert_eq!(l.status.code(), Some(0), "{}", stdout(&l));
+    // Structs without annotations need --packet; a bad value is a usage error.
+    let o = fz(&[
+        "import",
+        "fixtures/c/kz-mini.h",
+        "--mission",
+        "T",
+        "--packet",
+        "plain",
+    ]);
+    assert_eq!(o.status.code(), Some(2));
+    let o = fz(&["import", "fixtures/c/kz-mini.h", "--packet", "plain=0x10"]);
+    assert_eq!(
+        o.status.code(),
+        Some(2),
+        "--mission is required for C headers"
+    );
+}
+
+#[test]
 fn fmt_check() {
     let o = fz(&["fmt", "--check", DICT]);
     // The reference dictionary keeps comments, so it is not canonical...
