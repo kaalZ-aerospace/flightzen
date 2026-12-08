@@ -50,3 +50,10 @@ path = "fuzz_targets/import_eds.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "import_fprime"
+path = "fuzz_targets/import_fprime.rs"
+test = false
+doc = false
+bench = false

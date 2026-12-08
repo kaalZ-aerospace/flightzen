@@ -271,6 +271,32 @@ fn import_eds_with_defines() {
 }
 
 #[test]
+fn import_fprime_json_then_lint() {
+    let dir = std::env::temp_dir().join(format!("fz-fprime-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("kz.flightzen");
+    let o = fz(&[
+        "import",
+        "fixtures/fprime/kz-mini.json",
+        "-o",
+        out.to_str().unwrap(),
+    ]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(0), "{err}");
+    assert!(err.contains("note: 1 parameter(s) not imported"), "{err}");
+    assert!(err.contains("imported 4 packets"), "{err}");
+    assert!(err.contains("2 commands; lint: 0 error(s)"), "{err}");
+    let text = std::fs::read_to_string(&out).unwrap();
+    assert!(
+        text.contains("id = { field = \"opcode\", value = 512 }"),
+        "{text}"
+    );
+    let l = fz(&["lint", out.to_str().unwrap()]);
+    assert_eq!(l.status.code(), Some(0), "{}", stdout(&l));
+    assert!(stdout(&l).contains("Kz.Mini v0.3.0"));
+}
+
+#[test]
 fn fmt_check() {
     let o = fz(&["fmt", "--check", DICT]);
     // The reference dictionary keeps comments, so it is not canonical...

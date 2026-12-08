@@ -7,3 +7,11 @@ This product includes test data from NASA core Flight Executive (cFE),
 Copyright (c) 2023 United States Government as represented by the
 Administrator of the National Aeronautics and Space Administration,
 licensed under the Apache License, Version 2.0 (fixtures/eds/cfe/).
+
+This product includes test data from the F Prime Prime (FPP) compiler,
+Copyright (c) 2020 California Institute of Technology ("Caltech"),
+U.S. Government sponsorship acknowledged, licensed under the Apache
+License, Version 2.0 (fixtures/fprime/fpp/). Neither the name of Caltech
+nor its operating division, the Jet Propulsion Laboratory, nor the names
+of its contributors may be used to endorse or promote products derived
+from this software without specific prior written permission.

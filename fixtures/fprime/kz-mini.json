@@ -1,0 +1,77 @@
+{
+  "metadata": {
+    "deploymentName": "Kz.Mini",
+    "projectVersion": "0.3.0",
+    "frameworkVersion": "4.0.0",
+    "libraryVersions": [],
+    "dictionarySpecVersion": "1.0.0"
+  },
+  "typeDefinitions": [
+    { "kind": "alias", "qualifiedName": "FwIdType", "type": { "name": "U32", "kind": "integer", "size": 32, "signed": false }, "underlyingType": { "name": "U32", "kind": "integer", "size": 32, "signed": false } },
+    { "kind": "alias", "qualifiedName": "FwOpcodeType", "type": { "name": "FwIdType", "kind": "qualifiedIdentifier" }, "underlyingType": { "name": "U32", "kind": "integer", "size": 32, "signed": false } },
+    { "kind": "alias", "qualifiedName": "FwEventIdType", "type": { "name": "FwIdType", "kind": "qualifiedIdentifier" }, "underlyingType": { "name": "U32", "kind": "integer", "size": 32, "signed": false } },
+    { "kind": "alias", "qualifiedName": "FwPacketDescriptorType", "type": { "name": "U16", "kind": "integer", "size": 16, "signed": false }, "underlyingType": { "name": "U16", "kind": "integer", "size": 16, "signed": false } },
+    { "kind": "alias", "qualifiedName": "FwTlmPacketizeIdType", "type": { "name": "U16", "kind": "integer", "size": 16, "signed": false }, "underlyingType": { "name": "U16", "kind": "integer", "size": 16, "signed": false } },
+    { "kind": "alias", "qualifiedName": "FwTimeBaseStoreType", "type": { "name": "U16", "kind": "integer", "size": 16, "signed": false }, "underlyingType": { "name": "U16", "kind": "integer", "size": 16, "signed": false } },
+    { "kind": "alias", "qualifiedName": "FwTimeContextStoreType", "type": { "name": "U8", "kind": "integer", "size": 8, "signed": false }, "underlyingType": { "name": "U8", "kind": "integer", "size": 8, "signed": false } },
+    { "kind": "alias", "qualifiedName": "FwSizeStoreType", "type": { "name": "U16", "kind": "integer", "size": 16, "signed": false }, "underlyingType": { "name": "U16", "kind": "integer", "size": 16, "signed": false } },
+    { "kind": "enum", "qualifiedName": "ComCfg.Apid", "representationType": { "name": "U16", "kind": "integer", "size": 16, "signed": false },
+      "enumeratedConstants": [
+        { "name": "FW_PACKET_COMMAND", "value": 0 },
+        { "name": "FW_PACKET_TELEM", "value": 1 },
+        { "name": "FW_PACKET_LOG", "value": 2 },
+        { "name": "FW_PACKET_PACKETIZED_TLM", "value": 4 }
+      ], "default": "ComCfg.Apid.FW_PACKET_COMMAND" },
+    { "kind": "enum", "qualifiedName": "Kz.Mode", "representationType": { "name": "I8", "kind": "integer", "size": 8, "signed": true },
+      "enumeratedConstants": [ { "name": "SAFE", "value": -1 }, { "name": "NOMINAL", "value": 1 } ],
+      "default": "Kz.Mode.SAFE", "annotation": "Spacecraft mode" },
+    { "kind": "array", "qualifiedName": "Kz.Vec3", "size": 3, "elementType": { "name": "F32", "kind": "float", "size": 32 }, "default": [0.0, 0.0, 0.0] },
+    { "kind": "array", "qualifiedName": "Kz.Big", "size": 100, "elementType": { "name": "U8", "kind": "integer", "size": 8, "signed": false }, "default": [] },
+    { "kind": "struct", "qualifiedName": "Kz.Batt",
+      "members": {
+        "healthy": { "type": { "name": "bool", "kind": "bool", "size": 8 }, "index": 2 },
+        "voltage": { "type": { "name": "F32", "kind": "float", "size": 32 }, "index": 0, "annotation": "Pack voltage" },
+        "cells": { "type": { "name": "U16", "kind": "integer", "size": 16, "signed": false }, "index": 1, "size": 4 }
+      }, "default": {} }
+  ],
+  "constants": [
+    { "kind": "constant", "qualifiedName": "FW_SERIALIZE_TRUE_VALUE", "type": { "name": "U64", "kind": "integer", "size": 64, "signed": false }, "value": 255 },
+    { "kind": "constant", "qualifiedName": "FW_SERIALIZE_FALSE_VALUE", "type": { "name": "U64", "kind": "integer", "size": 64, "signed": false }, "value": 0 }
+  ],
+  "commands": [
+    { "name": "Kz.eps.SET_MODE", "commandKind": "async", "opcode": 512, "formalParams": [ { "name": "mode", "type": { "name": "Kz.Mode", "kind": "qualifiedIdentifier" }, "ref": false } ], "annotation": "Set the spacecraft mode" },
+    { "name": "Kz.eps.SEND", "commandKind": "sync", "opcode": 513, "formalParams": [
+        { "name": "label", "type": { "name": "string", "kind": "string", "size": 16 }, "ref": false },
+        { "name": "count", "type": { "name": "U8", "kind": "integer", "size": 8, "signed": false }, "ref": false } ] }
+  ],
+  "parameters": [
+    { "name": "Kz.eps.GAIN", "type": { "name": "F32", "kind": "float", "size": 32 }, "id": 768 }
+  ],
+  "events": [
+    { "name": "Kz.eps.LowBatt", "severity": "WARNING_HI", "formalParams": [ { "name": "voltage", "type": { "name": "F32", "kind": "float", "size": 32 }, "ref": false } ], "id": 256, "format": "Battery low: {f}", "annotation": "Battery below threshold" },
+    { "name": "Kz.eps.Msg", "severity": "ACTIVITY_LO", "formalParams": [
+        { "name": "code", "type": { "name": "U8", "kind": "integer", "size": 8, "signed": false }, "ref": false },
+        { "name": "text", "type": { "name": "string", "kind": "string", "size": 40 }, "ref": false },
+        { "name": "after", "type": { "name": "U8", "kind": "integer", "size": 8, "signed": false }, "ref": false } ], "id": 257, "format": "{} {} {}" }
+  ],
+  "telemetryChannels": [
+    { "name": "Kz.eps.Mode", "type": { "name": "Kz.Mode", "kind": "qualifiedIdentifier" }, "id": 1024, "telemetryUpdate": "on change" },
+    { "name": "Kz.eps.Batt", "type": { "name": "Kz.Batt", "kind": "qualifiedIdentifier" }, "id": 1025, "telemetryUpdate": "always" },
+    { "name": "Kz.eps.Label", "type": { "name": "string", "kind": "string", "size": 8 }, "id": 1026, "telemetryUpdate": "always" },
+    { "name": "Kz.eps.Temp", "type": { "name": "F64", "kind": "float", "size": 64 }, "id": 1027, "telemetryUpdate": "always", "annotation": "Board temperature",
+      "limits": { "high": { "yellow": 40.0, "orange": 50.0, "red": 60.0 }, "low": { "yellow": -10.0, "orange": -15.0, "red": -20.0 } } },
+    { "name": "Kz.eps.Count", "type": { "name": "U32", "kind": "integer", "size": 32, "signed": false }, "id": 1028, "telemetryUpdate": "always",
+      "limits": { "high": { "yellow": 100, "red": 200 } } },
+    { "name": "Kz.adcs.Rate", "type": { "name": "Kz.Vec3", "kind": "qualifiedIdentifier" }, "id": 1280, "telemetryUpdate": "always" },
+    { "name": "Kz.adcs.Dump", "type": { "name": "Kz.Big", "kind": "qualifiedIdentifier" }, "id": 1281, "telemetryUpdate": "always" },
+    { "name": "Kz.adcs.Spare", "type": { "name": "U8", "kind": "integer", "size": 8, "signed": false }, "id": 1282, "telemetryUpdate": "always" }
+  ],
+  "records": [],
+  "containers": [],
+  "telemetryPacketSets": [
+    { "name": "KzPackets", "members": [
+        { "name": "EpsHk", "id": 1, "group": 1, "members": [ "Kz.eps.Mode", "Kz.eps.Batt", "Kz.eps.Label", "Kz.eps.Temp", "Kz.eps.Count" ], "annotation": "EPS housekeeping" },
+        { "name": "AdcsHk", "id": 2, "group": 1, "members": [ "Kz.adcs.Rate", "Kz.adcs.Dump" ] }
+      ], "omitted": [ "Kz.adcs.Spare" ] }
+  ]
+}

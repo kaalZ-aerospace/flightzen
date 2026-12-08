@@ -5,7 +5,8 @@
 use flightzen_core::decode::{Anomaly, DecodedPacket, Decoder, Definition, Event};
 use flightzen_core::lint;
 use flightzen_core::{
-    bits::Raw, dict, diff, eds, explain, hex, icd, xtce, Dictionary, Endianness, TimeCode, Version,
+    bits::Raw, dict, diff, eds, explain, fprime, hex, icd, xtce, Dictionary, Endianness, TimeCode,
+    Version,
 };
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
@@ -23,7 +24,8 @@ Usage:
   flightzen lint <DICT> [--format text|json] [--deny-warnings]
   flightzen decode --dict <DICT> [INPUT|-] [--frames] [--binary]
                    [--format jsonl|csv] [--keep-idle] [--fail-on-anomaly]
-  flightzen import <ICD.csv|ICD.xlsx|XTCE.xml|EDS.xml...> [--mission <NAME>] [--version <SEMVER>]
+  flightzen import <ICD.csv|ICD.xlsx|XTCE.xml|EDS.xml...|FPRIME.json>
+                   [--mission <NAME>] [--version <SEMVER>]
                    [--define <PKG/NAME>=<VALUE>]...
                    [--endianness big|little] [--cuc <COARSE>,<FINE>]
                    [--epoch <YYYY-MM-DDThh:mm:ss TAI>] [--sheet <NAME>] [-o <OUT>]
@@ -535,13 +537,20 @@ fn cmd_import(mut a: Args) -> CliResult {
             .unwrap_or_default())
     };
     let is_xml = matches!(ext.as_str(), "xml" | "xtce");
+    let is_json = ext == "json";
     if pos.len() > 1 && !(is_xml && xml_root(path)? != "SpaceSystem") {
         return Err(usage_err("several input files are only accepted for EDS"));
     }
     if !defines.is_empty() && !is_xml {
         return Err(usage_err("--define is only used for EDS"));
     }
-    let imported = if is_xml && xml_root(path)? != "SpaceSystem" {
+    let imported = if is_json {
+        let opts = fprime::FprimeOptions {
+            name: mission,
+            version,
+        };
+        fprime::import(&read_text(path)?, opts).map_err(|e| input_err(format!("{path}: {e}")))?
+    } else if is_xml && xml_root(path)? != "SpaceSystem" {
         let texts = pos
             .iter()
             .map(|p| read_text(p))
