@@ -1,0 +1,920 @@
+//! `explain`: a bit-by-bit breakdown of packets and frames.
+//!
+//! Hex goes in; out comes a list of sections (frame header, packet primary
+//! header, PUS secondary header, application data, packet error control),
+//! each with one row per field: where it sits, its raw bits and what it
+//! means. Works without a dictionary (headers only) and with one (every
+//! parameter, calibrated, with enum states and limits).
+
+use crate::bits::Raw;
+use crate::crc::check_trailing;
+use crate::decode::{Anomaly, Decoder, Definition};
+use crate::model::*;
+use crate::spp::{PrimaryHeader, PusTcHeader, PusTmHeader, SpacePacket, PRIMARY_HEADER_LEN};
+use crate::time;
+use crate::tm::{self, FrameHeader, PacketExtractor, TmFrame, VcEvent};
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::fmt::Write as _;
+
+/// One field of the breakdown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    /// First bit, relative to the section's `base_octet` (or the section).
+    pub bit: u64,
+    pub width: u32,
+    /// The raw bits: binary for fields up to 16 bits, hex above that.
+    pub bits: String,
+    pub name: String,
+    pub value: String,
+    /// Set when something is wrong with this field (CRC mismatch, ...).
+    pub problem: Option<String>,
+}
+
+/// A group of rows (one header or data block).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Section {
+    pub title: String,
+    /// Octet offset of this section in the input, when it maps to the input
+    /// directly (packets reassembled from frames have none).
+    pub base_octet: Option<usize>,
+    pub rows: Vec<Row>,
+}
+
+/// The full breakdown.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Explanation {
+    pub sections: Vec<Section>,
+    /// Stream-level problems (truncation, unknown APIDs, sequence gaps...).
+    pub problems: Vec<String>,
+}
+
+/// How to read the input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Frames if the dictionary has a `tm_frame` layout and the input starts
+    /// with an ASM (or is a whole number of frames); packets otherwise.
+    Auto,
+    Packets,
+    Frames,
+}
+
+fn bit_string(v: u64, width: u32) -> String {
+    if width <= 16 {
+        let mut s = String::with_capacity(width as usize + width as usize / 4);
+        for i in (0..width).rev() {
+            s.push(if (v >> i) & 1 == 1 { '1' } else { '0' });
+            if i % 4 == 0 && i != 0 {
+                s.push(' ');
+            }
+        }
+        s
+    } else {
+        format!("0x{:0w$x}", v, w = width.div_ceil(4) as usize)
+    }
+}
+
+fn bytes_hex(b: &[u8]) -> String {
+    let mut s = String::from("0x");
+    for x in b.iter().take(12) {
+        let _ = write!(s, "{x:02x}");
+    }
+    if b.len() > 12 {
+        s.push('…');
+    }
+    s
+}
+
+fn row(bit: u64, width: u32, v: u64, name: &str, value: String) -> Row {
+    Row {
+        bit,
+        width,
+        bits: bit_string(v, width),
+        name: name.into(),
+        value,
+        problem: None,
+    }
+}
+
+fn raw_text(r: Raw) -> String {
+    match r {
+        Raw::Uint(u) => u.to_string(),
+        Raw::Int(i) => i.to_string(),
+        Raw::Float(f) => format!("{f:?}"),
+    }
+}
+
+fn eng_text(f: f64) -> String {
+    // Short human form; the exact value is in `decode` output.
+    let s = format!("{f:.6}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" {
+        "0".into()
+    } else {
+        s.into()
+    }
+}
+
+fn seq_flags_text(f: u8) -> &'static str {
+    match f {
+        0 => "continuation segment",
+        1 => "first segment",
+        2 => "last segment",
+        _ => "unsegmented",
+    }
+}
+
+fn anomaly_text(a: &Anomaly) -> String {
+    match a {
+        Anomaly::CrcFail { computed, received } => {
+            format!("CRC_FAIL: computed 0x{computed:04X}, packet says 0x{received:04X}")
+        }
+        Anomaly::SeqGap {
+            expected,
+            received,
+            missing,
+        } => format!("SEQ_GAP: expected count {expected}, got {received} ({missing} missing)"),
+        Anomaly::LenMismatch { expected, actual } => {
+            format!("LEN_MISMATCH: dictionary expects a {expected}-octet data field, packet has {actual}")
+        }
+        Anomaly::UnknownPacket => "UNKNOWN_PACKET: no definition for this APID".into(),
+        Anomaly::BadSecondaryHeader => {
+            "BAD_SECONDARY_HEADER: flag or length disagrees with the dictionary".into()
+        }
+        Anomaly::FieldOutOfBounds { field } => {
+            format!("FIELD_OUT_OF_BOUNDS: field #{field} lies past the end of the packet")
+        }
+        Anomaly::Malformed => "MALFORMED: truncated or invalid data".into(),
+        Anomaly::VcFrameGap {
+            vcid,
+            expected,
+            received,
+        } => format!("VC_FRAME_GAP: VC {vcid} expected frame {expected}, got {received}"),
+        Anomaly::VcDiscarded { vcid, octets } => {
+            format!("VC_DISCARDED: VC {vcid} dropped {octets} octets while resynchronising")
+        }
+    }
+}
+
+struct Ctx<'d> {
+    dict: Option<&'d Dictionary>,
+    decoder: Option<Decoder<'d>>,
+    out: Explanation,
+}
+
+impl<'d> Ctx<'d> {
+    fn new(dict: Option<&'d Dictionary>) -> Self {
+        Self {
+            dict,
+            decoder: dict.map(Decoder::new),
+            out: Explanation::default(),
+        }
+    }
+
+    fn packet(&mut self, p: &SpacePacket<'_>, base: Option<usize>, label: &str) {
+        let h = p.header;
+        let decoded = self
+            .decoder
+            .as_mut()
+            .map(|d| d.decode_packet(p, base.unwrap_or(0)));
+        let def = decoded.as_ref().and_then(|d| d.definition);
+        let def_name = def.map(|d| d.name().to_string());
+        let w0 = u16::from_be_bytes([p.raw[0], p.raw[1]]) as u64;
+        let w1 = u16::from_be_bytes([p.raw[2], p.raw[3]]) as u64;
+        let mut rows = Vec::new();
+        rows.push(row(0, 3, w0 >> 13, "version", format!("{}", h.version)));
+        rows.push(row(
+            3,
+            1,
+            h.is_telecommand as u64,
+            "type",
+            (if h.is_telecommand {
+                "TC (telecommand)"
+            } else {
+                "TM (telemetry)"
+            })
+            .into(),
+        ));
+        rows.push(row(
+            4,
+            1,
+            h.has_secondary_header as u64,
+            "secondary header flag",
+            (if h.has_secondary_header {
+                "present"
+            } else {
+                "absent"
+            })
+            .into(),
+        ));
+        let apid_meaning = match (&def_name, h.is_idle()) {
+            (_, true) => " idle packet".into(),
+            (Some(n), _) => format!(" {n}"),
+            (None, _) if self.dict.is_some() => " (not in dictionary)".into(),
+            _ => String::new(),
+        };
+        rows.push(row(
+            5,
+            11,
+            h.apid as u64,
+            "APID",
+            format!("0x{:03X} = {}{apid_meaning}", h.apid, h.apid),
+        ));
+        rows.push(row(
+            16,
+            2,
+            w1 >> 14,
+            "sequence flags",
+            seq_flags_text(h.seq_flags).into(),
+        ));
+        rows.push(row(
+            18,
+            14,
+            h.seq_count as u64,
+            if h.is_telecommand {
+                "packet name / sequence count"
+            } else {
+                "sequence count"
+            },
+            h.seq_count.to_string(),
+        ));
+        rows.push(row(
+            32,
+            16,
+            h.data_length_field as u64,
+            "packet data length",
+            format!(
+                "{} → data field is {} octets (packet {} octets)",
+                h.data_length_field,
+                h.data_length_field as usize + 1,
+                p.raw.len()
+            ),
+        ));
+        let title = match &def_name {
+            Some(n) => format!("{label}: {n} — primary header"),
+            None => format!("{label} — primary header"),
+        };
+        self.out.sections.push(Section {
+            title,
+            base_octet: base,
+            rows,
+        });
+
+        let Some(dict) = self.dict else { return };
+        let time_code = dict.mission.time_code.as_ref();
+        let (sh, crc, fields): (SecondaryHeader, bool, Vec<(&str, u32, DataType)>) = match def {
+            Some(Definition::Telemetry(pk)) => (
+                pk.secondary_header,
+                pk.crc,
+                pk.fields
+                    .iter()
+                    .map(|f| (f.name.as_str(), f.offset_bits, f.ty))
+                    .collect(),
+            ),
+            Some(Definition::Command(c)) => (
+                c.secondary_header,
+                false,
+                c.args
+                    .iter()
+                    .map(|a| (a.name.as_str(), a.offset_bits, a.ty))
+                    .collect(),
+            ),
+            None => (SecondaryHeader::None, false, Vec::new()),
+        };
+        let sh_len = sh.len(time_code);
+        let sec_base = base.map(|b| b + PRIMARY_HEADER_LEN);
+
+        // Secondary header.
+        if sh == SecondaryHeader::PusTmV2 && h.has_secondary_header {
+            if let Some(t) = PusTmHeader::parse(p.data, time_code.map_or(0, TimeCode::len)) {
+                let mut rows = Vec::from([
+                    row(
+                        0,
+                        4,
+                        t.pus_version as u64,
+                        "PUS version",
+                        format!("{}", t.pus_version),
+                    ),
+                    row(
+                        4,
+                        4,
+                        t.time_reference_status as u64,
+                        "time reference status",
+                        format!("{}", t.time_reference_status),
+                    ),
+                    row(
+                        8,
+                        8,
+                        t.service as u64,
+                        "service type",
+                        format!("{}", t.service),
+                    ),
+                    row(
+                        16,
+                        8,
+                        t.subservice as u64,
+                        "message subtype",
+                        format!("{}", t.subservice),
+                    ),
+                    row(
+                        24,
+                        16,
+                        t.message_type_counter as u64,
+                        "message type counter",
+                        format!("{}", t.message_type_counter),
+                    ),
+                    row(
+                        40,
+                        16,
+                        t.destination_id as u64,
+                        "destination id",
+                        format!("{}", t.destination_id),
+                    ),
+                ]);
+                if let Some(tc) = time_code {
+                    let w = (t.time.len() * 8) as u32;
+                    let value = match time::decode(tc, t.time) {
+                        Some(ot) => format!(
+                            "{} s after epoch → {}",
+                            eng_text(ot.since_epoch_ns as f64 / 1e9),
+                            time::format_tai(ot.tai_ns)
+                        ),
+                        None => "undecodable".into(),
+                    };
+                    rows.push(Row {
+                        bit: 56,
+                        width: w,
+                        bits: bytes_hex(t.time),
+                        name: "onboard time".into(),
+                        value,
+                        problem: None,
+                    });
+                }
+                self.out.sections.push(Section {
+                    title: "PUS-C TM secondary header".into(),
+                    base_octet: sec_base,
+                    rows,
+                });
+            }
+        } else if sh == SecondaryHeader::PusTcV2 && h.has_secondary_header {
+            if let Some(t) = PusTcHeader::parse(p.data) {
+                self.out.sections.push(Section {
+                    title: "PUS-C TC secondary header".into(),
+                    base_octet: sec_base,
+                    rows: Vec::from([
+                        row(
+                            0,
+                            4,
+                            t.pus_version as u64,
+                            "PUS version",
+                            format!("{}", t.pus_version),
+                        ),
+                        row(
+                            4,
+                            4,
+                            t.ack_flags as u64,
+                            "acknowledgement flags",
+                            format!("{:04b}", t.ack_flags),
+                        ),
+                        row(
+                            8,
+                            8,
+                            t.service as u64,
+                            "service type",
+                            format!("{}", t.service),
+                        ),
+                        row(
+                            16,
+                            8,
+                            t.subservice as u64,
+                            "message subtype",
+                            format!("{}", t.subservice),
+                        ),
+                        row(
+                            24,
+                            16,
+                            t.source_id as u64,
+                            "source id",
+                            format!("{}", t.source_id),
+                        ),
+                    ]),
+                });
+            }
+        }
+
+        // Application data.
+        let Some(decoded) = decoded else { return };
+        let user_end = if crc {
+            p.data.len().saturating_sub(2)
+        } else {
+            p.data.len()
+        };
+        let user = p.data.get(sh_len.min(user_end)..user_end).unwrap_or(&[]);
+        if !fields.is_empty() {
+            let mut rows = Vec::new();
+            let mut order: Vec<(&str, u32, DataType)> = fields.clone();
+            order.sort_by_key(|f| f.1);
+            let mut cursor: u64 = 0;
+            for (name, off, ty) in order {
+                let off = off as u64;
+                if off > cursor {
+                    let gap = (off - cursor) as u32;
+                    let v = crate::bits::read_bits(user, cursor, gap.min(64)).unwrap_or(0);
+                    rows.push(row(cursor, gap, v, "(spare)", String::new()));
+                }
+                cursor = cursor.max(off + ty.bits() as u64);
+                let Some(v) = decoded.values.iter().find(|v| v.name == name) else {
+                    rows.push(Row {
+                        bit: off,
+                        width: ty.bits(),
+                        bits: String::new(),
+                        name: name.into(),
+                        value: String::new(),
+                        problem: Some("past the end of the packet".into()),
+                    });
+                    continue;
+                };
+                let bits_v = crate::bits::read_bits(user, off, ty.bits()).unwrap_or(0);
+                let mut value = format!("{} {}", raw_text(v.raw), ty);
+                if let Some(s) = v.state {
+                    let _ = write!(value, " → {s}");
+                }
+                if let Some(e) = v.eng {
+                    // Only show the engineering value when calibration changed it.
+                    if e != v.raw.as_f64() {
+                        let _ = write!(value, " → {}", eng_text(e));
+                    }
+                    if let Some(u) = v.unit {
+                        let _ = write!(value, " {u}");
+                    }
+                }
+                let problem = match v.limit {
+                    Some(LimitState::Nominal) | None => None,
+                    Some(l) => Some(l.as_str().to_string()),
+                };
+                if let Some(l) = v.limit {
+                    let _ = write!(value, " [{}]", l.as_str());
+                }
+                rows.push(Row {
+                    bit: off,
+                    width: ty.bits(),
+                    bits: bit_string(bits_v, ty.bits()),
+                    name: name.into(),
+                    value,
+                    problem,
+                });
+            }
+            let total = user.len() as u64 * 8;
+            if total > cursor {
+                let gap = (total - cursor) as u32;
+                let v = crate::bits::read_bits(user, cursor, gap.min(64)).unwrap_or(0);
+                rows.push(row(cursor, gap, v, "(spare)", String::new()));
+            }
+            self.out.sections.push(Section {
+                title: format!("application data ({} octets)", user.len()),
+                base_octet: base.map(|b| b + PRIMARY_HEADER_LEN + sh_len),
+                rows,
+            });
+        }
+
+        if crc {
+            if let Some((computed, received)) = check_trailing(p.raw) {
+                let ok = computed == received;
+                self.out.sections.push(Section {
+                    title: "packet error control".into(),
+                    base_octet: base.map(|b| b + p.raw.len() - 2),
+                    rows: Vec::from([Row {
+                        bit: 0,
+                        width: 16,
+                        bits: format!("0x{received:04x}"),
+                        name: "CRC-16-CCITT".into(),
+                        value: if ok {
+                            "matches".into()
+                        } else {
+                            format!("computed 0x{computed:04x}")
+                        },
+                        problem: (!ok).then(|| "CRC_FAIL".into()),
+                    }]),
+                });
+            }
+        }
+        for a in &decoded.anomalies {
+            self.out
+                .problems
+                .push(format!("{label}: {}", anomaly_text(a)));
+        }
+    }
+
+    fn packets(&mut self, bytes: &[u8]) {
+        let mut n = 0;
+        for (pos, r) in crate::spp::PacketIter::new(bytes) {
+            match r {
+                Ok(p) => {
+                    self.packet(&p, Some(pos), &format!("packet {n} @ octet {pos}"));
+                    n += 1;
+                }
+                Err(e) => self.out.problems.push(format!("octet {pos}: {e}")),
+            }
+        }
+        if n == 0 && self.out.problems.is_empty() {
+            self.out.problems.push("no data".into());
+        }
+    }
+
+    fn frames(&mut self, bytes: &[u8], cfg: &TmFrameConfig) {
+        let mut ex = PacketExtractor::new();
+        let mut ev = Vec::new();
+        let mut pos = 0usize;
+        let mut index = 0usize;
+        let mut npk = 0usize;
+        while pos < bytes.len() {
+            let mut at = pos;
+            if cfg.asm {
+                match tm::find_asm(bytes, pos) {
+                    Some(a) => {
+                        if a != pos {
+                            self.out.problems.push(format!(
+                                "octet {pos}: skipped {} octets before the ASM",
+                                a - pos
+                            ));
+                        }
+                        self.out.sections.push(Section {
+                            title: format!("frame {index} — attached sync marker"),
+                            base_octet: Some(a),
+                            rows: Vec::from([row(
+                                0,
+                                32,
+                                u32::from_be_bytes(tm::ASM) as u64,
+                                "ASM",
+                                "0x1ACFFC1D (CCSDS 131.0-B)".into(),
+                            )]),
+                        });
+                        at = a + 4;
+                    }
+                    None => {
+                        self.out
+                            .problems
+                            .push(format!("octet {pos}: no attached sync marker found"));
+                        break;
+                    }
+                }
+            }
+            let frame = match TmFrame::parse(&bytes[at..], cfg) {
+                Ok(f) => f,
+                Err(e) => {
+                    self.out
+                        .problems
+                        .push(format!("frame {index} @ octet {at}: {e}"));
+                    break;
+                }
+            };
+            let h: FrameHeader = frame.header;
+            let w0 = u16::from_be_bytes([bytes[at], bytes[at + 1]]) as u64;
+            let w2 = u16::from_be_bytes([bytes[at + 4], bytes[at + 5]]) as u64;
+            let fhp = match h.first_header_pointer {
+                tm::FHP_NO_PACKET_START => "0x7FF: no packet starts in this frame".into(),
+                tm::FHP_IDLE => "0x7FE: idle data only".into(),
+                n => format!("first packet starts at data octet {n}"),
+            };
+            let scid_note = match self.dict.and_then(|d| d.mission.spacecraft_id) {
+                Some(id) if id == h.spacecraft_id => " (matches dictionary)".to_string(),
+                Some(id) => format!(" (dictionary says {id})"),
+                None => String::new(),
+            };
+            let mut rows = Vec::from([
+                row(0, 2, w0 >> 14, "version", format!("{}", h.version)),
+                row(
+                    2,
+                    10,
+                    h.spacecraft_id as u64,
+                    "spacecraft id",
+                    format!("0x{:03X} = {}{scid_note}", h.spacecraft_id, h.spacecraft_id),
+                ),
+                row(
+                    12,
+                    3,
+                    h.vcid as u64,
+                    "virtual channel",
+                    format!("{}", h.vcid),
+                ),
+                row(
+                    15,
+                    1,
+                    h.ocf_flag as u64,
+                    "OCF flag",
+                    (if h.ocf_flag { "OCF present" } else { "no OCF" }).into(),
+                ),
+                row(
+                    16,
+                    8,
+                    h.mc_frame_count as u64,
+                    "master channel frame count",
+                    format!("{}", h.mc_frame_count),
+                ),
+                row(
+                    24,
+                    8,
+                    h.vc_frame_count as u64,
+                    "virtual channel frame count",
+                    format!("{}", h.vc_frame_count),
+                ),
+                row(
+                    32,
+                    1,
+                    w2 >> 15,
+                    "secondary header flag",
+                    format!("{}", h.secondary_header_flag as u8),
+                ),
+                row(
+                    33,
+                    1,
+                    (w2 >> 14) & 1,
+                    "sync flag",
+                    format!("{}", h.sync_flag as u8),
+                ),
+                row(
+                    34,
+                    1,
+                    (w2 >> 13) & 1,
+                    "packet order flag",
+                    format!("{}", h.packet_order_flag as u8),
+                ),
+                row(
+                    35,
+                    2,
+                    h.segment_length_id as u64,
+                    "segment length id",
+                    format!("{}", h.segment_length_id),
+                ),
+                row(
+                    37,
+                    11,
+                    h.first_header_pointer as u64,
+                    "first header pointer",
+                    fhp,
+                ),
+            ]);
+            let data_bits = (frame.data.len() * 8) as u32;
+            let data_start =
+                (cfg.length as usize - tm::trailer_len(cfg) - frame.data.len()) as u64 * 8;
+            rows.push(Row {
+                bit: data_start,
+                width: data_bits,
+                bits: bytes_hex(frame.data),
+                name: "data field".into(),
+                value: format!("{} octets", frame.data.len()),
+                problem: None,
+            });
+            let mut tbit = data_start + data_bits as u64;
+            if let Some(ocf) = frame.ocf {
+                rows.push(row(
+                    tbit,
+                    32,
+                    ocf as u64,
+                    "operational control field",
+                    format!("0x{ocf:08X}"),
+                ));
+                tbit += 32;
+            }
+            if let Some((computed, received)) = frame.fecf {
+                let ok = computed == received;
+                rows.push(Row {
+                    bit: tbit,
+                    width: 16,
+                    bits: format!("0x{received:04x}"),
+                    name: "frame error control (CRC-16)".into(),
+                    value: if ok {
+                        "matches".into()
+                    } else {
+                        format!("computed 0x{computed:04x}")
+                    },
+                    problem: (!ok).then(|| "CRC_FAIL".into()),
+                });
+            }
+            self.out.sections.push(Section {
+                title: format!("frame {index} — TM transfer frame ({} octets)", cfg.length),
+                base_octet: Some(at),
+                rows,
+            });
+            if frame.crc_ok() {
+                ex.push(&frame, &mut ev);
+                for e in ev.drain(..) {
+                    match e {
+                        VcEvent::Packet(b) => {
+                            if let Ok((p, _)) = SpacePacket::parse(&b) {
+                                if p.header.is_idle() {
+                                    continue;
+                                }
+                                let label = format!(
+                                    "packet {npk} (completed in frame {index}, VC {})",
+                                    h.vcid
+                                );
+                                self.packet(&p, None, &label);
+                                npk += 1;
+                            }
+                        }
+                        VcEvent::FrameGap { .. } | VcEvent::Discarded { .. } => {
+                            let a = match e {
+                                VcEvent::FrameGap {
+                                    vcid,
+                                    expected,
+                                    received,
+                                } => Anomaly::VcFrameGap {
+                                    vcid,
+                                    expected,
+                                    received,
+                                },
+                                VcEvent::Discarded { vcid, octets } => {
+                                    Anomaly::VcDiscarded { vcid, octets }
+                                }
+                                VcEvent::Packet(_) => unreachable!(),
+                            };
+                            self.out
+                                .problems
+                                .push(format!("frame {index}: {}", anomaly_text(&a)));
+                        }
+                    }
+                }
+            } else {
+                self.out.problems.push(format!(
+                    "frame {index}: CRC_FAIL, not used for packet extraction"
+                ));
+            }
+            index += 1;
+            pos = at + cfg.length as usize;
+        }
+    }
+}
+
+/// Explains `bytes` (already de-hexed). Pass a dictionary to name packets and
+/// break down their parameters.
+pub fn explain(bytes: &[u8], dict: Option<&Dictionary>, mode: Mode) -> Explanation {
+    let mut cx = Ctx::new(dict);
+    let frame_cfg = dict.and_then(|d| d.mission.tm_frame);
+    let frames = match (mode, frame_cfg) {
+        (Mode::Packets, _) | (Mode::Auto, None) => None,
+        (Mode::Frames, Some(cfg)) => Some(cfg),
+        (Mode::Frames, None) => {
+            cx.out
+                .problems
+                .push("frames need [mission].tm_frame in the dictionary".into());
+            return cx.out;
+        }
+        (Mode::Auto, Some(cfg)) => {
+            let unit = cfg.length as usize + if cfg.asm { 4 } else { 0 };
+            let looks_framed = if cfg.asm {
+                bytes.starts_with(&tm::ASM)
+            } else {
+                !bytes.is_empty()
+                    && bytes.len().is_multiple_of(unit)
+                    && PrimaryHeader::parse(bytes).is_err()
+            };
+            looks_framed.then_some(cfg)
+        }
+    };
+    match frames {
+        Some(cfg) => cx.frames(bytes, &cfg),
+        None => cx.packets(bytes),
+    }
+    cx.out
+}
+
+impl Explanation {
+    /// Plain-text rendering, one table per section.
+    pub fn to_text(&self) -> String {
+        let mut s = String::new();
+        for sec in &self.sections {
+            let _ = writeln!(s, "{}", sec.title);
+            let base = sec.base_octet.map(|b| b as u64 * 8);
+            for r in &sec.rows {
+                let start = r.bit + base.unwrap_or(0);
+                let range = if r.width <= 1 {
+                    format!("{start}")
+                } else {
+                    format!("{start}-{}", start + r.width as u64 - 1)
+                };
+                let _ = write!(
+                    s,
+                    "  {range:>11}  {:<20}  {:<28}  {}",
+                    r.bits, r.name, r.value
+                );
+                if let Some(p) = &r.problem {
+                    let _ = write!(s, "  ⚠ {p}");
+                }
+                s.push('\n');
+            }
+            s.push('\n');
+        }
+        if !self.problems.is_empty() {
+            let _ = writeln!(s, "problems");
+            for p in &self.problems {
+                let _ = writeln!(s, "  ⚠ {p}");
+            }
+        }
+        while s.ends_with("\n\n") {
+            s.pop();
+        }
+        s
+    }
+
+    /// JSON rendering (used by the WASM playground). Bit offsets in `rows`
+    /// are absolute in the input when `base_octet` is set.
+    pub fn to_json(&self) -> String {
+        let mut s = String::from("{\"sections\":[");
+        for (i, sec) in self.sections.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str("{\"title\":");
+            json_str(&mut s, &sec.title);
+            match sec.base_octet {
+                Some(b) => {
+                    let _ = write!(s, ",\"base_octet\":{b}");
+                }
+                None => s.push_str(",\"base_octet\":null"),
+            }
+            s.push_str(",\"rows\":[");
+            for (j, r) in sec.rows.iter().enumerate() {
+                if j > 0 {
+                    s.push(',');
+                }
+                let _ = write!(s, "{{\"bit\":{},\"width\":{},\"bits\":", r.bit, r.width);
+                json_str(&mut s, &r.bits);
+                s.push_str(",\"name\":");
+                json_str(&mut s, &r.name);
+                s.push_str(",\"value\":");
+                json_str(&mut s, &r.value);
+                s.push_str(",\"problem\":");
+                match &r.problem {
+                    Some(p) => json_str(&mut s, p),
+                    None => s.push_str("null"),
+                }
+                s.push('}');
+            }
+            s.push_str("]}");
+        }
+        s.push_str("],\"problems\":[");
+        for (i, p) in self.problems.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            json_str(&mut s, p);
+        }
+        s.push_str("]}");
+        s
+    }
+}
+
+fn json_str(out: &mut String, v: &str) {
+    out.push('"');
+    for c in v.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_only_without_dictionary() {
+        let b = [0x08, 0x64, 0xC0, 0x05, 0x00, 0x01, 0xAB, 0xCD];
+        let e = explain(&b, None, Mode::Auto);
+        assert_eq!(e.sections.len(), 1);
+        let apid = &e.sections[0].rows[3];
+        assert_eq!(apid.name, "APID");
+        assert_eq!(apid.bits, "000 0110 0100");
+        assert_eq!(apid.value, "0x064 = 100");
+        assert!(e.problems.is_empty());
+        let t = e.to_text();
+        assert!(t.contains("APID"), "{t}");
+    }
+
+    #[test]
+    fn truncated_input_is_a_problem() {
+        let e = explain(&[0x08, 0x64, 0xC0], None, Mode::Packets);
+        assert_eq!(e.problems.len(), 1);
+        assert!(e
+            .to_json()
+            .starts_with("{\"sections\":[],\"problems\":[\"octet 0:"));
+    }
+
+    #[test]
+    fn bit_strings() {
+        assert_eq!(bit_string(0b101, 3), "101");
+        assert_eq!(bit_string(0x1c2a, 16), "0001 1100 0010 1010");
+        assert_eq!(bit_string(0x12345, 20), "0x12345");
+    }
+}
