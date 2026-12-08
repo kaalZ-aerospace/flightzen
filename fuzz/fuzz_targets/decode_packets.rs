@@ -15,4 +15,6 @@ fuzz_target!(|data: &[u8]| {
     let mut dec = Decoder::new(kz());
     dec.keep_idle = true;
     let _ = dec.decode_packets(data);
+    let _ = flightzen_core::explain::explain(data, Some(kz()), flightzen_core::explain::Mode::Auto)
+        .to_text();
 });

@@ -3,6 +3,7 @@
 use flightzen_core::bits::{self, Raw};
 use flightzen_core::crc::crc16_ccitt;
 use flightzen_core::decode::{Decoder, Event};
+use flightzen_core::explain::{explain, Mode};
 use flightzen_core::model::*;
 use flightzen_core::spp::{PacketIter, PrimaryHeader, SpacePacket};
 use flightzen_core::tm::{FrameHeader, PacketExtractor, TmFrame, VcEvent};
@@ -208,6 +209,10 @@ proptest! {
         let _ = Decoder::new(d).decode_packets(&bytes);
         let cfg = d.mission.tm_frame.unwrap();
         let _ = Decoder::new(d).decode_frames(&bytes, &cfg);
+        for mode in [Mode::Auto, Mode::Packets, Mode::Frames] {
+            let _ = explain(&bytes, Some(d), mode).to_text();
+            let _ = explain(&bytes, None, mode).to_json();
+        }
         for len in [7u16, 8, 13, 64] {
             for (ocf, fecf, asm) in [(false, false, false), (true, true, true), (false, true, false)] {
                 let cfg = TmFrameConfig { length: len, ocf, fecf, asm };
@@ -235,6 +240,8 @@ proptest! {
                 Decoder::new(d).decode_packets(&b)
             };
             for e in ev { if let Event::Packet(p) = e { let _ = p.values.len(); } }
+            let mode = if frames { Mode::Frames } else { Mode::Packets };
+            let _ = explain(&b, Some(d), mode).to_text();
         }
     }
 
