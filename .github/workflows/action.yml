@@ -1,0 +1,56 @@
+name: Action self-test
+
+# Runs the FlightZen GitHub Action (action.yml) from this checkout: once on
+# valid dictionaries (must pass) and once on a commit that moves a field
+# without a version bump (must fail). The second job's error annotations are
+# expected.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  passes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - id: fz
+        uses: ./
+        with:
+          dictionaries: |
+            fixtures/kz-sim-1.flightzen
+            fixtures/diff/*.flightzen
+      - name: Expect pass
+        env:
+          RESULT: ${{ steps.fz.outputs.result }}
+        run: test "$RESULT" = pass
+
+  blocks-breaking-change:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Commit a breaking change
+        run: |
+          cp fixtures/diff/kz-sim-1-moved-field.flightzen fixtures/kz-sim-1.flightzen
+          git -c user.name=ci -c user.email=ci@example.invalid commit -qam "move a field"
+      - id: fz
+        uses: ./
+        continue-on-error: true
+        with:
+          dictionaries: fixtures/kz-sim-1.flightzen
+          base-ref: HEAD~1
+      - name: Expect failure
+        env:
+          OUTCOME: ${{ steps.fz.outcome }}
+          RESULT: ${{ steps.fz.outputs.result }}
+        run: test "$OUTCOME" = failure && test "$RESULT" = fail

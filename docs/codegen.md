@@ -67,4 +67,5 @@ Reading the output back with `flightzen import` gives the same dictionary: secon
 ## Related
 
 - [Dictionary format](dictionary-format.md)
+- [Using FlightZen in CI](ci.md)
 - [Importing existing definitions](importing.md)

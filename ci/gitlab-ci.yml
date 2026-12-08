@@ -1,0 +1,79 @@
+# FlightZen for GitLab CI: lint .flightzen dictionaries and block breaking
+# changes in merge requests. Findings appear in the merge request's Code
+# Quality widget.
+#
+#   include:
+#     - remote: https://raw.githubusercontent.com/kaalZ-aerospace/flightzen/main/ci/gitlab-ci.yml
+#
+#   flightzen:
+#     extends: .flightzen
+#     variables:
+#       FLIGHTZEN_DICTIONARIES: "dict/*.flightzen"
+#
+# Variables: FLIGHTZEN_DICTIONARIES (paths or globs, space separated),
+# FLIGHTZEN_LINT_ARGS (e.g. --deny-warnings), FLIGHTZEN_DIFF_ARGS (e.g.
+# --allow-breaking), FLIGHTZEN_INSTALL_ARGS (cargo install source, e.g.
+# "--git https://github.com/kaalZ-aerospace/flightzen --tag v0.2.0").
+
+.flightzen:
+  image: rust:1
+  stage: test
+  variables:
+    FLIGHTZEN_DICTIONARIES: "**/*.flightzen"
+    FLIGHTZEN_LINT_ARGS: ""
+    FLIGHTZEN_DIFF_ARGS: ""
+    FLIGHTZEN_INSTALL_ARGS: "--git https://github.com/kaalZ-aerospace/flightzen --branch main"
+    GIT_DEPTH: "0"
+  cache:
+    key: flightzen-bin
+    paths:
+      - .flightzen-bin/
+  script:
+    - |
+      set -o pipefail
+      shopt -s nullglob
+      shopt -s globstar 2>/dev/null || true
+      if [ ! -x .flightzen-bin/bin/flightzen ]; then
+        cargo install --locked --quiet --root .flightzen-bin $FLIGHTZEN_INSTALL_ARGS flightzen
+      fi
+      export PATH="$PWD/.flightzen-bin/bin:$PATH"
+      files=($FLIGHTZEN_DICTIONARIES)
+      files=("${files[@]#./}")
+      files=("${files[@]##.flightzen-bin/*}")
+      if [ ${#files[@]} -eq 0 ] || [ -z "${files[*]}" ]; then
+        echo "no dictionaries match: $FLIGHTZEN_DICTIONARIES"; exit 1
+      fi
+      fail=0
+      reports=()
+      flightzen lint "${files[@]}" $FLIGHTZEN_LINT_ARGS || fail=1
+      flightzen lint "${files[@]}" $FLIGHTZEN_LINT_ARGS --format gitlab > fz-lint.json || true
+      reports+=(fz-lint.json)
+      base="${CI_MERGE_REQUEST_DIFF_BASE_SHA:-}"
+      if [ -n "$base" ]; then
+        for f in "${files[@]}"; do
+          old="$(mktemp)"
+          if git show "$base:./$f" > "$old" 2>/dev/null; then
+            echo "--- diff $f against ${base:0:12}"
+            flightzen diff "$old" "$f" $FLIGHTZEN_DIFF_ARGS || fail=1
+            n=${#reports[@]}
+            flightzen diff "$old" "$f" $FLIGHTZEN_DIFF_ARGS --format gitlab > "fz-diff-$n.json" || true
+            reports+=("fz-diff-$n.json")
+          else
+            echo "--- $f: new dictionary, nothing to compare"
+          fi
+          rm -f "$old"
+        done
+      fi
+      # Merge the JSON arrays into one Code Quality report.
+      body=""
+      for r in "${reports[@]}"; do
+        inner="$(sed -e 's/^\[//' -e 's/\]$//' "$r" | tr -d '\n')"
+        [ -n "$inner" ] && body="${body:+$body,}$inner"
+      done
+      echo "[$body]" > gl-code-quality-report.json
+      rm -f "${reports[@]}"
+      exit $fail
+  artifacts:
+    when: always
+    reports:
+      codequality: gl-code-quality-report.json

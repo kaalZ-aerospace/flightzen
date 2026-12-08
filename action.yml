@@ -1,0 +1,70 @@
+name: FlightZen
+description: Lint spacecraft packet dictionaries and block breaking changes in pull requests.
+author: kaalZ aerospace
+branding:
+  icon: check-circle
+  color: blue
+
+inputs:
+  dictionaries:
+    description: >-
+      .flightzen files to check: paths or globs, separated by spaces or new
+      lines (globs support **).
+    required: true
+  diff:
+    description: Compare each dictionary with its version at base-ref and fail on breaking or under-versioned changes.
+    default: "true"
+  base-ref:
+    description: >-
+      Git revision to compare against. Default: the pull request base, or the
+      previous commit on push. Diff is skipped when there is none.
+    default: ""
+  allow-breaking:
+    description: Accept breaking changes when the dictionary version has a major bump.
+    default: "false"
+  version-check:
+    description: Fail when the dictionary version bump is too small for the changes.
+    default: "true"
+  deny-warnings:
+    description: Fail on lint warnings, not only errors.
+    default: "false"
+
+outputs:
+  result:
+    description: "`pass` or `fail`."
+    value: ${{ steps.check.outputs.result }}
+
+runs:
+  using: composite
+  steps:
+    - name: Restore flightzen
+      id: cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/flightzen-action
+        key: flightzen-action-${{ runner.os }}-${{ runner.arch }}-${{ github.action_ref || github.sha }}
+
+    - name: Build flightzen
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        ROOT: ${{ runner.temp }}/flightzen-action
+      run: |
+        if ! command -v cargo >/dev/null; then
+          echo "::error title=FlightZen::cargo not found; add dtolnay/rust-toolchain@stable before this action"
+          exit 1
+        fi
+        cargo install --locked --quiet --path "$GITHUB_ACTION_PATH/crates/flightzen" --root "$ROOT"
+
+    - name: Check dictionaries
+      id: check
+      shell: bash
+      env:
+        FZ_BIN: ${{ runner.temp }}/flightzen-action/bin
+        FZ_DICTIONARIES: ${{ inputs.dictionaries }}
+        FZ_DIFF: ${{ inputs.diff }}
+        FZ_BASE_REF: ${{ inputs.base-ref || github.event.pull_request.base.sha || github.event.before }}
+        FZ_ALLOW_BREAKING: ${{ inputs.allow-breaking }}
+        FZ_VERSION_CHECK: ${{ inputs.version-check }}
+        FZ_DENY_WARNINGS: ${{ inputs.deny-warnings }}
+      run: bash "$GITHUB_ACTION_PATH/ci/github-action.sh"

@@ -64,4 +64,5 @@ Pass every file the data sheets refer to, including the mission's `DesignParamet
 ## Related
 
 - [Dictionary format](dictionary-format.md)
+- [Using FlightZen in CI](ci.md)
 - [Generating code](codegen.md)

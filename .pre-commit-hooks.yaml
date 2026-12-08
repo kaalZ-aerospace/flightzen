@@ -1,0 +1,31 @@
+# pre-commit hooks (https://pre-commit.com). In .pre-commit-config.yaml:
+#
+#   - repo: https://github.com/kaalZ-aerospace/flightzen
+#     rev: v0.2.0
+#     hooks:
+#       - id: flightzen-lint
+#       - id: flightzen-fmt
+#
+# The first run builds flightzen from this repository with cargo, so Rust
+# (https://rustup.rs) must be installed.
+
+- id: flightzen-lint
+  name: flightzen lint
+  description: Lint .flightzen dictionaries (overlaps, APID collisions, units, calibrations, limits).
+  entry: ci/pre-commit.sh lint
+  language: script
+  files: \.flightzen$
+
+- id: flightzen-fmt
+  name: flightzen fmt
+  description: Check that .flightzen dictionaries are in canonical form.
+  entry: ci/pre-commit.sh fmt --check
+  language: script
+  files: \.flightzen$
+
+- id: flightzen-fmt-fix
+  name: flightzen fmt (rewrite)
+  description: Rewrite .flightzen dictionaries in canonical form.
+  entry: ci/pre-commit.sh fmt --write
+  language: script
+  files: \.flightzen$
