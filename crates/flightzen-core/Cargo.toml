@@ -7,6 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+readme = "README.md"
 keywords = ["ccsds", "spacecraft", "telemetry", "no_std", "dictionary"]
 categories = ["aerospace", "no-std", "parser-implementations", "encoding"]
 

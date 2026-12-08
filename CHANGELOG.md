@@ -2,7 +2,7 @@
 
 All notable changes to FlightZen. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/).
 
-## [0.1.0] - unreleased (draft release notes)
+## [0.1.0] - 2026-12-16
 
 First public release: **spacecraft packet dictionaries as code.** Keep your telemetry and telecommand definitions in a `.flightzen` file, lint and diff them in CI, and decode or explain CCSDS packets against them.
 

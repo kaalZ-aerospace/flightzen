@@ -14,7 +14,7 @@ Calm before flight: catch dictionary errors on the ground, so nothing surprises 
 
 FlightZen treats your telemetry and telecommand definitions like source code. Keep them in a `.flightzen` file, lint them in CI, and decode CCSDS packets and frames against them.
 
-> Status: pre-release (v0.1 in development). Interfaces may change before v0.1.
+> Status: v0.1.0, first public release. Interfaces may change before 1.0; breaking changes are listed in the [changelog](CHANGELOG.md).
 
 ## What it does
 
