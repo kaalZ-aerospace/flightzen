@@ -135,16 +135,25 @@ pub struct Decoder<'d> {
     pub keep_idle: bool,
 }
 
-fn find_packet<'d>(dict: &'d Dictionary, apid: u16, pus: Option<PusInfo>) -> Option<&'d Packet> {
+/// Picks the definition for an APID: an exact PUS service/subservice match
+/// wins over a definition that declares neither.
+fn select<'d, T>(
+    items: impl Iterator<Item = (&'d T, u16, Option<u8>, Option<u8>)>,
+    apid: u16,
+    pus: Option<PusInfo>,
+) -> Option<&'d T> {
     let mut fallback = None;
-    for p in dict.packets.iter().filter(|p| p.apid == apid) {
-        match (p.service, p.subservice, pus) {
-            (None, None, _) => fallback = fallback.or(Some(p)),
-            (s, ss, Some(info)) => {
-                if s.is_none_or(|s| s == info.service) && ss.is_none_or(|ss| ss == info.subservice)
-                {
-                    return Some(p);
-                }
+    for (item, a, s, ss) in items {
+        if a != apid {
+            continue;
+        }
+        match (s, ss, pus) {
+            (None, None, _) => fallback = fallback.or(Some(item)),
+            (s, ss, Some(info))
+                if s.is_none_or(|s| s == info.service)
+                    && ss.is_none_or(|ss| ss == info.subservice) =>
+            {
+                return Some(item)
             }
             _ => {}
         }
@@ -152,21 +161,20 @@ fn find_packet<'d>(dict: &'d Dictionary, apid: u16, pus: Option<PusInfo>) -> Opt
     fallback
 }
 
-fn find_command<'d>(dict: &'d Dictionary, apid: u16, pus: Option<PusInfo>) -> Option<&'d Command> {
-    let mut fallback = None;
-    for c in dict.commands.iter().filter(|c| c.apid == apid) {
-        match (c.service, c.subservice, pus) {
-            (None, None, _) => fallback = fallback.or(Some(c)),
-            (s, ss, Some(info)) => {
-                if s.is_none_or(|s| s == info.service) && ss.is_none_or(|ss| ss == info.subservice)
-                {
-                    return Some(c);
-                }
-            }
-            _ => {}
-        }
-    }
-    fallback
+fn find_packet(dict: &Dictionary, apid: u16, pus: Option<PusInfo>) -> Option<&Packet> {
+    let it = dict
+        .packets
+        .iter()
+        .map(|p| (p, p.apid, p.service, p.subservice));
+    select(it, apid, pus)
+}
+
+fn find_command(dict: &Dictionary, apid: u16, pus: Option<PusInfo>) -> Option<&Command> {
+    let it = dict
+        .commands
+        .iter()
+        .map(|c| (c, c.apid, c.service, c.subservice));
+    select(it, apid, pus)
 }
 
 /// Reads one field/argument and applies calibration, enum and limits.
