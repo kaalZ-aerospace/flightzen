@@ -1,5 +1,7 @@
 # FlightZen
 
+[![CI](https://github.com/kaalZ-aerospace/flightzen/actions/workflows/ci.yml/badge.svg)](https://github.com/kaalZ-aerospace/flightzen/actions/workflows/ci.yml)
+
 **FlightZen: spacecraft packet dictionaries as code.**
 
 Calm before flight: catch dictionary errors on the ground, so nothing surprises you in orbit.
@@ -89,7 +91,7 @@ The full format is documented in [docs/dictionary-format.md](docs/dictionary-for
 
 ## Contributing
 
-Issues and pull requests are welcome. FlightZen covers the *grammar* of spacecraft packets (parse, lint, diff, generate, explain). Replay, verdict and storage features are out of scope for this repository. Please do not attach real ICDs or captures that you are not allowed to share; use synthetic data.
+FlightZen lives at [github.com/kaalZ-aerospace/flightzen](https://github.com/kaalZ-aerospace/flightzen). Issues and pull requests are welcome. FlightZen covers the *grammar* of spacecraft packets (parse, lint, diff, generate, explain). Replay, verdict and storage features are out of scope for this repository. Please do not attach real ICDs or captures that you are not allowed to share; use synthetic data.
 
 ## License
 

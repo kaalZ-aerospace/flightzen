@@ -9,7 +9,7 @@ edition = "2021"
 rust-version = "1.89"
 license = "Apache-2.0"
 authors = ["People of Product"]
-repository = "https://github.com/peopleofproduct/flightzen"
+repository = "https://github.com/kaalZ-aerospace/flightzen"
 
 
 [workspace.lints.rust]

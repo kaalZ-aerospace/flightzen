@@ -29,7 +29,7 @@ Pull requests that add replay or verdict logic are declined.
 - Lint codes are `FZ0xx`, stable once released; add new codes, never reuse old ones. List them in `lint::RULES`.
 - Anomaly codes (`CRC_FAIL`, `SEQ_GAP`, `LEN_MISMATCH`, ...) are stable strings.
 - Product name in prose is **FlightZen** (capital F, capital Z). Crate, binary and repo are `flightzen`.
-- Copyright holder is "People of Product".
+- GitHub home is `kaalZ-aerospace/flightzen`. Copyright holder stays "People of Product", which owns the IP.
 
 ## Before committing
 
