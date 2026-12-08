@@ -1,6 +1,6 @@
 # FlightZen brand assets
 
-The FlightZen mark is a minimal **trident**: a long Signal Orange blade with two shorter blades above and below, then "FlightZen" in JetBrains Mono. It is the open-source member of the kaalZ aerospace family.
+The FlightZen mark is a minimal **trident**: a long Signal Orange blade with two shorter blades above and below, then "FlightZen" in JetBrains Mono with the Z in Signal Orange. It is the open-source member of the kaalZ aerospace family.
 
 | File | Use |
 | :--- | :--- |
@@ -19,7 +19,7 @@ The FlightZen mark is a minimal **trident**: a long Signal Orange blade with two
 
 | Name | Hex |
 | :--- | :--- |
-| Signal Orange (main blade only) | `#FF4D1A` |
+| Signal Orange (main blade and the Z) | `#FF4D1A` |
 | Black / Graphite | `#000000` / `#111316` |
 | Steel Grey | `#8A8F98` |
 | White / Ink | `#FFFFFF` / `#0A0A0B` |
@@ -27,5 +27,5 @@ The FlightZen mark is a minimal **trident**: a long Signal Orange blade with two
 ## Using the name and logo
 
 - Write the name as **FlightZen** in prose and `flightzen` for the CLI and crates.
-- Do not recolour, stretch or rearrange the trident, and do not use the logo to suggest endorsement.
+- Do not recolour, stretch or rearrange the trident or the orange Z, and do not use the logo to suggest endorsement.
 - The Apache-2.0 licence covers the code. It does not grant rights to the FlightZen name or logo (Apache-2.0, section 6). Referring to the project by name is fine.
