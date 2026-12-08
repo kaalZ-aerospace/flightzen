@@ -2,3 +2,8 @@ FlightZen
 Copyright 2026 People of Product
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product includes test data from NASA core Flight Executive (cFE),
+Copyright (c) 2023 United States Government as represented by the
+Administrator of the National Aeronautics and Space Administration,
+licensed under the Apache License, Version 2.0 (fixtures/eds/cfe/).

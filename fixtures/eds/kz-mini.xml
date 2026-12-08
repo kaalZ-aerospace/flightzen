@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Small synthetic EDS for FlightZen edge-case tests. Not a real spacecraft. -->
+<PackageFile xmlns="http://www.ccsds.org/schema/sois/seds">
+  <Package name="KZ_MINI">
+    <Define name="NUM_CELLS" value="2 * 2"/>
+    <Define name="HK_TOPIC" value="0x40 + 2"/>
+    <DataTypeSet>
+      <IntegerDataType name="u8"><IntegerDataEncoding sizeInBits="8" encoding="unsigned"/></IntegerDataType>
+      <IntegerDataType name="i16le"><IntegerDataEncoding sizeInBits="16" encoding="twosComplement" byteOrder="littleEndian"/></IntegerDataType>
+      <AliasDataType name="CellMillivolts" type="i16le"/>
+      <FloatDataType name="f64"><FloatDataEncoding sizeInBits="64" encodingAndPrecision="IEEE754_2008_double"/></FloatDataType>
+      <EnumeratedDataType name="Mode">
+        <IntegerDataEncoding sizeInBits="3" encoding="unsigned"/>
+        <EnumerationList><Enumeration value="0" label="SAFE"/><Enumeration value="1" label="NOMINAL"/></EnumerationList>
+      </EnumeratedDataType>
+      <BooleanDataType name="Flag"><BooleanDataEncoding sizeInBits="1"/></BooleanDataType>
+      <ArrayDataType name="Cells" dataTypeRef="CellMillivolts">
+        <DimensionList><Dimension size="${KZ_MINI/NUM_CELLS}"/></DimensionList>
+      </ArrayDataType>
+      <ContainerDataType name="Status">
+        <EntryList>
+          <Entry name="Mode" type="Mode"/>
+          <Entry name="Heater" type="Flag"/>
+          <PaddingEntry sizeInBits="4"/>
+        </EntryList>
+      </ContainerDataType>
+      <ContainerDataType name="Hk_Payload">
+        <EntryList>
+          <Entry name="Status" type="Status"/>
+          <Entry name="Cells" type="Cells"/>
+          <Entry name="Temp" type="f64" shortDescription="Board temperature"/>
+          <Entry name="Count" type="u8"/>
+        </EntryList>
+      </ContainerDataType>
+      <ContainerDataType name="HkTlm" baseType="CFE_HDR/TelemetryHeader">
+        <EntryList><Entry name="Payload" type="Hk_Payload"/></EntryList>
+      </ContainerDataType>
+    </DataTypeSet>
+    <ComponentSet>
+      <Component name="Application">
+        <RequiredInterfaceSet>
+          <Interface name="HK_TLM" type="CFE_SB/Telemetry">
+            <GenericTypeMapSet><GenericTypeMap name="TelemetryDataType" type="HkTlm"/></GenericTypeMapSet>
+          </Interface>
+          <Interface name="CMD" type="CFE_SB/Telecommand"/>
+        </RequiredInterfaceSet>
+        <Implementation>
+          <VariableSet><Variable type="u8" readOnly="true" name="HkTopicId" initialValue="${KZ_MINI/HK_TOPIC}"/></VariableSet>
+          <ParameterMapSet><ParameterMap interface="HK_TLM" parameter="TopicId" variableRef="HkTopicId"/></ParameterMapSet>
+        </Implementation>
+      </Component>
+    </ComponentSet>
+  </Package>
+</PackageFile>

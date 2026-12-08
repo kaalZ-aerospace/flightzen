@@ -43,3 +43,10 @@ path = "fuzz_targets/import_xtce.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "import_eds"
+path = "fuzz_targets/import_eds.rs"
+test = false
+doc = false
+bench = false

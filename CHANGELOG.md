@@ -7,7 +7,9 @@ All notable changes to FlightZen. The format follows [Keep a Changelog](https://
 ### Added
 
 - **XTCE 1.2 import**: `flightzen import mission.xml` reads an XTCE `SpaceSystem` (nested systems, sequence-container inheritance with APID restrictions, meta-commands with argument assignments, integer/float/enumerated/boolean types, polynomial and linear-spline calibrators, units, static alarm ranges, valid ranges, little-endian encodings). Everything outside the v0 model (strings, arrays, aggregates, dynamic sizes, include conditions, context alarms, service restrictions) is reported as a note, never guessed. `--mission` and `--version` are optional for XTCE.
-- `flightzen_core::xml`: a small strict XML reader (no DTD or entity expansion, depth-limited), and a fuzz target for the importer.
+- **cFS EDS import**: `flightzen import cfe_es.xml base_types.xml config.xml ...` reads CCSDS SOIS Electronic Data Sheets as used by NASA cFS (`PackageFile`, `DataSheet` and `DesignParameters` roots across several files, `${PKG/NAME}` defines with integer arithmetic, container inheritance, integer/enumerated/boolean/float types, aliases, fixed arrays up to 64 cells, little-endian encodings, padding). Telemetry interfaces become packets with the topic ID as the APID and the cFE telemetry header (`Seconds`, `Subseconds`) as fields; telecommands are skipped with a note. `--define PKG/NAME=VALUE` (repeatable) supplies or overrides mission defines. Tested against NASA cFE's own data sheets (Apache-2.0, see `fixtures/eds/README.md`).
+- `secondary_header = "custom"`: an additive model value for mission-specific secondary headers. The header flag is expected, and the header octets are described by the packet's own fields. EDS imports always use it; XTCE imports use it when the base containers reach past the primary header, so imported KZ-SIM-1 and cFE packets decode with no `BAD_SECONDARY_HEADER` anomaly.
+- `flightzen_core::xml`: a small strict XML reader (no DTD or entity expansion, depth-limited), and fuzz targets for both importers.
 
 ## [0.1.0] - 2026-12-16
 

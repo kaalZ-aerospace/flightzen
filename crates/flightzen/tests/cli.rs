@@ -234,6 +234,43 @@ fn import_xtce_then_lint() {
 }
 
 #[test]
+fn import_eds_with_defines() {
+    let dir = std::env::temp_dir().join(format!("fz-eds-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("es.flightzen");
+    let cfe = |f: &str| format!("fixtures/eds/cfe/{f}");
+    let files: Vec<String> = [
+        "cfe_es.xml",
+        "cfe_time.xml",
+        "base_types.xml",
+        "cfe_resourceid.xml",
+        "config.xml",
+    ]
+    .iter()
+    .map(|f| cfe(f))
+    .collect();
+    // Without cfe-topicids.xml, a --define supplies the one topic ID needed.
+    let mut args: Vec<&str> = vec!["import"];
+    args.extend(files.iter().map(String::as_str));
+    args.extend([
+        "--define",
+        "CFE_MISSION/ES_HK_TLM_TOPICID=0x20",
+        "-o",
+        out.to_str().unwrap(),
+    ]);
+    let o = fz(&args);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(0), "{err}");
+    assert!(err.contains("imported 1 packets"), "{err}");
+    assert!(err.contains("lint: 0 error(s)"), "{err}");
+    let text = std::fs::read_to_string(&out).unwrap();
+    assert!(text.contains("apid = 0x020"), "{text}");
+    assert!(text.contains("secondary_header = \"custom\""), "{text}");
+    let l = fz(&["lint", out.to_str().unwrap()]);
+    assert_eq!(l.status.code(), Some(0), "{}", stdout(&l));
+}
+
+#[test]
 fn fmt_check() {
     let o = fz(&["fmt", "--check", DICT]);
     // The reference dictionary keeps comments, so it is not canonical...

@@ -5,7 +5,7 @@
 use flightzen_core::decode::{Anomaly, DecodedPacket, Decoder, Definition, Event};
 use flightzen_core::lint;
 use flightzen_core::{
-    bits::Raw, dict, diff, explain, hex, icd, xtce, Dictionary, Endianness, TimeCode, Version,
+    bits::Raw, dict, diff, eds, explain, hex, icd, xtce, Dictionary, Endianness, TimeCode, Version,
 };
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
@@ -23,7 +23,8 @@ Usage:
   flightzen lint <DICT> [--format text|json] [--deny-warnings]
   flightzen decode --dict <DICT> [INPUT|-] [--frames] [--binary]
                    [--format jsonl|csv] [--keep-idle] [--fail-on-anomaly]
-  flightzen import <ICD.csv|ICD.xlsx|XTCE.xml> [--mission <NAME>] [--version <SEMVER>]
+  flightzen import <ICD.csv|ICD.xlsx|XTCE.xml|EDS.xml...> [--mission <NAME>] [--version <SEMVER>]
+                   [--define <PKG/NAME>=<VALUE>]...
                    [--endianness big|little] [--cuc <COARSE>,<FINE>]
                    [--epoch <YYYY-MM-DDThh:mm:ss TAI>] [--sheet <NAME>] [-o <OUT>]
   flightzen explain [--dict <DICT>] [HEX... | --input <FILE> | -] [--binary]
@@ -99,6 +100,37 @@ impl Args {
             i += 1;
         }
         Ok(found)
+    }
+
+    /// Every value of a repeatable option, in order.
+    fn values(&mut self, names: &[&str]) -> Result<Vec<String>, Fail> {
+        let mut out = Vec::new();
+        while let Some(v) = self.value_first(names)? {
+            out.push(v);
+        }
+        Ok(out)
+    }
+
+    fn value_first(&mut self, names: &[&str]) -> Result<Option<String>, Fail> {
+        for i in 0..self.items.len() {
+            let a = &self.items[i];
+            if let Some((k, v)) = a.split_once('=') {
+                if names.contains(&k) {
+                    let v = v.to_string();
+                    self.items.remove(i);
+                    return Ok(Some(v));
+                }
+            }
+            if names.contains(&a.as_str()) {
+                if i + 1 >= self.items.len() {
+                    return Err(usage_err(format!("{a} needs a value")));
+                }
+                let v = self.items.remove(i + 1);
+                self.items.remove(i);
+                return Ok(Some(v));
+            }
+        }
+        Ok(None)
     }
 
     fn positionals(self, max: usize) -> Result<Vec<String>, Fail> {
@@ -479,7 +511,14 @@ fn cmd_import(mut a: Args) -> CliResult {
     };
     let sheet = a.value(&["--sheet"])?;
     let out = a.value(&["-o", "--output"])?;
-    let pos = a.positionals(1)?;
+    let mut defines = std::collections::BTreeMap::new();
+    for d in a.values(&["--define"])? {
+        let (k, v) = d
+            .split_once('=')
+            .ok_or_else(|| usage_err(format!("--define `{d}` must be PKG/NAME=VALUE")))?;
+        defines.insert(k.trim().to_string(), v.trim().to_string());
+    }
+    let pos = a.positionals(64)?;
     let path = pos
         .first()
         .ok_or_else(|| usage_err("import needs an ICD file"))?;
@@ -489,7 +528,37 @@ fn cmd_import(mut a: Args) -> CliResult {
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    let imported = if matches!(ext.as_str(), "xml" | "xtce") {
+    let xml_root = |p: &str| -> Result<String, Fail> {
+        let t = read_text(p)?;
+        Ok(flightzen_core::xml::parse(&t)
+            .map(|r| r.name)
+            .unwrap_or_default())
+    };
+    let is_xml = matches!(ext.as_str(), "xml" | "xtce");
+    if pos.len() > 1 && !(is_xml && xml_root(path)? != "SpaceSystem") {
+        return Err(usage_err("several input files are only accepted for EDS"));
+    }
+    if !defines.is_empty() && !is_xml {
+        return Err(usage_err("--define is only used for EDS"));
+    }
+    let imported = if is_xml && xml_root(path)? != "SpaceSystem" {
+        let texts = pos
+            .iter()
+            .map(|p| read_text(p))
+            .collect::<Result<Vec<_>, _>>()?;
+        let sources: Vec<eds::Source<'_>> = pos
+            .iter()
+            .zip(&texts)
+            .map(|(label, text)| eds::Source { label, text })
+            .collect();
+        let opts = eds::EdsOptions {
+            name: mission,
+            version,
+            time_code,
+            defines,
+        };
+        eds::import(&sources, opts).map_err(|e| input_err(e.to_string()))?
+    } else if is_xml {
         let opts = xtce::XtceOptions {
             name: mission,
             version,
