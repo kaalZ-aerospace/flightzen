@@ -159,6 +159,12 @@ FlightZen covers the *grammar* of spacecraft packets (parse, lint, diff, generat
 
 The FlightZen name and trident logo are in [assets/brand](assets/brand/), with usage notes. The Apache-2.0 licence covers the code, not the name or logo.
 
+## Scope & Export Compliance Notice
+
+This project is a ground-side developer utility implementing publicly available, international CCSDS data-exchange standards. It contains no cryptographic functionality, flight software, or proprietary mission data.
+
+By contributing to this repository, you confirm that your contributions are original or properly licensed under Apache-2.0 and do not contain proprietary, confidential, or export-controlled technical data (including ITAR, EAR, or SCOMET-controlled specifications).
+
 ## License
 
 Copyright 2026 People of Product. Licensed under the [Apache License, Version 2.0](LICENSE).

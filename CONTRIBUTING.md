@@ -48,6 +48,12 @@ Lint codes `FZ001` to `FZ015` are stable: never renumber or reuse a code.
 
 Replay, verdict and storage features (segment logs, multi-user servers, auth, reports) do not belong in this repository. Pull requests that add them will be closed.
 
+## Scope & Export Compliance Notice
+
+This project is a ground-side developer utility implementing publicly available, international CCSDS data-exchange standards. It contains no cryptographic functionality, flight software, or proprietary mission data.
+
+By contributing to this repository, you confirm that your contributions are original or properly licensed under Apache-2.0 and do not contain proprietary, confidential, or export-controlled technical data (including ITAR, EAR, or SCOMET-controlled specifications).
+
 ## Contribution terms
 
 FlightZen is licensed under the [Apache License 2.0](LICENSE). We use *inbound = outbound*: as Section 5 of the license says, any contribution you intentionally submit is licensed under the same Apache-2.0 terms, with no extra conditions. You must have the right to submit it. No CLA is needed.
