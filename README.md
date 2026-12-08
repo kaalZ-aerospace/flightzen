@@ -32,6 +32,8 @@ FlightZen treats your telemetry and telecommand definitions like source code. Ke
 
 Paste 11 bytes of hex, get every bit explained:
 
+![flightzen explain turning 11 bytes of hex into a bit-by-bit breakdown](assets/demo/flightzen-explain.gif)
+
 ```console
 $ flightzen explain --dict fixtures/kz-sim-1.flightzen 18c8c00000042f11010001
 packet 0 @ octet 0: PING — primary header
