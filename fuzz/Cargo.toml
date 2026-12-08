@@ -1,0 +1,38 @@
+[package]
+name = "flightzen-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+flightzen-core = { path = "../crates/flightzen-core" }
+
+# Keep the fuzz crate out of the main workspace (it needs nightly).
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "decode_packets"
+path = "fuzz_targets/decode_packets.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_frames"
+path = "fuzz_targets/decode_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_dictionary"
+path = "fuzz_targets/parse_dictionary.rs"
+test = false
+doc = false
+bench = false
