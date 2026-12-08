@@ -16,6 +16,10 @@
 //! * Parsers never panic on malformed input (fuzzed).
 
 #![no_std]
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/kaalZ-aerospace/flightzen/main/assets/brand/flightzen-crate-logo-light.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/kaalZ-aerospace/flightzen/main/assets/brand/flightzen-favicon.svg"
+)]
 #![forbid(unsafe_code)]
 #![warn(missing_debug_implementations)]
 

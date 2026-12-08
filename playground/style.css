@@ -1,16 +1,20 @@
 :root {
-  --bg: #0c1017; --panel: #131925; --line: #232c3d; --text: #dbe3f0; --muted: #8592a8;
-  --accent: #7cc4ff; --bad: #ff7b72; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  /* kaalZ aerospace brand tokens (assets/brand/README.md) */
+  --bg: #000000; --panel: #111316; --line: #2A2E36; --text: #FFFFFF; --muted: #8A8F98;
+  --accent: #FF4D1A; --bad: #FF5A4E;
+  --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   color-scheme: dark;
 }
 @media (prefers-color-scheme: light) {
-  :root { --bg: #f7f8fa; --panel: #fff; --line: #dde2ea; --text: #182030; --muted: #5d6b82;
-          --accent: #0a62b8; --bad: #c62828; color-scheme: light; }
+  :root { --bg: #FFFFFF; --panel: #F3F2EF; --line: #DADCE0; --text: #0A0A0B; --muted: #5B6270;
+          --accent: #C2380F; --bad: #C4271D; color-scheme: light; }
 }
 * { box-sizing: border-box; }
-body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 system-ui, sans-serif; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 Inter, system-ui, sans-serif; }
 header, main, footer { max-width: 1200px; margin: 0 auto; padding: 0 20px; }
 header h1 { margin: 24px 0 4px; font-size: 26px; }
+header h1 { display: flex; align-items: center; gap: 14px; }
+header h1 .logo { display: block; height: 40px; width: auto; }
 header h1 span { color: var(--muted); font-weight: 400; }
 header p, .muted { color: var(--muted); margin: 0; }
 main { display: grid; gap: 20px; margin-top: 20px; }

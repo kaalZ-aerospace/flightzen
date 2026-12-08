@@ -10,6 +10,10 @@ cargo build -p flightzen-wasm --release --target wasm32-unknown-unknown
 rm -rf "$out"
 mkdir -p "$out/examples"
 cp playground/index.html playground/app.js playground/style.css playground/flightzen.js "$out/"
+cp assets/brand/flightzen-favicon.svg "$out/favicon.svg"
+cp assets/brand/png/flightzen-favicon-32.png "$out/favicon-32.png"
+cp assets/brand/flightzen-wordmark-dark.svg "$out/logo-dark.svg"
+cp assets/brand/flightzen-wordmark-light.svg "$out/logo-light.svg"
 cp target/wasm32-unknown-unknown/release/flightzen_wasm.wasm "$out/flightzen.wasm"
 cp fixtures/kz-sim-1.flightzen "$out/kz-sim-1.flightzen"
 

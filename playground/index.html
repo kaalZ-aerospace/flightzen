@@ -5,12 +5,21 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>FlightZen playground: explain a packet bit by bit</title>
 <meta name="description" content="Paste CCSDS space packet or TM frame hex and see every bit explained. Runs locally in your browser via WebAssembly.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="icon" href="favicon-32.png" sizes="32x32" type="image/png">
+<meta name="theme-color" content="#000000">
 <link rel="stylesheet" href="style.css">
 <script type="module" src="app.js"></script>
 </head>
 <body>
 <header>
-  <h1>FlightZen <span>playground</span></h1>
+  <h1>
+    <picture>
+      <source media="(prefers-color-scheme: light)" srcset="logo-light.svg">
+      <img class="logo" src="logo-dark.svg" alt="FlightZen" width="195" height="40">
+    </picture>
+    <span>playground</span>
+  </h1>
   <p>Spacecraft packet dictionaries as code. Paste hex, see every bit. Nothing leaves your browser.</p>
 </header>
 

@@ -1,4 +1,10 @@
-# FlightZen
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/flightzen-readme-banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/brand/flightzen-readme-banner-light.svg">
+    <img alt="FlightZen: spacecraft packet dictionaries as code" src="assets/brand/flightzen-readme-banner-light.svg" width="100%">
+  </picture>
+</h1>
 
 [![CI](https://github.com/kaalZ-aerospace/flightzen/actions/workflows/ci.yml/badge.svg)](https://github.com/kaalZ-aerospace/flightzen/actions/workflows/ci.yml)
 
@@ -148,6 +154,10 @@ Issues and pull requests are welcome at [github.com/kaalZ-aerospace/flightzen](h
 - [SECURITY.md](SECURITY.md): report vulnerabilities privately.
 
 FlightZen covers the *grammar* of spacecraft packets (parse, lint, diff, generate, explain). Replay, verdict and storage features are out of scope for this repository. Use synthetic data only: never attach real ICDs, captures or export-controlled material.
+
+## Name and logo
+
+The FlightZen name and trident logo are in [assets/brand](assets/brand/), with usage notes. The Apache-2.0 licence covers the code, not the name or logo.
 
 ## License
 

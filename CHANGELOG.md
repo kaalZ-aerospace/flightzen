@@ -14,6 +14,7 @@ First public release: **spacecraft packet dictionaries as code.** Keep your tele
 
 ### Added
 
+- Brand kit in `assets/brand/`: the FlightZen trident logo, README banner, crate logo, avatar, favicons and social preview, with usage notes. The README, playground (favicon, logo, kaalZ colours) and docs.rs logo use it.
 - Dictionary model v0 (`.flightzen`, a strict TOML subset) with packets, fields, named calibrations, enums, limits, commands and arguments. See [docs/dictionary-format.md](docs/dictionary-format.md).
 - `flightzen lint` with stable codes FZ001 to FZ015.
 - `flightzen decode`: space packets and TM transfer frames (VC demux, first header pointer, OCF, FECF, ASM) to JSONL or CSV. Flags `CRC_FAIL`, `SEQ_GAP`, `LEN_MISMATCH`, `UNKNOWN_PACKET`, `BAD_SECONDARY_HEADER`, `FIELD_OUT_OF_BOUNDS`, `MALFORMED`, `VC_FRAME_GAP`, `VC_DISCARDED`.
