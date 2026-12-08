@@ -284,7 +284,13 @@ fn write_def(
         o,
         "/* Returns 0, or -1 if `len` is shorter than {m}_DATA_BYTES. */\nstatic inline int {t}_decode(const uint8_t *data, size_t len, {t}_t *out) {{"
     );
-    let _ = writeln!(o, "    if (len < {m}_DATA_BYTES) return -1;");
+    // A zero-length definition needs no check (and `len < 0u` trips -Wtype-limits).
+    let len_check = if def.data_bytes() == 0 {
+        "    (void)len;".to_string()
+    } else {
+        format!("    if (len < {m}_DATA_BYTES) return -1;")
+    };
+    let _ = writeln!(o, "{len_check}");
     if def.items.is_empty() {
         o.push_str("    (void)data;\n    memset(out, 0, sizeof *out);\n");
     }
@@ -297,7 +303,7 @@ fn write_def(
         o,
         "/* Writes {m}_DATA_BYTES octets; returns that count, or -1 if `len` is too short. */\nstatic inline int {t}_encode(const {t}_t *in, uint8_t *data, size_t len) {{"
     );
-    let _ = writeln!(o, "    if (len < {m}_DATA_BYTES) return -1;");
+    let _ = writeln!(o, "{len_check}");
     let _ = writeln!(o, "    memset(data, 0, {m}_DATA_BYTES);");
     if def.items.is_empty() {
         o.push_str("    (void)in;\n");

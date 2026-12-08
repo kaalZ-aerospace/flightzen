@@ -108,7 +108,20 @@ fn c_header_decodes_like_the_rust_decoder() {
     }
     let d = kz();
     let dir = scratch("c");
-    std::fs::write(dir.join("kz_sim_1.h"), c::generate(&d)).unwrap();
+    let header = c::generate(&d);
+    // GCC's -Wtype-limits rejects `len < 0u`; clang does not see it through
+    // the macro, so check zero-length definitions directly.
+    for line in header.lines() {
+        if let Some(m) = line
+            .strip_prefix("#define ")
+            .and_then(|l| l.strip_suffix(" 0u"))
+        {
+            if m.ends_with("_DATA_BYTES") {
+                assert!(!header.contains(&format!("len < {m})")), "{m}");
+            }
+        }
+    }
+    std::fs::write(dir.join("kz_sim_1.h"), &header).unwrap();
 
     let mut m = String::from(
         "#include <stdio.h>\n#include <string.h>\n#include <inttypes.h>\n#include \"kz_sim_1.h\"\n\n\
