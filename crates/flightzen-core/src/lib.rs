@@ -20,9 +20,16 @@
 #![warn(missing_debug_implementations)]
 
 extern crate alloc;
+
+pub mod bits;
+pub mod crc;
+pub mod decode;
 pub mod dict;
+pub mod hex;
 pub mod model;
+pub mod spp;
 pub mod time;
+pub mod tm;
 pub mod toml;
 
 pub use dict::{from_str as load_dictionary, to_string as dictionary_to_string, DictError};

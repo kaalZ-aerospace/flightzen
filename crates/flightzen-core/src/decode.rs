@@ -1,0 +1,523 @@
+//! Decoding packets against a dictionary.
+//!
+//! The decoder turns raw space packets into parameter values and flags link
+//! anomalies (`CRC_FAIL`, `SEQ_GAP`, `LEN_MISMATCH`, ...). It is a pure
+//! function of the input bytes, the dictionary and the order packets arrive in:
+//! no clocks, no I/O.
+
+use crate::bits::{self, Raw};
+use crate::crc::check_trailing;
+use crate::model::*;
+use crate::spp::{PrimaryHeader, PusTcHeader, PusTmHeader, SeqTracker, SpacePacket};
+use crate::time::{self, OnboardTime};
+use crate::tm::{PacketExtractor, TmFrame, VcEvent};
+use alloc::vec::Vec;
+
+/// A link or decode anomaly attached to a packet or frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Anomaly {
+    /// Packet error control or frame FECF mismatch.
+    CrcFail { computed: u16, received: u16 },
+    /// Sequence count discontinuity on this APID.
+    SeqGap {
+        expected: u16,
+        received: u16,
+        missing: u16,
+    },
+    /// Data field length differs from what the dictionary declares.
+    LenMismatch { expected: usize, actual: usize },
+    /// No packet definition matches this APID (and service/subservice).
+    UnknownPacket,
+    /// Secondary header flag disagrees with the dictionary, or it is too short.
+    BadSecondaryHeader,
+    /// A field lies (partly) beyond the end of the packet; it was skipped.
+    FieldOutOfBounds { field: usize },
+    /// A malformed or truncated packet in the input stream.
+    Malformed,
+    /// TM frame: virtual channel frame count jumped.
+    VcFrameGap {
+        vcid: u8,
+        expected: u8,
+        received: u8,
+    },
+    /// TM frame: octets dropped while resynchronising.
+    VcDiscarded { vcid: u8, octets: usize },
+}
+
+impl Anomaly {
+    /// Stable machine-readable code.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::CrcFail { .. } => "CRC_FAIL",
+            Self::SeqGap { .. } => "SEQ_GAP",
+            Self::LenMismatch { .. } => "LEN_MISMATCH",
+            Self::UnknownPacket => "UNKNOWN_PACKET",
+            Self::BadSecondaryHeader => "BAD_SECONDARY_HEADER",
+            Self::FieldOutOfBounds { .. } => "FIELD_OUT_OF_BOUNDS",
+            Self::Malformed => "MALFORMED",
+            Self::VcFrameGap { .. } => "VC_FRAME_GAP",
+            Self::VcDiscarded { .. } => "VC_DISCARDED",
+        }
+    }
+}
+
+/// Decoded PUS secondary header summary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PusInfo {
+    pub service: u8,
+    pub subservice: u8,
+    /// Message type counter (TM) or source id (TC).
+    pub counter_or_source: u16,
+}
+
+/// One decoded parameter or argument.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Value<'d> {
+    pub name: &'d str,
+    pub raw: Raw,
+    /// Engineering value after calibration (`None` for pure enums without
+    /// calibration, where `state` carries the meaning).
+    pub eng: Option<f64>,
+    pub unit: Option<&'d str>,
+    /// Enumeration label, if the raw value has one.
+    pub state: Option<&'d str>,
+    pub limit: Option<LimitState>,
+}
+
+/// What a packet was matched to in the dictionary.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Definition<'d> {
+    Telemetry(&'d Packet),
+    Command(&'d Command),
+}
+
+impl Definition<'_> {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Telemetry(p) => &p.name,
+            Self::Command(c) => &c.name,
+        }
+    }
+}
+
+/// A decoded packet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedPacket<'d> {
+    /// Octet offset of the packet in the input (packet streams) or the index
+    /// of the frame it completed in (frame streams).
+    pub position: usize,
+    pub header: PrimaryHeader,
+    pub definition: Option<Definition<'d>>,
+    pub pus: Option<PusInfo>,
+    pub onboard_time: Option<OnboardTime>,
+    pub values: Vec<Value<'d>>,
+    pub anomalies: Vec<Anomaly>,
+    pub length: usize,
+}
+
+/// An item produced while decoding a stream.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event<'d> {
+    Packet(DecodedPacket<'d>),
+    /// An anomaly not attached to a packet (malformed stream, frame errors).
+    Anomaly {
+        position: usize,
+        anomaly: Anomaly,
+    },
+}
+
+/// Stateful decoder (tracks sequence counts across packets).
+#[derive(Debug, Clone)]
+pub struct Decoder<'d> {
+    dict: &'d Dictionary,
+    seq: SeqTracker,
+    /// Emit idle packets (APID 0x7FF) as events.
+    pub keep_idle: bool,
+}
+
+fn find_packet<'d>(dict: &'d Dictionary, apid: u16, pus: Option<PusInfo>) -> Option<&'d Packet> {
+    let mut fallback = None;
+    for p in dict.packets.iter().filter(|p| p.apid == apid) {
+        match (p.service, p.subservice, pus) {
+            (None, None, _) => fallback = fallback.or(Some(p)),
+            (s, ss, Some(info)) => {
+                if s.is_none_or(|s| s == info.service) && ss.is_none_or(|ss| ss == info.subservice)
+                {
+                    return Some(p);
+                }
+            }
+            _ => {}
+        }
+    }
+    fallback
+}
+
+fn find_command<'d>(dict: &'d Dictionary, apid: u16, pus: Option<PusInfo>) -> Option<&'d Command> {
+    let mut fallback = None;
+    for c in dict.commands.iter().filter(|c| c.apid == apid) {
+        match (c.service, c.subservice, pus) {
+            (None, None, _) => fallback = fallback.or(Some(c)),
+            (s, ss, Some(info)) => {
+                if s.is_none_or(|s| s == info.service) && ss.is_none_or(|ss| ss == info.subservice)
+                {
+                    return Some(c);
+                }
+            }
+            _ => {}
+        }
+    }
+    fallback
+}
+
+/// Reads one field/argument and applies calibration, enum and limits.
+#[allow(clippy::too_many_arguments)]
+fn read_value<'d>(
+    dict: &'d Dictionary,
+    buf: &[u8],
+    name: &'d str,
+    offset_bits: u32,
+    ty: DataType,
+    endianness: Option<Endianness>,
+    calibration: &'d Option<CalibrationRef>,
+    unit: &'d Option<String>,
+    enumeration: &'d [EnumEntry],
+    limits: Option<&Limits>,
+) -> Option<Value<'d>> {
+    let endian = endianness.unwrap_or(dict.mission.endianness);
+    let raw = bits::read(buf, offset_bits as u64, ty, endian).ok()?;
+    let state = raw.as_i128().and_then(|r| {
+        enumeration
+            .iter()
+            .find(|e| e.raw as i128 == r)
+            .map(|e| e.label.as_str())
+    });
+    let eng = match calibration.as_ref().and_then(|c| dict.resolve(c)) {
+        Some(c) => Some(c.apply(raw.as_f64())),
+        None if enumeration.is_empty() => Some(raw.as_f64()),
+        None => None,
+    };
+    let limit = match (limits, eng) {
+        (Some(l), Some(e)) => Some(l.check(e)),
+        _ => None,
+    };
+    Some(Value {
+        name,
+        raw,
+        eng,
+        unit: unit.as_deref(),
+        state,
+        limit,
+    })
+}
+
+use alloc::string::String;
+
+impl<'d> Decoder<'d> {
+    pub fn new(dict: &'d Dictionary) -> Self {
+        Self {
+            dict,
+            seq: SeqTracker::new(),
+            keep_idle: false,
+        }
+    }
+
+    pub fn dictionary(&self) -> &'d Dictionary {
+        self.dict
+    }
+
+    /// Decodes one already-delimited space packet.
+    pub fn decode_packet(&mut self, p: &SpacePacket<'_>, position: usize) -> DecodedPacket<'d> {
+        let dict = self.dict;
+        let h = p.header;
+        let mut anomalies = Vec::new();
+        if let Some(g) = self.seq.observe(&h) {
+            anomalies.push(Anomaly::SeqGap {
+                expected: g.expected,
+                received: g.received,
+                missing: g.missing,
+            });
+        }
+        let time_code = dict.mission.time_code.as_ref();
+        let mut out = DecodedPacket {
+            position,
+            header: h,
+            definition: None,
+            pus: None,
+            onboard_time: None,
+            values: Vec::new(),
+            anomalies: Vec::new(),
+            length: p.raw.len(),
+        };
+
+        // Peek PUS header for packet identification (service/subservice).
+        let sec_kind = if h.is_telecommand {
+            SecondaryHeader::PusTcV2
+        } else {
+            SecondaryHeader::PusTmV2
+        };
+        let wants_pus = |sh: SecondaryHeader| sh == sec_kind && h.has_secondary_header;
+        let peek_pus = if h.has_secondary_header {
+            if h.is_telecommand {
+                PusTcHeader::parse(p.data).map(|t| PusInfo {
+                    service: t.service,
+                    subservice: t.subservice,
+                    counter_or_source: t.source_id,
+                })
+            } else {
+                PusTmHeader::parse(p.data, time_code.map_or(0, TimeCode::len)).map(|t| PusInfo {
+                    service: t.service,
+                    subservice: t.subservice,
+                    counter_or_source: t.message_type_counter,
+                })
+            }
+        } else {
+            None
+        };
+
+        let (sh, crc, length_bytes, def) = if h.is_telecommand {
+            match find_command(dict, h.apid, peek_pus) {
+                Some(c) => (
+                    c.secondary_header,
+                    false,
+                    None,
+                    Some(Definition::Command(c)),
+                ),
+                None => (SecondaryHeader::None, false, None, None),
+            }
+        } else {
+            match find_packet(dict, h.apid, peek_pus) {
+                Some(pk) => (
+                    pk.secondary_header,
+                    pk.crc,
+                    pk.length_bytes,
+                    Some(Definition::Telemetry(pk)),
+                ),
+                None => (SecondaryHeader::None, false, None, None),
+            }
+        };
+        out.definition = def;
+        if def.is_none() {
+            if !h.is_idle() {
+                anomalies.push(Anomaly::UnknownPacket);
+            }
+            out.pus = peek_pus;
+            out.anomalies = anomalies;
+            return out;
+        }
+
+        // Secondary header.
+        let sh_len = sh.len(time_code);
+        if (sh != SecondaryHeader::None) != h.has_secondary_header || p.data.len() < sh_len {
+            anomalies.push(Anomaly::BadSecondaryHeader);
+        }
+        if wants_pus(sh) {
+            out.pus = peek_pus;
+            if sh == SecondaryHeader::PusTmV2 {
+                if let (Some(tc), Some(t)) = (
+                    time_code,
+                    PusTmHeader::parse(p.data, time_code.map_or(0, TimeCode::len)),
+                ) {
+                    out.onboard_time = time::decode(tc, t.time);
+                }
+            }
+        }
+
+        // Packet error control.
+        let mut user_end = p.data.len();
+        if crc {
+            if let Some((computed, received)) = check_trailing(p.raw) {
+                if computed != received {
+                    anomalies.push(Anomaly::CrcFail { computed, received });
+                }
+            }
+            user_end = user_end.saturating_sub(2);
+        }
+        let user = p.data.get(sh_len.min(user_end)..user_end).unwrap_or(&[]);
+
+        if let Some(expected) = length_bytes {
+            if user.len() != expected as usize {
+                anomalies.push(Anomaly::LenMismatch {
+                    expected: sh_len + expected as usize + if crc { 2 } else { 0 },
+                    actual: p.data.len(),
+                });
+            }
+        }
+
+        match def {
+            Some(Definition::Telemetry(pk)) => {
+                for (i, f) in pk.fields.iter().enumerate() {
+                    match read_value(
+                        dict,
+                        user,
+                        &f.name,
+                        f.offset_bits,
+                        f.ty,
+                        f.endianness,
+                        &f.calibration,
+                        &f.unit,
+                        &f.enumeration,
+                        f.limits.as_ref(),
+                    ) {
+                        Some(v) => out.values.push(v),
+                        None => anomalies.push(Anomaly::FieldOutOfBounds { field: i }),
+                    }
+                }
+            }
+            Some(Definition::Command(c)) => {
+                for (i, a) in c.args.iter().enumerate() {
+                    match read_value(
+                        dict,
+                        user,
+                        &a.name,
+                        a.offset_bits,
+                        a.ty,
+                        a.endianness,
+                        &a.calibration,
+                        &a.unit,
+                        &a.enumeration,
+                        None,
+                    ) {
+                        Some(v) => out.values.push(v),
+                        None => anomalies.push(Anomaly::FieldOutOfBounds { field: i }),
+                    }
+                }
+            }
+            None => {}
+        }
+        // Without a declared length, fields running off the end already
+        // produced FIELD_OUT_OF_BOUNDS; also flag the packet as too short.
+        if length_bytes.is_none() {
+            let need_bits = match def {
+                Some(Definition::Telemetry(pk)) => pk
+                    .fields
+                    .iter()
+                    .map(|f| f.offset_bits as u64 + f.ty.bits() as u64)
+                    .max(),
+                Some(Definition::Command(c)) => c
+                    .args
+                    .iter()
+                    .map(|a| a.offset_bits as u64 + a.ty.bits() as u64)
+                    .max(),
+                None => None,
+            }
+            .unwrap_or(0);
+            let need = need_bits.div_ceil(8) as usize;
+            if user.len() < need {
+                anomalies.push(Anomaly::LenMismatch {
+                    expected: sh_len + need + if crc { 2 } else { 0 },
+                    actual: p.data.len(),
+                });
+            }
+        }
+        out.anomalies = anomalies;
+        out
+    }
+
+    /// Decodes a buffer of back-to-back space packets.
+    pub fn decode_packets(&mut self, buf: &[u8]) -> Vec<Event<'d>> {
+        let mut events = Vec::new();
+        for (pos, r) in crate::spp::PacketIter::new(buf) {
+            match r {
+                Ok(p) => {
+                    if p.header.is_idle() && !self.keep_idle {
+                        continue;
+                    }
+                    events.push(Event::Packet(self.decode_packet(&p, pos)));
+                }
+                Err(_) => events.push(Event::Anomaly {
+                    position: pos,
+                    anomaly: Anomaly::Malformed,
+                }),
+            }
+        }
+        events
+    }
+
+    /// Decodes a buffer of fixed-length TM frames (optionally ASM-prefixed),
+    /// extracting packets per virtual channel. Frames failing FECF are
+    /// reported and not used for extraction.
+    pub fn decode_frames(&mut self, buf: &[u8], cfg: &TmFrameConfig) -> Vec<Event<'d>> {
+        let mut events = Vec::new();
+        let mut ex = PacketExtractor::new();
+        let mut vc = Vec::new();
+        let mut pos = 0usize;
+        let mut index = 0usize;
+        let step = cfg.length as usize + if cfg.asm { 4 } else { 0 };
+        while pos < buf.len() {
+            let mut at = pos;
+            if cfg.asm {
+                match crate::tm::find_asm(buf, pos) {
+                    Some(a) => {
+                        if a != pos {
+                            events.push(Event::Anomaly {
+                                position: index,
+                                anomaly: Anomaly::Malformed,
+                            });
+                        }
+                        at = a + 4;
+                    }
+                    None => {
+                        events.push(Event::Anomaly {
+                            position: index,
+                            anomaly: Anomaly::Malformed,
+                        });
+                        break;
+                    }
+                }
+            }
+            let frame = match TmFrame::parse(&buf[at..], cfg) {
+                Ok(f) => f,
+                Err(_) => {
+                    events.push(Event::Anomaly {
+                        position: index,
+                        anomaly: Anomaly::Malformed,
+                    });
+                    break;
+                }
+            };
+            if let Some((computed, received)) = frame.fecf.filter(|(c, r)| c != r) {
+                events.push(Event::Anomaly {
+                    position: index,
+                    anomaly: Anomaly::CrcFail { computed, received },
+                });
+            } else {
+                ex.push(&frame, &mut vc);
+                for e in vc.drain(..) {
+                    match e {
+                        VcEvent::Packet(bytes) => {
+                            if let Ok((p, _)) = SpacePacket::parse(&bytes) {
+                                if p.header.is_idle() && !self.keep_idle {
+                                    continue;
+                                }
+                                events.push(Event::Packet(self.decode_packet(&p, index)));
+                            }
+                        }
+                        VcEvent::FrameGap {
+                            vcid,
+                            expected,
+                            received,
+                        } => events.push(Event::Anomaly {
+                            position: index,
+                            anomaly: Anomaly::VcFrameGap {
+                                vcid,
+                                expected,
+                                received,
+                            },
+                        }),
+                        VcEvent::Discarded { vcid, octets } => events.push(Event::Anomaly {
+                            position: index,
+                            anomaly: Anomaly::VcDiscarded { vcid, octets },
+                        }),
+                    }
+                }
+            }
+            index += 1;
+            pos = if cfg.asm {
+                at + cfg.length as usize
+            } else {
+                pos + step
+            };
+        }
+        events
+    }
+}
