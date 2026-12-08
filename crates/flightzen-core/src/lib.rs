@@ -25,6 +25,7 @@ pub mod bits;
 pub mod crc;
 pub mod decode;
 pub mod dict;
+pub mod diff;
 pub mod hex;
 pub mod icd;
 pub mod lint;
