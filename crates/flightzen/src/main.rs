@@ -189,6 +189,29 @@ fn load_dict(path: &str) -> Result<Dictionary, Fail> {
     dict::from_str(&text).map_err(|e| input_err(format!("{path}: {e}")))
 }
 
+/// One formatted finding for a dictionary load failure, in a CI output
+/// format. `None` for "text", which reports the error on stderr instead.
+fn load_issue(format: &str, path: &str, e: &dict::DictError) -> Option<String> {
+    let msg = format!("{path}: {e}");
+    match format {
+        "github" => Some(ci::github("error", path, e.line, "dictionary", &msg)),
+        "gitlab" => Some(ci::gitlab("dictionary", "critical", path, e.line, &msg)),
+        "json" => {
+            let mut o = json::Obj::new();
+            o.str("file", path);
+            o.str("code", "PARSE");
+            o.str("severity", "error");
+            if let Some(l) = e.line {
+                o.num("line", l);
+            }
+            o.str("path", &e.path);
+            o.str("message", &msg);
+            Some(o.finish() + "\n")
+        }
+        _ => None,
+    }
+}
+
 fn write_out(s: &str) -> Result<(), Fail> {
     let mut out = io::stdout().lock();
     match out.write_all(s.as_bytes()).and_then(|_| out.flush()) {
@@ -217,7 +240,25 @@ fn cmd_lint(mut a: Args) -> CliResult {
     let mut issues = Vec::new();
     for path in &paths {
         let text = read_text(path)?;
-        let d = dict::from_str(&text).map_err(|e| input_err(format!("{path}: {e}")))?;
+        let d = match dict::from_str(&text) {
+            Ok(d) => d,
+            Err(e) => {
+                match load_issue(&format, path, &e) {
+                    // gitlab findings collect into the report array.
+                    Some(issue) if format == "gitlab" => {
+                        issues.push(issue);
+                        let _ = writeln!(s, "[{}]", issues.join(","));
+                        write_out(&s)?;
+                    }
+                    Some(issue) => {
+                        s.push_str(&issue);
+                        write_out(&s)?;
+                    }
+                    None => {}
+                }
+                return Err(input_err(format!("{path}: {e}")));
+            }
+        };
         let diags = lint::lint(&d);
         let errors = lint::error_count(&diags);
         let warnings = diags.len() - errors;
@@ -814,9 +855,34 @@ fn cmd_diff(mut a: Args) -> CliResult {
     let [old_path, new_path] = pos.as_slice() else {
         return Err(usage_err("diff needs <OLD> and <NEW> dictionaries"));
     };
-    let old = load_dict(old_path)?;
+    let old_text = read_text(old_path)?;
+    let old = match dict::from_str(&old_text) {
+        Ok(d) => d,
+        Err(e) => {
+            if let Some(issue) = load_issue(&format, old_path, &e) {
+                write_out(&if format == "gitlab" {
+                    format!("[{issue}]\n")
+                } else {
+                    issue
+                })?;
+            }
+            return Err(input_err(format!("{old_path}: {e}")));
+        }
+    };
     let new_text = read_text(new_path)?;
-    let new = dict::from_str(&new_text).map_err(|e| input_err(format!("{new_path}: {e}")))?;
+    let new = match dict::from_str(&new_text) {
+        Ok(d) => d,
+        Err(e) => {
+            if let Some(issue) = load_issue(&format, new_path, &e) {
+                write_out(&if format == "gitlab" {
+                    format!("[{issue}]\n")
+                } else {
+                    issue
+                })?;
+            }
+            return Err(input_err(format!("{new_path}: {e}")));
+        }
+    };
     let r = diff::diff(&old, &new);
     let breaking = r.count(diff::Class::Breaking);
     let version_ok = no_version_check || r.version_ok();
