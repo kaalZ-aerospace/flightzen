@@ -991,8 +991,7 @@ fn cmd_fmt(mut a: Args) -> CliResult {
     let mut differ = false;
     for path in &paths {
         let text = read_text(path)?;
-        let d = dict::from_str(&text).map_err(|e| input_err(format!("{path}: {e}")))?;
-        let canonical = dict::to_string(&d);
+        let canonical = dict::reformat(&text).map_err(|e| input_err(format!("{path}: {e}")))?;
         if check {
             if canonical != text {
                 eprintln!("{path}: not in canonical form (run `flightzen fmt --write {path}`)");

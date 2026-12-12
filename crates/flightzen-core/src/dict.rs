@@ -887,6 +887,238 @@ pub fn to_string(d: &Dictionary) -> String {
     w.out
 }
 
+// ---------------------------------------------------------------------------
+// Comment-preserving reformat
+//
+// `to_string` regenerates a dictionary from the model, which knows nothing
+// about comments. `reformat` merges the source's comments back into the
+// canonical output: a comment block attaches to the next code line below it
+// (a table header or a key), a `#` after a value stays on its line, and
+// comments inside a multi-line value move above it. The result is still
+// canonical — `reformat` is a fixed point — but no longer eats the
+// documentation written into a dictionary.
+
+/// Canonical `.flightzen` text of `src`, preserving its comments. Returns the
+/// same parse errors as [`from_str`].
+pub fn reformat(src: &str) -> R<String> {
+    let d = from_str(src)?;
+    Ok(merge_comments(src, &to_string(&d)))
+}
+
+/// Which TOML string mode the scanner is in after each line.
+#[derive(PartialEq)]
+enum StrMode {
+    Normal,
+    Basic,
+    Literal,
+    MultiBasic,
+    MultiLiteral,
+}
+
+/// Finds the first `#` outside strings in a line and counts the line's
+/// unclosed `[`/`{` depth. `mode` carries multi-line string state across
+/// lines; a `#` inside a (possibly multi-line) string is not a comment.
+fn split_comment(line: &str, mode: &mut StrMode) -> (Option<usize>, i32) {
+    let b = line.as_bytes();
+    let mut i = 0;
+    let mut depth = 0i32;
+    while i < b.len() {
+        match *mode {
+            StrMode::Normal => match b[i] {
+                b'#' => return (Some(i), depth),
+                b'"' if b[i..].starts_with(b"\"\"\"") => {
+                    *mode = StrMode::MultiBasic;
+                    i += 2;
+                }
+                b'"' => *mode = StrMode::Basic,
+                b'\'' if b[i..].starts_with(b"'''") => {
+                    *mode = StrMode::MultiLiteral;
+                    i += 2;
+                }
+                b'\'' => *mode = StrMode::Literal,
+                b'[' | b'{' => depth += 1,
+                b']' | b'}' => depth -= 1,
+                _ => {}
+            },
+            StrMode::Basic => match b[i] {
+                b'\\' => i += 1,
+                b'"' => *mode = StrMode::Normal,
+                _ => {}
+            },
+            StrMode::Literal => {
+                if b[i] == b'\'' {
+                    *mode = StrMode::Normal;
+                }
+            }
+            StrMode::MultiBasic => {
+                if b[i] == b'\\' {
+                    i += 1;
+                } else if b[i..].starts_with(b"\"\"\"") {
+                    *mode = StrMode::Normal;
+                    i += 2;
+                }
+            }
+            StrMode::MultiLiteral => {
+                if b[i..].starts_with(b"'''") {
+                    *mode = StrMode::Normal;
+                    i += 2;
+                }
+            }
+        }
+        i += 1;
+    }
+    (None, depth)
+}
+
+/// Positions comments attach to: `H` a table header, `K` a key inside the
+/// current header's table; both carry an ordinal so repeated shapes stay
+/// distinct (packets, fields, `name` keys).
+#[derive(Default)]
+struct Anchors {
+    headers: Vec<(String, usize)>,
+    keys: Vec<(String, usize)>,
+    section: String,
+}
+
+fn ord(counts: &mut Vec<(String, usize)>, what: &str) -> usize {
+    match counts.iter_mut().find(|(k, _)| k == what) {
+        Some((_, n)) => {
+            *n += 1;
+            *n
+        }
+        None => {
+            counts.push((what.into(), 0));
+            0
+        }
+    }
+}
+
+impl Anchors {
+    fn header(&mut self, raw: &str) -> String {
+        let norm: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+        let n = ord(&mut self.headers, &norm);
+        self.keys.clear();
+        self.section = format!("H{norm}#{n}");
+        self.section.clone()
+    }
+
+    fn key(&mut self, raw: &str) -> String {
+        let key = raw.trim_end();
+        let scoped = format!("{}|{key}", self.section);
+        let n = ord(&mut self.keys, &scoped);
+        format!("{scoped}#{n}")
+    }
+}
+
+fn attach(before: &mut Vec<(String, Vec<String>)>, anchor: String, comments: &mut Vec<String>) {
+    if comments.is_empty() {
+        return;
+    }
+    match before.iter_mut().find(|(a, _)| *a == anchor) {
+        Some((_, cs)) => cs.append(comments),
+        None => before.push((anchor, core::mem::take(comments))),
+    }
+}
+
+/// Re-emits `canonical` with `src`'s comments interleaved at their anchors.
+fn merge_comments(src: &str, canonical: &str) -> String {
+    const EOF: &str = "EOF";
+    let mut before: Vec<(String, Vec<String>)> = Vec::new();
+    let mut trailing: Vec<(String, String)> = Vec::new();
+    let mut anchors = Anchors::default();
+    let mut pending: Vec<String> = Vec::new();
+    let mut mode = StrMode::Normal;
+    // A `key =` whose value is not finished on its line (multi-line array or
+    // string): anchor, remaining bracket depth, comments collected inside.
+    let mut open: Option<(String, i32, Vec<String>)> = None;
+
+    for raw in src.lines() {
+        if let Some((anchor, depth, inner)) = open.as_mut() {
+            let (hash, d) = split_comment(raw, &mut mode);
+            *depth += d;
+            if let Some(h) = hash {
+                inner.push(raw[h..].trim().to_string());
+            }
+            if *depth <= 0 && mode == StrMode::Normal {
+                pending.append(inner);
+                attach(&mut before, anchor.clone(), &mut pending);
+                open = None;
+            }
+            continue;
+        }
+        let t = raw.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.starts_with('#') {
+            pending.push(t.to_string());
+            continue;
+        }
+        let (hash, depth) = split_comment(raw, &mut mode);
+        let code = raw[..hash.unwrap_or(raw.len())].trim();
+        let anchor = if code.starts_with('[') {
+            anchors.header(code)
+        } else {
+            anchors.key(code.split('=').next().unwrap_or(""))
+        };
+        attach(&mut before, anchor.clone(), &mut pending);
+        if let Some(h) = hash {
+            trailing.push((anchor.clone(), raw[h..].trim().to_string()));
+        }
+        if depth > 0 || mode != StrMode::Normal {
+            open = Some((anchor, depth, Vec::new()));
+        }
+    }
+    if let Some((anchor, _, mut inner)) = open {
+        inner.append(&mut pending);
+        attach(&mut before, anchor, &mut inner);
+    }
+    attach(&mut before, EOF.into(), &mut pending);
+
+    let mut anchors = Anchors::default();
+    let mut out = String::with_capacity(canonical.len() + 256);
+    for line in canonical.lines() {
+        let t = line.trim();
+        let anchor = if t.starts_with('[') {
+            Some(anchors.header(t))
+        } else if t.contains('=') {
+            Some(anchors.key(t.split('=').next().unwrap_or("")))
+        } else {
+            None
+        };
+        if let Some(i) = anchor
+            .as_ref()
+            .and_then(|a| before.iter().position(|(x, _)| x == a))
+        {
+            let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+            for c in before.remove(i).1 {
+                let _ = writeln!(out, "{indent}{c}");
+            }
+        }
+        out.push_str(line);
+        if let Some(i) = anchor
+            .as_ref()
+            .and_then(|a| trailing.iter().position(|(x, _)| x == a))
+        {
+            let _ = write!(out, " {}", trailing.remove(i).1);
+        }
+        out.push('\n');
+    }
+    // Anything left (comments below the last line, or above a key the
+    // canonical form renames) still belongs in the file: keep it at the end.
+    let mut first = true;
+    for (_, cs) in before {
+        for c in cs {
+            if first {
+                out.push('\n');
+                first = false;
+            }
+            let _ = writeln!(out, "{c}");
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -938,6 +1170,46 @@ rate_hz = 1
         assert_eq!(from_str(&text).unwrap(), d);
         // Canonical form is a fixed point.
         assert_eq!(to_string(&from_str(&text).unwrap()), text);
+    }
+
+    #[test]
+    fn reformat_keeps_comments() {
+        let src = r#"# Mission header comment.
+# spans several lines.
+
+[mission]
+name = "M"            # the mission name
+version = "1.0.0"
+endianness = "big"
+description = "a # not a comment"
+
+# About EPS_HK.
+[[packet]]
+name = "EPS_HK"
+apid = 0x064
+
+  # field comment
+  [[packet.field]]
+  name = "v"
+  offset_bits = 0
+  type = "u16"
+  calibration = { kind = "table", points = [
+    [1.0, 2.0], # pair
+    [3.0, 4.0],
+  ] }
+"#;
+        let out = reformat(src).unwrap();
+        let mpos = out.find("[mission]").unwrap();
+        assert!(out[..mpos].contains("# Mission header comment."));
+        assert!(out.contains("name = \"M\" # the mission name"));
+        assert!(out.contains("description = \"a # not a comment\""));
+        let i = out.find("# About EPS_HK.").unwrap();
+        assert!(i < out.find("[[packet]]").unwrap());
+        assert!(out.contains("  # field comment\n  [[packet.field]]"));
+        assert!(out.contains("# pair"));
+        assert_eq!(reformat(&out).unwrap(), out, "not a fixed point");
+        // Comment-free input is byte-identical to plain canonical output.
+        assert_eq!(reformat(SPEC).unwrap(), to_string(&from_str(SPEC).unwrap()));
     }
 
     #[test]
