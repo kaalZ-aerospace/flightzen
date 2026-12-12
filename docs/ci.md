@@ -49,7 +49,7 @@ flightzen:
 
 In merge requests the job diffs against the merge base, and findings appear in the merge request's Code Quality widget. Variables: `FLIGHTZEN_DICTIONARIES`, `FLIGHTZEN_LINT_ARGS` (for example `--deny-warnings`), `FLIGHTZEN_DIFF_ARGS` (for example `--allow-breaking`) and `FLIGHTZEN_INSTALL_ARGS` (which source `cargo install` uses; pin a release tag here).
 
-> ⚠️ Unverified: the template's script has been run locally against a real git history, but not yet on a GitLab runner.
+> ⚠️ The script has been verified inside the `rust:1` image the template declares (lint, diff against a merge-base SHA, merged Code Quality report), but not yet on a real GitLab runner.
 
 ## pre-commit
 
@@ -65,7 +65,7 @@ repos:
 
 The first run builds `flightzen` with cargo, so Rust must be installed.
 
-> ⚠️ Unverified: the hook script has been run directly, but not yet through the `pre-commit` tool itself.
+> The hooks are verified through the `pre-commit` tool itself: `lint` fails on findings, `fmt` reports non-canonical files and `fmt-fix` rewrites them.
 
 ## Any other CI
 
