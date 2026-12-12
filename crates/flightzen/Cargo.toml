@@ -22,7 +22,7 @@ default = ["xlsx"]
 xlsx = ["dep:calamine"]
 
 [dependencies]
-flightzen-core = { path = "../flightzen-core", version = "0.1.0" }
+flightzen-core = { path = "../flightzen-core", version = "0.2.0" }
 calamine = { version = "0.40", optional = true, default-features = false }
 
 [lints]

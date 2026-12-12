@@ -14,7 +14,7 @@ Calm before flight: catch dictionary errors on the ground, so nothing surprises 
 
 FlightZen treats your telemetry and telecommand definitions like source code. Keep them in a `.flightzen` file, lint them in CI, and decode CCSDS packets and frames against them.
 
-> Status: v0.1.0, first public release. Interfaces may change before 1.0; breaking changes are listed in the [changelog](CHANGELOG.md).
+> Status: v0.2.0. Interfaces may change before 1.0; breaking changes are listed in the [changelog](CHANGELOG.md).
 
 ## What it does
 
@@ -22,12 +22,12 @@ FlightZen treats your telemetry and telecommand definitions like source code. Ke
 | :--- | :--- | :--- |
 | `flightzen lint` | Overlapping bit fields, APID collisions, impossible lengths, endianness mistakes, missing units, non-monotonic calibrations, out-of-range limits | ✅ |
 | `flightzen decode` | Space packets or TM frames to JSONL/CSV; flags `CRC_FAIL`, `SEQ_GAP`, `LEN_MISMATCH` | ✅ |
-| `flightzen import` | Spreadsheet ICD (CSV / XLSX), XTCE 1.2 or cFS EDS (`.xml`), an F Prime JSON dictionary (`.json`), or C header structs (`.h`) to `.flightzen`; anything the source can say that the model cannot is reported, never guessed | ✅ (XTCE, EDS, F Prime, C: unreleased) |
+| `flightzen import` | Spreadsheet ICD (CSV / XLSX), XTCE 1.2 or cFS EDS (`.xml`), an F Prime JSON dictionary (`.json`), or C header structs (`.h`) to `.flightzen`; anything the source can say that the model cannot is reported, never guessed | ✅ |
 | `flightzen fmt` | Rewrite a dictionary in canonical form | ✅ |
 | `flightzen diff` | Classify dictionary changes as PATCH / MINOR / BREAKING; exits non-zero on breaking changes (CI gate) | ✅ |
 | `flightzen explain` | Paste hex, get a bit-by-bit breakdown; also runs in the browser [playground](playground/) | ✅ |
-| CI integration | GitHub Action, GitLab CI template and pre-commit hooks; `--format github` / `gitlab` annotate the exact dictionary line ([docs](docs/ci.md)) | ✅ (unreleased) |
-| `flightzen gen` | A C99 header, a Python module or an XTCE 1.2 document from the dictionary; generated decoders match `flightzen decode` bit for bit ([docs](docs/codegen.md)) | ✅ (unreleased) |
+| CI integration | GitHub Action, GitLab CI template and pre-commit hooks; `--format github` / `gitlab` annotate the exact dictionary line ([docs](docs/ci.md)) | ✅ |
+| `flightzen gen` | A C99 header, a Python module or an XTCE 1.2 document from the dictionary; generated decoders match `flightzen decode` bit for bit ([docs](docs/codegen.md)) | ✅ |
 
 ## 10-second demo
 

@@ -4,6 +4,8 @@ All notable changes to FlightZen. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-12
+
 ### Added
 
 - **XTCE 1.2 import**: `flightzen import mission.xml` reads an XTCE `SpaceSystem` (nested systems, sequence-container inheritance with APID restrictions, meta-commands with argument assignments, integer/float/enumerated/boolean types, polynomial and linear-spline calibrators, units, static alarm ranges, valid ranges, little-endian encodings). Everything outside the v0 model (strings, arrays, aggregates, dynamic sizes, include conditions, context alarms) is reported as a note, never guessed. A PUS-C TC header in the base meta-commands becomes `pus_tc_v2` with the assigned service and subservice; a PUS-C TM header in the base containers becomes `pus_tm_v2` with the restricted service and subservice when the onboard time code is given (`--cuc`, `--epoch`); a restriction on one data field becomes `id`. `--mission` and `--version` are optional for XTCE.
