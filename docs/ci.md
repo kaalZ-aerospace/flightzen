@@ -31,8 +31,13 @@ Findings appear as annotations on the dictionary lines in the pull request, and 
 | `allow-breaking` | `false` | Accept breaking changes when the version has a major bump |
 | `version-check` | `true` | Fail when the version bump is too small for the changes |
 | `deny-warnings` | `false` | Fail on lint warnings too |
+| `version` | `latest` | Release tag to run (e.g. `v0.2.0`); prebuilt binaries are downloaded when available |
 
-Output `result` is `pass` or `fail`. The action builds `flightzen` from its own source with cargo, which is why it needs a Rust toolchain, and caches the build per version (about a minute the first time). Prebuilt binaries will replace the build once releases ship them.
+Output `result` is `pass` or `fail`. The action first tries to download the
+prebuilt binary for the runner's OS/arch from the release matching `version`
+(checksum-verified when the `.sha256` asset exists), and falls back to building
+`flightzen` from its own source with cargo — which is why a Rust toolchain is
+still recommended. Either way the result is cached per version.
 
 ## GitLab CI
 

@@ -28,6 +28,12 @@ inputs:
   deny-warnings:
     description: Fail on lint warnings, not only errors.
     default: "false"
+  version:
+    description: >-
+      FlightZen release tag to run (e.g. `v0.2.0`), or `latest`. Prebuilt
+      binaries are downloaded when available; otherwise the CLI is built from
+      source with cargo.
+    default: "latest"
 
 outputs:
   result:
@@ -44,8 +50,23 @@ runs:
         path: ${{ runner.temp }}/flightzen-action
         key: flightzen-action-${{ runner.os }}-${{ runner.arch }}-${{ github.action_ref || github.sha }}
 
-    - name: Build flightzen
+    - name: Download flightzen binary
       if: steps.cache.outputs.cache-hit != 'true'
+      id: download
+      shell: bash
+      env:
+        ROOT: ${{ runner.temp }}/flightzen-action
+        FZ_VERSION: ${{ inputs.version }}
+      run: |
+        if bash "$GITHUB_ACTION_PATH/ci/download-binary.sh"; then
+          echo "hit=true" >>"$GITHUB_OUTPUT"
+        else
+          echo "hit=false" >>"$GITHUB_OUTPUT"
+          echo "::notice title=FlightZen::no prebuilt binary for this runner (or version); building from source"
+        fi
+
+    - name: Build flightzen
+      if: steps.cache.outputs.cache-hit != 'true' && steps.download.outputs.hit != 'true'
       shell: bash
       env:
         ROOT: ${{ runner.temp }}/flightzen-action

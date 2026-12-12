@@ -28,6 +28,7 @@ FlightZen treats your telemetry and telecommand definitions like source code. Ke
 | `flightzen explain` | Paste hex, get a bit-by-bit breakdown; also runs in the browser [playground](playground/) | ✅ |
 | CI integration | GitHub Action, GitLab CI template and pre-commit hooks; `--format github` / `gitlab` annotate the exact dictionary line ([docs](docs/ci.md)) | ✅ |
 | `flightzen gen` | A C99 header, a Python module or an XTCE 1.2 document from the dictionary; generated decoders match `flightzen decode` bit for bit ([docs](docs/codegen.md)) | ✅ |
+| `flightzen completions` | Print a completion script for bash, zsh, fish or powershell | ✅ |
 
 ## 10-second demo
 
@@ -68,10 +69,38 @@ $ echo $?
 1
 ```
 
+## Install
+
+Prebuilt binaries are attached to each [release](https://github.com/kaalZ-aerospace/flightzen/releases) — no Rust toolchain needed:
+
+```bash
+# linux x86_64 (static musl build); see the release page for macOS and Windows
+curl -LO https://github.com/kaalZ-aerospace/flightzen/releases/latest/download/flightzen-x86_64-unknown-linux-musl.tar.gz
+curl -LO https://github.com/kaalZ-aerospace/flightzen/releases/latest/download/flightzen-x86_64-unknown-linux-musl.tar.gz.sha256
+sha256sum -c flightzen-x86_64-unknown-linux-musl.tar.gz.sha256   # verify checksum
+tar -xzf flightzen-x86_64-unknown-linux-musl.tar.gz
+sudo mv flightzen /usr/local/bin/
+```
+
+Each archive also ships the shell completions; or generate them on the fly:
+
+```bash
+flightzen completions bash > ~/.local/share/bash-completion/completions/flightzen
+flightzen completions zsh  > "${fpath[1]}/_flightzen"
+flightzen completions fish > ~/.config/fish/completions/flightzen.fish
+flightzen completions powershell   # paste into $PROFILE
+```
+
+Or build from source (Rust 1.85+):
+
+```bash
+cargo install --path crates/flightzen     # from a clone
+cargo install flightzen                   # once published on crates.io
+```
+
 ## Quick start
 
 ```bash
-cargo install --path crates/flightzen
 flightzen lint fixtures/kz-sim-1.flightzen
 flightzen decode --dict fixtures/kz-sim-1.flightzen fixtures/packets/nominal.hex
 flightzen decode --dict fixtures/kz-sim-1.flightzen --frames fixtures/frames/nominal.hex --format csv
