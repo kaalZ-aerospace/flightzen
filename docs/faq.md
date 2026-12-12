@@ -1,0 +1,160 @@
+# FAQ
+
+Answers organised by where you sit in a mission. If your question is not
+here, [open an issue](https://github.com/kaalZ-aerospace/flightzen/issues/new/choose)
+— the answer usually becomes a doc improvement or a feature.
+
+## Everyone
+
+**What is FlightZen?**
+Spacecraft packet dictionaries as code. Your telemetry and telecommand
+definitions live in a `.flightzen` file — a strict TOML subset that diffs
+cleanly in git — and the CLI lints it, decodes CCSDS packets and TM frames
+against it, explains hex bit-by-bit, diffs versions, and imports/exports
+the formats you already have.
+
+**Who makes it?**
+[kaalZ aerospace](https://github.com/kaalZ-aerospace), a People of Product
+venture. Apache-2.0, free forever, no telemetry, nothing phones home.
+
+**What does it deliberately not do?**
+Replay engines, verdict/command-checking logic, storage, multi-user
+servers, auth, reports. FlightZen is the *grammar* of spacecraft packets —
+those features belong to mission-operations products, not a shared
+dictionary core. That boundary is what keeps it safe to adopt.
+
+**Is it flight-proven?**
+It is a ground-side developer tool today, tested against CCSDS standards,
+NASA cFS EDS and F Prime data, and ~6M fuzz runs with zero crashes. The
+`no_std` core is designed to run onboard eventually, but it is not
+qualified flight software — treat it accordingly.
+
+## Flight software & embedded engineers
+
+**Can it run onboard?**
+`flightzen-core` is `no_std` + `alloc`, zero dependencies, no `unsafe`,
+and CI builds it for `thumbv7em-none-eabihf`. It never reads the clock,
+the environment or randomness — everything comes from packet bytes, so it
+is deterministic across hosts and platforms.
+
+**Will decoding differ between my desktop and the target?**
+No. Calibrations use Horner/linear maths only — no `sin`, `exp` or `powf`,
+so nothing depends on the platform `libm`. Same bytes + same dictionary =
+bit-identical output, which is why the golden fixtures work.
+
+**What about time?**
+Onboard time (CUC/CDS) decodes to TAI nanoseconds since 1958-01-01 using
+the dictionary's epoch. UTC appears only at the UI layer. Onboard time and
+ground receive time stay separate values.
+
+**Can I generate onboard code?**
+`flightzen gen --target c` emits one C99 header: raw-value struct,
+`decode`/`encode` via shifts and masks (independent of compiler and host
+endianness), engineering-value functions, `init` for command defaults.
+`-ffp-contract=off` keeps results bit-identical.
+
+## Ground segment & mission operations
+
+**How do I get telemetry out?**
+`decode` writes JSONL or CSV — pipe it into whatever pipeline you run.
+Idle packets, VC demux, OCF and FECF on frames, and nine stable anomaly
+codes (`CRC_FAIL`, `SEQ_GAP`, `LEN_MISMATCH`, ...) are all handled.
+
+**We run COSMOS / YAMCS / Open MCT — is this a replacement?**
+No, and it isn't trying to be. FlightZen is the dictionary and decoding
+*core*; it does not ship a UI, a server or a plugin system. Use it where
+those tools are weak: versioned dictionaries in git, breaking-change gates
+in CI, generated bindings, and a reproducible decoder you can embed in
+scripts and services.
+
+**Can I debug one weird packet quickly?**
+That's what `explain` is for: paste hex, see every bit, with problems
+flagged in place — or open the zero-install [browser playground](../playground/).
+
+## Systems engineers & ICD authors
+
+**We keep the ICD in a spreadsheet — why change?**
+You don't have to change your source: `flightzen import ICD.xlsx` produces
+the dictionary. What changes is what happens next — the dictionary becomes
+reviewable text in git, linted for the mistakes spreadsheets can't see
+(overlapping fields, APID collisions, impossible lengths), and `diff`
+blocks breaking changes from merging silently.
+
+**We already use XTCE.**
+FlightZen imports XTCE 1.2 (`import mission.xml`) and exports it
+(`gen --target xtce`), so it fits an XTCE toolchain. The difference is
+ergonomics: `.flightzen` is a small strict TOML file a human can write,
+review and diff without XML tooling; anything the model cannot express is
+reported as a note on import, never guessed.
+
+**EDS? F Prime? C headers?**
+Yes: cFS EDS (NASA's own data sheets verified), F Prime JSON dictionaries,
+and C header structs — including packed bit-fields, so your dictionary can
+be generated from the headers flight software already compiles.
+
+## Test & verification (AIT) engineers
+
+**How does this help during integration?**
+`explain` for the "what does this byte mean" moments, `decode --fail-on-anomaly`
+to fail a script on `CRC_FAIL`/`SEQ_GAP`, and `gen --target python` for
+stdlib-only decoder modules in EGSE scripts — no package installs on the
+test bench.
+
+**Is it reproducible?**
+Deterministic by design; golden fixtures in `fixtures/` pin the reference
+mission's decode output, and release archives carry SHA-256 checksums.
+
+## CubeSat, NewSpace & university teams
+
+**Do I need infrastructure or a budget?**
+No. One static binary (or `cargo install`), one text file. The shipped
+`KZ-SIM-1` reference mission — a full synthetic 6U cubesat — gives you a
+working dictionary to copy from, and the playground teaches the packet
+layout in a browser.
+
+**We're students — is CCSDS knowledge assumed?**
+Minimal. `explain` shows you what every bit means as you go; the
+dictionary format doc reads top-to-bottom; lint errors tell you what to
+fix and where.
+
+## Engineering managers
+
+**What's the risk of depending on this?**
+Low switching cost: the core is a file format plus a decoder, Apache-2.0,
+with zero dependencies — you could vendor `flightzen-core` and maintain it
+yourself tomorrow. The failure mode it prevents (a moved field reaching
+integration, an ICD version that drifted from the code) is the expensive
+one it exists to catch in CI.
+
+**Open core? Will the useful part go proprietary?**
+The grammar, codec, decoders, importers and generators are the open
+product. Mission-operations features (replay, verdicts, storage) are out
+of scope *by charter* — they will never be merged here, so the repo cannot
+be quietly downgraded later.
+
+## Contributors
+
+**How do I help?**
+[CONTRIBUTING.md](../CONTRIBUTING.md) covers build/test, how to add a lint
+rule (FZ codes are stable — never renumber), and the data rules. Small,
+focused PRs; synthetic data only — never real ICDs or captures.
+
+## Compared with
+
+| Alternative | Where FlightZen differs |
+| :--- | :--- |
+| Spreadsheet ICDs | Same source of truth, but reviewable, linted, diffed and CI-gated — and `import` means you keep the spreadsheet workflow if you want it |
+| XTCE XML | Import/export, but a human-scale TOML file you can read, write and review without tooling |
+| COSMOS / YAMCS / Open MCT | Not a ground system — the embeddable dictionary + decode core those workflows lack |
+| In-house scripts | Replaces the unmaintained decoder with a tested, fuzzed, documented one — and generated C/Python bindings |
+
+## Tell us what would make it more useful
+
+This FAQ — and the roadmap — grows from real use. Role, workflow, what
+you tried, what you wished for:
+
+- [Issues](https://github.com/kaalZ-aerospace/flightzen/issues/new/choose):
+  bug, feature request, dictionary question, or the **Feedback** template.
+- Email `team@theproduct.city`.
+- Synthetic examples only, please — no real ICDs, captures or
+  export-controlled material.

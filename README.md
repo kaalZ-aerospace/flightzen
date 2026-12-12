@@ -100,6 +100,8 @@ cargo install flightzen                   # once published on crates.io
 
 ## Quick start
 
+New here? [docs/getting-started.md](docs/getting-started.md) walks through install to CI in about five minutes, and [docs/faq.md](docs/faq.md) answers by role — flight software, ground segment, systems, test, managers and contributors.
+
 ```bash
 flightzen lint fixtures/kz-sim-1.flightzen
 flightzen decode --dict fixtures/kz-sim-1.flightzen fixtures/packets/nominal.hex
@@ -199,4 +201,4 @@ By contributing to this repository, you confirm that your contributions are orig
 
 ## License
 
-Copyright 2026 People of Product. Licensed under the [Apache License, Version 2.0](LICENSE).
+FlightZen is a [kaalZ aerospace](https://github.com/kaalZ-aerospace) product. Copyright 2026 People of Product. Licensed under the [Apache License, Version 2.0](LICENSE) — the license covers the code and documentation, not the FlightZen or kaalZ aerospace names and logos (see [NOTICE](NOTICE)).

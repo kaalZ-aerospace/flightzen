@@ -1,0 +1,43 @@
+name: Feedback
+description: Tell us how FlightZen works for you — what landed, what's missing, what would make it more useful for your mission.
+title: "[Feedback]: "
+labels: [feedback]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time. Honest, specific feedback — including
+        "this didn't work for us" — shapes what gets built next.
+
+  - type: input
+    id: role
+    attributes:
+      label: Your role
+      description: e.g. flight software, ground segment, systems engineering, AIT/test, student
+    validations:
+      required: false
+
+  - type: textarea
+    id: context
+    attributes:
+      label: What are you using FlightZen for?
+      description: Mission phase, the toolchain it sits in, what you tried.
+    validations:
+      required: false
+
+  - type: textarea
+    id: feedback
+    attributes:
+      label: What worked, what didn't, what's missing?
+      description: Be as specific as you can — commands run, expected vs actual behaviour, docs that sent you the wrong way.
+    validations:
+      required: true
+
+  - type: textarea
+    id: example
+    attributes:
+      label: Anything you can share?
+      description: A sanitised dictionary snippet or hex line helps us reproduce it.
+      value: "Never paste real ICDs, real captures or export-controlled material (see CONTRIBUTING.md)."
+    validations:
+      required: false

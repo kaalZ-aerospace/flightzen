@@ -4,6 +4,19 @@ All notable changes to FlightZen. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+### Added
+
+- `flightzen completions bash|zsh|fish|powershell`: prints a completion script. Release archives ship pre-generated copies next to the binary.
+- `lint` and `diff` emit one finding in `--format github`/`gitlab`/`json` when a dictionary fails to parse, pointing at the offending line.
+- [docs/getting-started.md](docs/getting-started.md): install to CI in about five minutes. [docs/faq.md](docs/faq.md): answers by role — flight software, ground segment, systems, test, managers, contributors.
+- A `Feedback` issue template for "how it went" notes.
+
+### Changed
+
+- `fmt` preserves comments: `dict::reformat` splices the canonical layout into the original text, keeping comments attached to their section or field; it falls back to plain canonical output when the parsed structure differs.
+- The GitHub Action downloads a checksum-verified prebuilt binary when one exists for the runner (`version` input, default `latest`), falling back to building from source.
+- Release workflow (`release.yml`): tag pushes build CLI binaries for linux/musl, macOS (x86_64, arm64) and Windows, with `.sha256` checksums, published on the GitHub release.
+
 ## [0.2.0] - 2026-12-12
 
 ### Added
