@@ -14,6 +14,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 mod ci;
+mod completions;
 mod json;
 #[cfg(feature = "xlsx")]
 mod xlsx;
@@ -37,6 +38,7 @@ Usage:
                  [--no-version-check]
   flightzen fmt <DICT>... [--check | --write]
   flightzen gen <DICT> --target c|python|xtce [-o <OUT>]
+  flightzen completions bash|zsh|fish|powershell
   flightzen rules
   flightzen --help | --version
 
@@ -1074,6 +1076,25 @@ fn cmd_fmt(mut a: Args) -> CliResult {
     Ok(u8::from(differ))
 }
 
+/// `flightzen completions bash|zsh|fish|powershell`: shell completion script.
+fn cmd_completions(a: Args) -> CliResult {
+    let pos = a.positionals(1)?;
+    let Some(shell) = pos.first() else {
+        return Err(usage_err(
+            "completions needs a shell: bash|zsh|fish|powershell",
+        ));
+    };
+    match completions::script(shell) {
+        Some(s) => {
+            write_out(s)?;
+            Ok(0)
+        }
+        None => Err(usage_err(format!(
+            "unknown shell `{shell}` (try bash, zsh, fish or powershell)"
+        ))),
+    }
+}
+
 fn cmd_rules() -> CliResult {
     let mut s = String::new();
     for (code, what) in lint::RULES {
@@ -1109,6 +1130,7 @@ fn run(argv: Vec<String>) -> CliResult {
         Some("explain") => cmd_explain(args),
         Some("fmt") => cmd_fmt(args),
         Some("gen") => cmd_gen(args),
+        Some("completions") => cmd_completions(args),
         Some("rules") => cmd_rules(),
         Some(other) => Err(usage_err(format!("unknown command `{other}`"))),
     }
