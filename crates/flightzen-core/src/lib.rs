@@ -7,7 +7,7 @@
 //! bit codec, XTCE and EDS import, CCSDS Space Packet and TM Transfer Frame parsers, CRC-16-CCITT,
 //! CCSDS time codes, dictionary lint and packet decoding.
 //!
-//! Design invariants (see `CLAUDE.md`):
+//! Design invariants (see `CONTRIBUTING.md`):
 //!
 //! * `no_std` + `alloc`, zero dependencies: it can run onboard and in WASM.
 //! * Deterministic: same bytes + same dictionary gives the same output on any

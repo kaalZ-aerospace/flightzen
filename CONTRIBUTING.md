@@ -24,6 +24,9 @@ CI runs all three on Linux, macOS and Windows. It also builds `flightzen-core` f
 
 - **`flightzen-core` stays `no_std` + `alloc` with zero dependencies.**
 - **Deterministic:** the same bytes and dictionary give the same output everywhere. Never read the clock.
+- **Time is TAI inside.** Onboard time decodes to TAI nanoseconds since the dictionary epoch; UTC only at the UI.
+- **The dictionary is the single source of truth.** Decoders and fixtures derive from the `.flightzen` file; never hand-copy field layouts.
+- **Model v0 is additive-only.** Types in `crates/flightzen-core/src/model.rs` may gain fields but never change meaning; anything else bumps `MODEL_VERSION`.
 - **Never panic on input.** Parsers return errors. New parsing code needs a property test or a fuzz target.
 - **No `unsafe`** (the WASM crate's exports are the only exception, and they contain no `unsafe` blocks).
 
