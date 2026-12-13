@@ -7,3 +7,9 @@ fuzz/coverage/
 *.bin
 data/
 .DS_Store
+docker/amd64/
+docker/arm64/
+docker/flightzen
+__pycache__/
+*.whl
+crates/flightzen-py/target/

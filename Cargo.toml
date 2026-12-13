@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/flightzen-core", "crates/flightzen", "wasm"]
-exclude = ["fuzz"]
+exclude = ["fuzz", "crates/flightzen-py"]
 
 [workspace.package]
 version = "0.2.1"

@@ -72,14 +72,77 @@ jobs:
           if command -v sha256sum >/dev/null; then s256=sha256sum
           else s256="shasum -a 256"; fi
           (cd dist && $s256 "$(basename "$asset")" > "$(basename "$asset").sha256")
+          # Offline bundle: everything a ground network needs without a network —
+          # binary, man page, completions, all docs and the KZ-SIM-1 fixtures.
+          bundle="$(mktemp -d)/$name-offline"
+          mkdir -p "$bundle"
+          cp -R "$pkg/." "$bundle/"
+          cp -R docs fixtures "$bundle/"
+          if [ "$bin" = "flightzen.exe" ]; then
+            if command -v 7z >/dev/null; then
+              (cd "$bundle" && 7z a -tzip "$GITHUB_WORKSPACE/dist/$name-offline.zip" . >/dev/null)
+            else
+              (cd "$bundle" && powershell -NoProfile -Command "Compress-Archive -Path '*' -DestinationPath '$GITHUB_WORKSPACE/dist/$name-offline.zip'")
+            fi
+            (cd dist && $s256 "$name-offline.zip" > "$name-offline.zip.sha256")
+          else
+            tar -czf "dist/$name-offline.tar.gz" -C "$bundle" .
+            (cd dist && $s256 "$name-offline.tar.gz" > "$name-offline.tar.gz.sha256")
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.target }}
           path: dist/
           if-no-files-found: error
 
+  wheels:
+    # abi3 wheels for the `flightzen` Python package (cp39+).
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            container: quay.io/pypa/manylinux_2_28_x86_64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            container: quay.io/pypa/manylinux_2_28_aarch64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container || null }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist --manifest-path crates/flightzen-py/Cargo.toml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  sdist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist --manifest-path crates/flightzen-py/Cargo.toml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/
+          if-no-files-found: error
+
   release:
-    needs: build
+    needs: [build, wheels, sdist]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4 # --generate-notes diffs against the previous tag

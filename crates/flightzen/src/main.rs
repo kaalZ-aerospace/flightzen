@@ -2,10 +2,10 @@
 //!
 //! FlightZen: spacecraft packet dictionaries as code.
 
-use flightzen_core::decode::{Anomaly, DecodedPacket, Decoder, Definition, Event};
+use flightzen_core::decode::Decoder;
 use flightzen_core::lint;
 use flightzen_core::{
-    bits::Raw, cheader, codegen, dict, diff, eds, explain, fprime, hex, icd, xtce, Dictionary,
+    cheader, codegen, dict, diff, eds, explain, fprime, hex, icd, json, report, xtce, Dictionary,
     Endianness, TimeCode, Version,
 };
 use std::fmt::Write as _;
@@ -15,7 +15,6 @@ use std::process::ExitCode;
 
 mod ci;
 mod completions;
-mod json;
 #[cfg(feature = "xlsx")]
 mod xlsx;
 
@@ -198,18 +197,7 @@ fn load_issue(format: &str, path: &str, e: &dict::DictError) -> Option<String> {
     match format {
         "github" => Some(ci::github("error", path, e.line, "dictionary", &msg)),
         "gitlab" => Some(ci::gitlab("dictionary", "critical", path, e.line, &msg)),
-        "json" => {
-            let mut o = json::Obj::new();
-            o.str("file", path);
-            o.str("code", "PARSE");
-            o.str("severity", "error");
-            if let Some(l) = e.line {
-                o.num("line", l);
-            }
-            o.str("path", &e.path);
-            o.str("message", &msg);
-            Some(o.finish() + "\n")
-        }
+        "json" => Some(report::parse_issue_json(path, e) + "\n"),
         _ => None,
     }
 }
@@ -293,16 +281,9 @@ fn cmd_lint(mut a: Args) -> CliResult {
                 );
             }
             "json" => {
+                let file = (paths.len() > 1).then_some(path.as_str());
                 for x in &diags {
-                    let mut o = json::Obj::new();
-                    if paths.len() > 1 {
-                        o.str("file", path);
-                    }
-                    o.str("code", x.code);
-                    o.str("severity", x.severity.as_str());
-                    o.str("path", &x.path);
-                    o.str("message", &x.message);
-                    s.push_str(&o.finish());
+                    s.push_str(&report::lint_finding_json(x, file));
                     s.push('\n');
                 }
             }
@@ -353,151 +334,6 @@ fn cmd_lint(mut a: Args) -> CliResult {
 // ---------------------------------------------------------------------------
 // decode
 
-fn raw_json(r: Raw) -> String {
-    match r {
-        Raw::Uint(u) => u.to_string(),
-        Raw::Int(i) => i.to_string(),
-        Raw::Float(f) => json::float(f),
-    }
-}
-
-fn raw_text(r: Raw) -> String {
-    match r {
-        Raw::Uint(u) => u.to_string(),
-        Raw::Int(i) => i.to_string(),
-        Raw::Float(f) => format!("{f:?}"),
-    }
-}
-
-fn anomaly_json(a: &Anomaly) -> String {
-    let mut o = json::Obj::new();
-    o.str("code", a.code());
-    match *a {
-        Anomaly::CrcFail { computed, received } => {
-            o.str("computed", &format!("0x{computed:04X}"));
-            o.str("received", &format!("0x{received:04X}"));
-        }
-        Anomaly::SeqGap {
-            expected,
-            received,
-            missing,
-        } => {
-            o.num("expected", expected);
-            o.num("received", received);
-            o.num("missing", missing);
-        }
-        Anomaly::LenMismatch { expected, actual } => {
-            o.num("expected", expected);
-            o.num("actual", actual);
-        }
-        Anomaly::FieldOutOfBounds { field } => o.num("field", field),
-        Anomaly::VcFrameGap {
-            vcid,
-            expected,
-            received,
-        } => {
-            o.num("vcid", vcid);
-            o.num("expected", expected);
-            o.num("received", received);
-        }
-        Anomaly::VcDiscarded { vcid, octets } => {
-            o.num("vcid", vcid);
-            o.num("octets", octets);
-        }
-        Anomaly::UnknownPacket | Anomaly::BadSecondaryHeader | Anomaly::Malformed => {}
-    }
-    o.finish()
-}
-
-fn packet_json(p: &DecodedPacket<'_>, d: &Dictionary, frames: bool) -> String {
-    let mut o = json::Obj::new();
-    o.num(if frames { "frame" } else { "offset" }, p.position);
-    o.num("apid", p.header.apid);
-    match p.definition {
-        Some(def) => o.str("name", def.name()),
-        None => o.raw("name", "null"),
-    }
-    o.str("type", if p.header.is_telecommand { "TC" } else { "TM" });
-    o.num("seq", p.header.seq_count);
-    o.num("seq_flags", p.header.seq_flags);
-    o.num("length", p.length);
-    if let Some(pus) = p.pus {
-        o.num("service", pus.service);
-        o.num("subservice", pus.subservice);
-    }
-    if let Some(t) = p.onboard_time {
-        o.num("onboard_tai_ns", t.tai_ns);
-    }
-    o.str("dictionary_version", &d.mission.version.to_string());
-    let anomalies: Vec<String> = p.anomalies.iter().map(anomaly_json).collect();
-    o.raw("anomalies", &format!("[{}]", anomalies.join(",")));
-    let mut vals = json::Obj::new();
-    for v in &p.values {
-        let mut x = json::Obj::new();
-        x.raw("raw", &raw_json(v.raw));
-        match v.eng {
-            Some(e) => x.raw("eng", &json::float(e)),
-            None => x.raw("eng", "null"),
-        }
-        if let Some(u) = v.unit {
-            x.str("unit", u);
-        }
-        if let Some(s) = v.state {
-            x.str("state", s);
-        }
-        if let Some(l) = v.limit {
-            x.str("limit", l.as_str());
-        }
-        vals.raw(v.name, &x.finish());
-    }
-    o.raw("values", &vals.finish());
-    o.finish()
-}
-
-const CSV_HEADER: &str =
-    "position,packet,apid,type,seq,onboard_tai_ns,param,raw,eng,unit,state,limit,anomalies\n";
-
-fn csv_field(s: &str) -> String {
-    if s.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s.to_string()
-    }
-}
-
-fn packet_csv(p: &DecodedPacket<'_>, out: &mut String) {
-    let name = p.definition.as_ref().map_or("", Definition::name);
-    let codes: Vec<&str> = p.anomalies.iter().map(Anomaly::code).collect();
-    let codes = codes.join(";");
-    let time = p
-        .onboard_time
-        .map_or(String::new(), |t| t.tai_ns.to_string());
-    let prefix = format!(
-        "{},{},{},{},{},{}",
-        p.position,
-        csv_field(name),
-        p.header.apid,
-        if p.header.is_telecommand { "TC" } else { "TM" },
-        p.header.seq_count,
-        time
-    );
-    if p.values.is_empty() {
-        let _ = writeln!(out, "{prefix},,,,,,,{codes}");
-    }
-    for v in &p.values {
-        let _ = writeln!(
-            out,
-            "{prefix},{},{},{},{},{},{},{codes}",
-            csv_field(v.name),
-            raw_text(v.raw),
-            v.eng.map_or(String::new(), |e| format!("{e:?}")),
-            csv_field(v.unit.unwrap_or("")),
-            csv_field(v.state.unwrap_or("")),
-            v.limit.map_or("", |l| l.as_str()),
-        );
-    }
-}
-
 fn cmd_decode(mut a: Args) -> CliResult {
     let dict_path = a
         .value(&["--dict", "-d"])?
@@ -532,36 +368,12 @@ fn cmd_decode(mut a: Args) -> CliResult {
         dec.decode_packets(&bytes)
     };
 
-    let mut out = String::new();
-    if format == "csv" {
-        out.push_str(CSV_HEADER);
-    }
-    let mut anomalies = 0usize;
-    for e in &events {
-        match e {
-            Event::Packet(p) => {
-                anomalies += p.anomalies.len();
-                if format == "csv" {
-                    packet_csv(p, &mut out);
-                } else {
-                    out.push_str(&packet_json(p, &d, frames));
-                    out.push('\n');
-                }
-            }
-            Event::Anomaly { position, anomaly } => {
-                anomalies += 1;
-                if format == "csv" {
-                    let _ = writeln!(out, "{position},,,,,,,,,,,,{}", anomaly.code());
-                } else {
-                    let mut o = json::Obj::new();
-                    o.num(if frames { "frame" } else { "offset" }, position);
-                    o.raw("anomaly", &anomaly_json(anomaly));
-                    out.push_str(&o.finish());
-                    out.push('\n');
-                }
-            }
-        }
-    }
+    let out = if format == "csv" {
+        report::events_csv(&events)
+    } else {
+        report::events_jsonl(&events, &d, frames)
+    };
+    let anomalies = report::anomaly_count(&events);
     write_out(&out)?;
     Ok(u8::from(fail_on_anomaly && anomalies > 0))
 }
@@ -827,27 +639,13 @@ fn cmd_explain(mut a: Args) -> CliResult {
         "json" => write_out(&(e.to_json() + "\n"))?,
         other => return Err(usage_err(format!("unknown explain format `{other}`"))),
     }
-    let bad = !e.problems.is_empty()
-        || e.sections.iter().flat_map(|s| &s.rows).any(|r| {
-            r.problem
-                .as_deref()
-                .is_some_and(|p| !p.starts_with("WARN") && !p.starts_with("ALARM"))
-        });
-    Ok(u8::from(bad))
+    Ok(u8::from(report::explain_fails(&e)))
 }
 
 // ---------------------------------------------------------------------------
 // diff
 
-fn bump_text(b: diff::Bump) -> &'static str {
-    match b {
-        diff::Bump::None => "no bump",
-        diff::Bump::Patch => "a patch bump",
-        diff::Bump::Minor => "a minor bump",
-        diff::Bump::Major => "a major bump",
-        diff::Bump::Downgrade => "a downgrade",
-    }
-}
+use report::bump_text;
 
 fn cmd_diff(mut a: Args) -> CliResult {
     let format = a.value(&["--format"])?.unwrap_or_else(|| "text".into());
@@ -889,7 +687,7 @@ fn cmd_diff(mut a: Args) -> CliResult {
     let breaking = r.count(diff::Class::Breaking);
     let version_ok = no_version_check || r.version_ok();
     let breaking_ok = breaking == 0 || (allow_breaking && r.bump() == diff::Bump::Major);
-    let fail = !version_ok || !breaking_ok;
+    let fail = report::diff_fails(&r, allow_breaking, no_version_check);
     let class = r.class().map_or("NONE", diff::Class::as_str);
     let mut s = String::new();
     match format.as_str() {
@@ -936,27 +734,7 @@ fn cmd_diff(mut a: Args) -> CliResult {
             }
         }
         "json" => {
-            let mut o = json::Obj::new();
-            o.str("class", class);
-            o.str("old_version", &r.old_version.to_string());
-            o.str("new_version", &r.new_version.to_string());
-            o.str("declared_bump", bump_text(r.bump()));
-            o.str("required_bump", bump_text(r.required_bump()));
-            o.raw("version_ok", if r.version_ok() { "true" } else { "false" });
-            o.raw("pass", if fail { "false" } else { "true" });
-            let changes: Vec<String> = r
-                .changes
-                .iter()
-                .map(|c| {
-                    let mut x = json::Obj::new();
-                    x.str("class", c.class.as_str());
-                    x.str("path", &c.path);
-                    x.str("message", &c.message);
-                    x.finish()
-                })
-                .collect();
-            o.raw("changes", &format!("[{}]", changes.join(",")));
-            s.push_str(&o.finish());
+            s.push_str(&report::diff_json(&r, fail));
             s.push('\n');
         }
         "github" | "gitlab" => {

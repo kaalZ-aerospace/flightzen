@@ -1,0 +1,52 @@
+name: Publish Docker image
+
+# Pushes ghcr.io/kaalz-aerospace/flightzen built from the static musl binaries
+# attached to a GitHub release.
+#
+# Gated: manual dispatch + the `ghcr` environment's required reviewers.
+# Authenticates with the built-in GITHUB_TOKEN (packages: write) — no PATs.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "release tag to publish (e.g. v0.3.0)"
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: ghcr
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download release binaries
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          mkdir -p docker/amd64 docker/arm64
+          gh release download "${{ inputs.tag }}" \
+            --pattern "flightzen-x86_64-unknown-linux-musl.tar.gz" --dir /tmp/dl
+          tar -xzf /tmp/dl/flightzen-x86_64-unknown-linux-musl.tar.gz -C docker/amd64 ./flightzen
+          gh release download "${{ inputs.tag }}" \
+            --pattern "flightzen-aarch64-unknown-linux-musl.tar.gz" --dir /tmp/dl
+          tar -xzf /tmp/dl/flightzen-aarch64-unknown-linux-musl.tar.gz -C docker/arm64 ./flightzen
+          file docker/amd64/flightzen docker/arm64/flightzen
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: docker/
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/kaalz-aerospace/flightzen:${{ inputs.tag }}
+            ghcr.io/kaalz-aerospace/flightzen:latest
