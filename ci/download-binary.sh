@@ -6,6 +6,7 @@ set -e
 
 case "${RUNNER_OS:-$(uname -s)}-${RUNNER_ARCH:-$(uname -m)}" in
   Linux-X64|Linux-x86_64)     target=x86_64-unknown-linux-musl; ext=tar.gz ;;
+  Linux-ARM64|Linux-aarch64)  target=aarch64-unknown-linux-musl;  ext=tar.gz ;;
   macOS-ARM64|Darwin-arm64)   target=aarch64-apple-darwin;      ext=tar.gz ;;
   macOS-X64|Darwin-x86_64)    target=x86_64-apple-darwin;       ext=tar.gz ;;
   Windows-X64|MINGW*-x86_64|CYGWIN*-x86_64)

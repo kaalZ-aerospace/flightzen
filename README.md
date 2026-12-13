@@ -7,6 +7,10 @@
 </h1>
 
 [![CI](https://github.com/kaalZ-aerospace/flightzen/actions/workflows/ci.yml/badge.svg)](https://github.com/kaalZ-aerospace/flightzen/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/flightzen.svg)](https://crates.io/crates/flightzen)
+[![docs.rs](https://img.shields.io/docsrs/flightzen-core.svg)](https://docs.rs/flightzen-core)
+[![release](https://img.shields.io/github/v/release/kaalZ-aerospace/flightzen.svg)](https://github.com/kaalZ-aerospace/flightzen/releases)
+[![license](https://img.shields.io/crates/l/flightzen.svg)](LICENSE)
 
 **FlightZen: spacecraft packet dictionaries as code.**
 
