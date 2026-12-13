@@ -86,7 +86,7 @@ tar -xzf flightzen-x86_64-unknown-linux-musl.tar.gz
 sudo mv flightzen /usr/local/bin/
 ```
 
-Each archive also ships the shell completions; or generate them on the fly:
+Each archive also ships the shell completions and a man page (`docs/flightzen.1`); or generate completions on the fly:
 
 ```bash
 flightzen completions bash > ~/.local/share/bash-completion/completions/flightzen
@@ -95,11 +95,15 @@ flightzen completions fish > ~/.config/fish/completions/flightzen.fish
 flightzen completions powershell   # paste into $PROFILE
 ```
 
-Or install from crates.io / build from source (Rust 1.89+):
+Or via package managers:
 
 ```bash
-cargo install flightzen                   # crates.io
-cargo install --path crates/flightzen     # from a clone
+brew tap kaalz-aerospace/tap                      # macOS / Linux (Homebrew)
+brew trust kaalz-aerospace/tap && brew install flightzen
+scoop bucket add kaalz https://github.com/kaalZ-aerospace/scoop-bucket
+scoop install flightzen                           # Windows (Scoop)
+cargo install flightzen                           # crates.io (Rust 1.89+)
+cargo install --path crates/flightzen             # from a clone
 ```
 
 ## Quick start

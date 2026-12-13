@@ -14,11 +14,16 @@ curl -LO https://github.com/kaalZ-aerospace/flightzen/releases/latest/download/f
 tar -xzf flightzen-x86_64-unknown-linux-musl.tar.gz
 sudo mv flightzen /usr/local/bin/
 
-# or from source (Rust 1.89+)
+# or a package manager
+brew tap kaalz-aerospace/tap && brew trust kaalz-aerospace/tap && brew install flightzen   # macOS / Linux
+scoop bucket add kaalz https://github.com/kaalZ-aerospace/scoop-bucket && scoop install flightzen   # Windows
+
+# or from crates.io / source (Rust 1.89+)
+cargo install flightzen
 cargo install --path crates/flightzen
 ```
 
-Optional but nice — shell completions:
+Optional but nice — shell completions and the man page (`man flightzen`; `docs/flightzen.1` ships in every archive):
 
 ```bash
 flightzen completions bash > ~/.local/share/bash-completion/completions/flightzen

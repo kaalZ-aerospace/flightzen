@@ -56,7 +56,7 @@ jobs:
           "$exe" completions zsh        > "$pkg/_flightzen"
           "$exe" completions fish       > "$pkg/flightzen.fish"
           "$exe" completions powershell > "$pkg/flightzen.ps1"
-          cp LICENSE README.md "$pkg/"
+          cp LICENSE README.md docs/flightzen.1 "$pkg/"
           mkdir -p dist
           if [ "$bin" = "flightzen.exe" ]; then
             if command -v 7z >/dev/null; then

@@ -1,0 +1,127 @@
+.TH FLIGHTZEN 1 "2026-12-13" "flightzen 0.2.0" "User Commands"
+.SH NAME
+flightzen \- spacecraft packet dictionaries as code
+.SH SYNOPSIS
+.B flightzen
+.BR lint " " <DICT>...
+[\fB\-\-format\fR text|json|github|gitlab] [\fB\-\-deny-warnings\fR]
+.br
+.B flightzen
+.BR decode " " \-\-dict " " <DICT>
+.RI [ INPUT | \- ]
+[\fB\-\-frames\fR] [\fB\-\-binary\fR]
+[\fB\-\-format\fR jsonl|csv] [\fB\-\-keep-idle\fR] [\fB\-\-fail-on-anomaly\fR]
+.br
+.B flightzen
+.BR import " " <ICD>...
+.RI [ \-\-mission " " NAME ]
+.RI [ \-\-version " " SEMVER ]
+.RI [ \-\-define " " PKG/NAME=VALUE "]..."
+.RI [ \-\-packet " " STRUCT=APID "]... " [ \-\-command " " STRUCT=APID "]..."
+.RI [ \-\-endianness " " big|little ]
+.RI [ \-\-cuc " " COARSE,FINE ]
+.RI [ \-\-epoch " " YYYY-MM-DDThh:mm:ss\ TAI ]
+.RI [ \-\-sheet " " NAME ]
+.RI [ \-o " " OUT ]
+.br
+.B flightzen
+.BR explain " " [\-\-dict " " <DICT>]
+.RI [ HEX... " | " \-\-input " " FILE " | " \- ]
+[\fB\-\-binary\fR] [\fB\-\-packets\fR | \fB\-\-frames\fR]
+[\fB\-\-format\fR text|json]
+.br
+.B flightzen
+.BR diff " " <OLD> <NEW>
+[\fB\-\-format\fR text|json|github|gitlab] [\fB\-\-allow-breaking\fR]
+[\fB\-\-no\-version\-check\fR]
+.br
+.B flightzen
+.BR fmt " " <DICT>...
+[\fB\-\-check\fR | \fB\-\-write\fR]
+.br
+.B flightzen
+.BR gen " " <DICT>
+\-\-target c|python|xtce
+.RI [ \-o " " OUT ]
+.br
+.B flightzen
+.BR completions " " bash|zsh|fish|powershell
+.br
+.B flightzen
+.BR rules
+.br
+.B flightzen
+.BR \-\-help " | " \-\-version
+.SH DESCRIPTION
+.B flightzen
+treats spacecraft telemetry and telecommand definitions like source
+code. Definitions live in a
+.IR .flightzen " file"
+(a strict TOML subset), are linted and diffed in CI, and used to decode
+and explain CCSDS packets and TM transfer frames.
+.PP
+Input for
+.B decode
+is hex text by default (whitespace and
+.B #
+comments ignored);
+.B \-\-binary
+reads raw bytes.
+.B \-\-frames
+reads ASM/TM frames as laid out in [mission].tm_frame.
+.PP
+.B import
+reads spreadsheet ICDs (CSV/XLSX), XTCE 1.2, cFS EDS, F Prime JSON
+dictionaries and C header structs. Anything the source can express that
+the model cannot is reported as a note, never guessed.
+.PP
+.B gen
+writes a C99 header, a Python 3 module (stdlib only) or an XTCE 1.2
+document, and refuses a dictionary with lint errors.
+.PP
+.B diff
+classifies changes as PATCH / MINOR / BREAKING, exits 1 on BREAKING
+changes (see
+.BR \-\-allow\-breaking )
+and when the dictionary version bump is too small (skip with
+.BR \-\-no\-version\-check ).
+.PP
+.B \-\-format github
+prints GitHub Actions annotations;
+.B \-\-format gitlab
+prints a GitLab Code Quality report. Both point at the line in the
+dictionary, including parse failures.
+.SH EXIT STATUS
+.TP
+.B 0
+ok
+.TP
+.B 1
+findings: lint errors, breaking or under-versioned diff, anomalies with
+\fB\-\-fail\-on\-anomaly\fR, fmt \-\-check differences
+.TP
+.B 2
+usage or input error
+.SH EXAMPLES
+.TP
+flightzen explain \-\-dict sat.flightzen 18c8c00000042f11010001
+Bit-by-bit breakdown of a hex packet.
+.TP
+flightzen decode \-\-dict sat.flightzen capture.hex --format csv
+Decode captured packets to CSV.
+.TP
+flightzen diff v1.flightzen v2.flightzen --format github
+CI gate: annotate breaking dictionary changes in a pull request.
+.SH FILES
+Shell completions are generated with
+.BR "flightzen completions" " (see the script header for install paths)."
+.SH SEE ALSO
+Full documentation: docs/ in the repository,
+https://github.com/kaalZ-aerospace/flightzen
+.PP
+Browser playground: https://kaalz-aerospace.github.io/flightzen/
+.SH REPORTING BUGS AND FEEDBACK
+https://github.com/kaalZ-aerospace/flightzen/issues/new/choose
+.SH COPYRIGHT
+FlightZen is a kaalZ aerospace product. Copyright 2026 People of
+Product. Apache License 2.0.

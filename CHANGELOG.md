@@ -4,6 +4,12 @@ All notable changes to FlightZen. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+### Added
+
+- `docs/flightzen.1`: a man page for the CLI, shipped inside every release archive and installed by the Homebrew formula.
+- aarch64-linux release asset (`flightzen-aarch64-unknown-linux-musl.tar.gz`) added to the v0.2.0 release; the release matrix now builds it for future tags.
+- Distribution taps: `brew install flightzen` via [kaalZ-aerospace/homebrew-tap](https://github.com/kaalZ-aerospace/homebrew-tap) (macOS and Linux) and `scoop install flightzen` via [kaalZ-aerospace/scoop-bucket](https://github.com/kaalZ-aerospace/scoop-bucket) (Windows).
+
 ## [0.2.0] - 2026-12-12
 
 ### Added
