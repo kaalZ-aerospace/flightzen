@@ -37,7 +37,9 @@ All notable changes to FlightZen. The format follows [Keep a Changelog](https://
 - `fmt` preserves comments: `dict::reformat` splices the canonical layout into the original text, keeping comments attached to their section or field; it falls back to plain canonical output when the parsed structure differs.
 - The GitHub Action downloads a checksum-verified prebuilt binary when one exists for the runner (`version` input, default `latest`), falling back to building from source.
 
-## [0.1.0] - 2026-12-16
+## [0.1.0] — never released; folded into 0.2.0
+
+0.1.0 was developed but never tagged or published on its own; its work shipped as part of [0.2.0]. The notes below are kept for the record.
 
 First public release: **spacecraft packet dictionaries as code.** Keep your telemetry and telecommand definitions in a `.flightzen` file, lint and diff them in CI, and decode or explain CCSDS packets against them.
 
