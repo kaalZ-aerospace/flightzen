@@ -91,11 +91,11 @@ flightzen completions fish > ~/.config/fish/completions/flightzen.fish
 flightzen completions powershell   # paste into $PROFILE
 ```
 
-Or build from source (Rust 1.85+):
+Or install from crates.io / build from source (Rust 1.89+):
 
 ```bash
+cargo install flightzen                   # crates.io
 cargo install --path crates/flightzen     # from a clone
-cargo install flightzen                   # once published on crates.io
 ```
 
 ## Quick start
