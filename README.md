@@ -75,7 +75,7 @@ $ echo $?
 
 The same break, caught on film — a 21-second cut from the demo video:
 
-<video src="https://github.com/kaalZ-aerospace/flightzen/releases/download/v0.3.0/flightzen-demo-clip.mp4" poster="assets/demo/demo-poster.png" controls muted width="100%">Watch the FlightZen demo clip (21 s).</video>
+[![FlightZen demo clip: flightzen diff catching the breaking change](assets/demo/demo-poster.png)](https://github.com/kaalZ-aerospace/flightzen/releases/download/v0.3.0/flightzen-demo-clip.mp4)
 
 ## Install
 
