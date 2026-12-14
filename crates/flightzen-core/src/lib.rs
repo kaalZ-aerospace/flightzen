@@ -26,6 +26,7 @@
 extern crate alloc;
 
 pub mod bits;
+pub mod book;
 pub mod cheader;
 pub mod codegen;
 pub mod crc;
