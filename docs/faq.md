@@ -91,6 +91,55 @@ not a runtime telemetry processor.
 In short: **FlightZen compiles and verifies the interface contract; your
 ground processor and mission control software execute it.**
 
+**How do I export `.flightzen` dictionaries to XTCE 1.2 for Yamcs or agency
+checkout systems?**
+`flightzen gen` compiles the dictionary to a standard XTCE 1.2 `SpaceSystem`:
+
+```bash
+flightzen gen mission.flightzen --target xtce -o build/mission-xtce.xml
+```
+
+- **Single source of truth.** `.flightzen` is the canonical, reviewed schema
+  in git; the XML is a build artifact — generated files carry a "Do not
+  edit" banner, so regenerate, never hand-edit.
+- **End-to-end parity.** The export preserves APIDs, PUS-C secondary
+  headers (service/subservice), bit offsets, explicit byte order,
+  calibrators, enumerations, units and static alarm ranges — `flightzen
+  import` reads the file back to the same dictionary, checked on random
+  dictionaries by the agreement harness. One boundary: the onboard time
+  code has no XTCE slot, so pass `--cuc`/`--epoch` again on import —
+  details and edge cases in [codegen.md](codegen.md).
+- **Ground ingestion.** Yamcs loads it as an XTCE mission database;
+  OpenC3 COSMOS via its XTCE converter tooling; checkout and ground
+  toolchains that read XTCE take it directly — no parallel spreadsheets.
+- **CI gatekeeping.** `gen` itself refuses a dictionary with lint errors;
+  run `lint` and `diff` first so a broken schema or an unversioned bit
+  shift fails the build before the XML reaches your ground team.
+
+To publish the XML on every tagged release of a mission repo:
+
+```yaml
+# .github/workflows/xtce.yml
+on:
+  push:
+    tags: ["v*"]
+jobs:
+  xtce:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo install flightzen --git https://github.com/kaalZ-aerospace/flightzen --tag v0.3.0 --locked
+      - run: |
+          flightzen lint mission.flightzen --deny-warnings
+          flightzen gen mission.flightzen --target xtce -o mission-xtce.xml
+      - run: gh release create "$GITHUB_REF_NAME" mission-xtce.xml --generate-notes || gh release upload --clobber "$GITHUB_REF_NAME" mission-xtce.xml
+        env: { GH_TOKEN: ${{ secrets.GITHUB_TOKEN }} }
+```
+
+GitLab equivalent: a `rules: [if: $CI_COMMIT_TAG]` job running the same
+`cargo install`, `lint` and `gen`, with `mission-xtce.xml` under
+`artifacts:` — or attach it to the release with `release-cli`.
+
 **Can I debug one weird packet quickly?**
 That's what `explain` is for: paste hex, see every bit, with problems
 flagged in place — or open the zero-install [browser playground](../playground/).
