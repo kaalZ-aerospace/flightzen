@@ -36,6 +36,7 @@ FlightZen treats your telemetry and telecommand definitions like source code. Ke
 | `flightzen gen` | A C99 header, a Python module or an XTCE 1.2 document from the dictionary; generated decoders match `flightzen decode` bit for bit ([docs](docs/codegen.md)) | ✅ |
 | `flightzen book` | The data book: a Markdown ICD — mission block, calibrations, field/argument tables with bit offsets, units, limits and enum states; deterministic, commits cleanly | ✅ |
 | `flightzen completions` | Print a completion script for bash, zsh, fish or powershell | ✅ |
+| VS Code extension | Syntax highlighting, lint diagnostics at the flagged line, `fmt` formatting and the data-book preview — the CLI is the language server ([editors/vscode](editors/vscode)) | ✅ |
 
 ## 10-second demo
 

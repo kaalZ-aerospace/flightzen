@@ -1,0 +1,98 @@
+{
+  "name": "flightzen",
+  "displayName": "FlightZen",
+  "description": "Spacecraft packet dictionaries as code — lint diagnostics, canonical formatting and the generated data book.",
+  "version": "0.3.0",
+  "publisher": "kaalZ-aerospace",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kaalZ-aerospace/flightzen",
+    "directory": "editors/vscode"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Formatters"
+  ],
+  "keywords": [
+    "ccsds",
+    "telemetry",
+    "flightzen",
+    "spacecraft",
+    "dictionary"
+  ],
+  "activationEvents": [
+    "onLanguage:flightzen"
+  ],
+  "main": "./src/extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "flightzen",
+        "aliases": [
+          "FlightZen",
+          "flightzen"
+        ],
+        "extensions": [
+          ".flightzen"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "flightzen",
+        "scopeName": "source.flightzen",
+        "path": "./syntaxes/flightzen.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "flightzen.openDataBook",
+        "title": "FlightZen: Open Data Book",
+        "category": "FlightZen"
+      },
+      {
+        "command": "flightzen.lint",
+        "title": "FlightZen: Check Dictionary",
+        "category": "FlightZen"
+      }
+    ],
+    "configuration": {
+      "title": "FlightZen",
+      "properties": {
+        "flightzen.path": {
+          "type": "string",
+          "default": "flightzen",
+          "description": "Path to the flightzen binary (or a name on PATH).",
+          "scope": "machine-overridable"
+        },
+        "flightzen.lint.denyWarnings": {
+          "type": "boolean",
+          "default": false,
+          "description": "Report warnings like errors in the Problems panel (passes --deny-warnings)."
+        }
+      }
+    },
+    "menus": {
+      "editor/title": [
+        {
+          "command": "flightzen.openDataBook",
+          "when": "resourceLangId == flightzen",
+          "group": "navigation"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "flightzen.openDataBook",
+          "when": "resourceExtname == .flightzen",
+          "group": "flightzen"
+        }
+      ]
+    }
+  }
+}
