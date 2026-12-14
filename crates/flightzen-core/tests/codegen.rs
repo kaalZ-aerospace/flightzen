@@ -4,12 +4,14 @@
 //! is skipped (with a message) when its tool is missing. The XTCE output is
 //! read back with the XTCE importer.
 
+mod common;
+
+use common::{camel, have, scratch};
 use flightzen_core::bits::Raw;
 use flightzen_core::codegen::{c, python, xtce as gen_xtce};
 use flightzen_core::decode::{Decoder, Event};
 use flightzen_core::{dict, hex, lint, xtce, DataType, Dictionary};
 use std::fmt::Write as _;
-use std::path::PathBuf;
 use std::process::Command;
 
 const DICT: &str = include_str!("../../../fixtures/kz-sim-1.flightzen");
@@ -17,21 +19,6 @@ const NOMINAL: &str = include_str!("../../../fixtures/packets/nominal.hex");
 
 fn kz() -> Dictionary {
     dict::from_str(DICT).unwrap()
-}
-
-/// A fresh scratch directory for one test.
-fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("flightzen-gen-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-fn have(tool: &str, arg: &str) -> bool {
-    Command::new(tool)
-        .arg(arg)
-        .output()
-        .is_ok_and(|o| o.status.success())
 }
 
 /// `(packet name, application data)` for every known packet in the fixture.
@@ -84,20 +71,6 @@ fn rust_lines(d: &Dictionary) -> Vec<String> {
 
 fn lower(s: &str) -> String {
     s.to_ascii_lowercase()
-}
-
-/// A CamelCase class name, as the Python generator spells it.
-fn camel(s: &str) -> String {
-    s.split('_')
-        .filter(|w| !w.is_empty())
-        .map(|w| {
-            let w = w.to_ascii_lowercase();
-            let mut c = w.chars();
-            c.next()
-                .map(|f| f.to_ascii_uppercase().to_string() + c.as_str())
-                .unwrap_or_default()
-        })
-        .collect()
 }
 
 #[test]

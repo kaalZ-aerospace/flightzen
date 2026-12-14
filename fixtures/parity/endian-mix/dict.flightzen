@@ -1,0 +1,125 @@
+# Parity corpus case: a little-endian mission with big-endian fields, CDS
+# onboard time, a field carrying both an enumeration and a calibration, a
+# "custom" secondary header (fields describe it), and a command whose
+# arguments have defaults and a range.
+
+[mission]
+name = "endian-mix"
+version = "1.0.0"
+endianness = "little"
+time_code = { kind = "CDS", day_octets = 2, submillis_octets = 2, epoch = "2000-01-01T00:00:00 TAI" }
+description = "Interop parity corpus: endianness + CDS + enum-calibration + TC"
+
+[[calibration]]
+name = "millivolts"
+kind = "poly"
+coeffs = [0.0, 0.001]
+
+[[calibration]]
+name = "therm"
+kind = "table"
+points = [[0.0, 100.0], [1000.0, 25.0], [2000.0, -20.0], [4095.0, -60.0]]
+
+[[packet]]
+name = "SHK"
+apid = 0x020
+secondary_header = "pus_tm_v2"
+service = 3
+subservice = 25
+rate_hz = 1.0
+crc = true
+description = "Slow housekeeping"
+
+  [[packet.field]]
+  name = "psu_state"
+  offset_bits = 0
+  type = "u2"
+  calibration = { kind = "poly", coeffs = [10.0, 1.0] }
+  enum = { 0 = "OFF", 1 = "STBY", 2 = "ON" }
+  description = "Power supply state; carries an engineering value too"
+
+  [[packet.field]]
+  name = "temp_a"
+  offset_bits = 8
+  type = "i16"
+  endianness = "big"
+  calibration = "therm"
+  unit = "degC"
+  limits = { warn = [-10.0, 50.0], alarm = [-30.0, 70.0] }
+
+  [[packet.field]]
+  name = "rail_mv"
+  offset_bits = 24
+  type = "u16"
+  calibration = "millivolts"
+  unit = "V"
+  limits = { warn = [3.2, 3.4], alarm = [3.0, 3.6] }
+
+  [[packet.field]]
+  name = "gain"
+  offset_bits = 40
+  type = "f32"
+  endianness = "big"
+
+  [[packet.field]]
+  name = "delta"
+  offset_bits = 72
+  type = "i8"
+  unit = "count"
+  limits = { warn = [-5.0, 5.0], alarm = [-20.0, 20.0] }
+
+  [[packet.field]]
+  name = "word_le"
+  offset_bits = 80
+  type = "u32"
+
+[[packet]]
+name = "FAST"
+apid = 0x021
+secondary_header = "custom"
+rate_hz = 8.0
+description = "Custom secondary header described by the fields themselves"
+
+  [[packet.field]]
+  name = "chan"
+  offset_bits = 0
+  type = "u8"
+
+  [[packet.field]]
+  name = "value"
+  offset_bits = 8
+  type = "u16"
+  endianness = "big"
+  calibration = "millivolts"
+  unit = "V"
+
+[[command]]
+name = "SET_PT"
+apid = 0x030
+secondary_header = "pus_tc_v2"
+service = 8
+subservice = 1
+description = "Point the payload"
+
+  [[command.arg]]
+  name = "mode"
+  offset_bits = 0
+  type = "u8"
+  enum = { 0 = "OFF", 1 = "ON" }
+  default = 1.0
+
+  [[command.arg]]
+  name = "pt"
+  offset_bits = 8
+  type = "i16"
+  endianness = "big"
+  unit = "deg"
+  range = [-1000.0, 1000.0]
+  default = 42.0
+
+  [[command.arg]]
+  name = "scale"
+  offset_bits = 24
+  type = "f32"
+  endianness = "big"
+  default = 1.0

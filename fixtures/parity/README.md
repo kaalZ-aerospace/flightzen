@@ -1,0 +1,48 @@
+# Interop parity corpus
+
+Committed `(dictionary, capture, golden)` triples that hold every decoder
+surface to the same values. `crates/flightzen-core/tests/parity.rs` runs
+them in CI.
+
+## Layout
+
+```
+<case>/dict.flightzen    the dictionary (must lint clean)
+<case>/capture.hex       a recorded or synthetic packet stream, hex text
+<case>/golden.jsonl      `flightzen verify --bless` output — the values
+                         the Rust decoder produced when the case was pinned
+```
+
+| Case | Exercises |
+|---|---|
+| `kz` | PUS TM v2 + CUC, named and inline calibrations, enumerations, limits, f32, big endian, CRC (the KZ-SIM-1 reference mission, copied as a stable snapshot) |
+| `endian-mix` | Little-endian mission with explicit big-endian fields, CDS time code, an enumerated *and* calibrated field, a `custom` secondary header, a command with argument defaults/range |
+| `id-match` | Two packets sharing one APID told apart by `id` match on their own `mux` field, plus a PUS telecommand |
+
+## What each surface is held to
+
+- **Rust decoder** — `decode` output must equal `golden.jsonl` in full
+  (`verify::compare` semantics: exact integers past 2⁵³, `-0.0`/`0.0`
+  equal, `dictionary_version` ignored).
+- **Generated C and Python code** — the same captures, decoded field by
+  field, must produce the same `raw` and `eng` for every value. Generated
+  code works on application data only: stream routing, sequence checks,
+  limits, enum labels and units stay the host decoder's job, so the
+  comparison is projected to `{name, values:{field:{raw,eng}}}`.
+- **XTCE export** — `gen --target xtce` re-imported must decode the same
+  captures to the same values.
+
+Captures were generated with `flightzen sim` (`--seed` in each case's
+history — see the git log) or are recorded fixtures. To re-record a golden
+after an intentional decoder change:
+
+```console
+$ flightzen verify --dict fixtures/parity/<case>/dict.flightzen \
+    fixtures/parity/<case>/capture.hex \
+    --golden fixtures/parity/<case>/golden.jsonl --bless
+```
+
+Treat re-blessing as a review event: read the reported differences first
+(docs/ci.md). New cases: pick names that are C/Python identifier-safe
+(alphanumeric and `_`, not starting with a digit) so generated code can
+name its members after them.

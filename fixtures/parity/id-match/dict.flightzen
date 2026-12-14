@@ -1,0 +1,83 @@
+# Parity corpus case: two telemetry packets share one APID and are told
+# apart by the value of their `mux` field (`id` match, the F Prime style),
+# plus a PUS telecommand.
+
+[mission]
+name = "id-match"
+version = "1.0.0"
+endianness = "big"
+time_code = { kind = "CUC", coarse_octets = 4, fine_octets = 2, epoch = "2000-01-01T00:00:00 TAI" }
+description = "Interop parity corpus: id-matched packets on a shared APID"
+
+[[packet]]
+name = "MUX_A"
+apid = 0x040
+secondary_header = "pus_tm_v2"
+service = 3
+subservice = 25
+rate_hz = 1.0
+id = { field = "mux", value = 1 }
+description = "Mux channel A"
+
+  [[packet.field]]
+  name = "mux"
+  offset_bits = 0
+  type = "u4"
+  enum = { 1 = "A", 2 = "B" }
+
+  [[packet.field]]
+  name = "counter"
+  offset_bits = 8
+  type = "u16"
+
+  [[packet.field]]
+  name = "reading"
+  offset_bits = 24
+  type = "u16"
+  calibration = { kind = "poly", coeffs = [0.0, 0.01] }
+  unit = "V"
+  limits = { warn = [0.0, 12.0], alarm = [0.0, 15.0] }
+
+[[packet]]
+name = "MUX_B"
+apid = 0x040
+secondary_header = "pus_tm_v2"
+service = 3
+subservice = 25
+rate_hz = 0.5
+id = { field = "mux", value = 2 }
+description = "Mux channel B: same APID, different layout"
+
+  [[packet.field]]
+  name = "mux"
+  offset_bits = 0
+  type = "u4"
+  enum = { 1 = "A", 2 = "B" }
+
+  [[packet.field]]
+  name = "status"
+  offset_bits = 4
+  type = "u2"
+  enum = { 0 = "IDLE", 1 = "BUSY", 2 = "DONE", 3 = "FAULT" }
+
+  [[packet.field]]
+  name = "temperature"
+  offset_bits = 8
+  type = "i16"
+  calibration = { kind = "poly", coeffs = [0.0, 0.1] }
+  unit = "degC"
+  limits = { warn = [-40.0, 85.0], alarm = [-50.0, 100.0] }
+
+[[command]]
+name = "PING"
+apid = 0x041
+secondary_header = "pus_tc_v2"
+service = 17
+subservice = 1
+description = "Connection test"
+
+  [[command.arg]]
+  name = "echo"
+  offset_bits = 0
+  type = "u32"
+  default = 3735928559.0
