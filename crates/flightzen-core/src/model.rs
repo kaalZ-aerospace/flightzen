@@ -466,6 +466,51 @@ impl Calibration {
             },
         }
     }
+
+    /// The raw that produces `eng`, when the shape allows inversion:
+    /// linear polynomials and monotonic tables only — anything else
+    /// returns `None` and callers fall back to sampling.
+    pub fn invert(&self, eng: f64) -> Option<f64> {
+        match self {
+            Self::Poly { coeffs } => match coeffs.as_slice() {
+                [c0, c1] => (*c1 != 0.0).then_some((eng - c0) / c1),
+                _ => None,
+            },
+            Self::Table { points } => {
+                let n = points.len();
+                if n < 2 {
+                    return None;
+                }
+                let up = points[n - 1][1] > points[0][1];
+                if !points.windows(2).all(|w| {
+                    if up {
+                        w[1][1] >= w[0][1]
+                    } else {
+                        w[1][1] <= w[0][1]
+                    }
+                }) {
+                    return None;
+                }
+                // Extrapolate from the end segment when `eng` is outside.
+                let i = (0..n - 1)
+                    .find(|&i| {
+                        if up {
+                            eng <= points[i + 1][1]
+                        } else {
+                            eng >= points[i + 1][1]
+                        }
+                    })
+                    .unwrap_or(n - 2);
+                let [x0, y0] = points[i];
+                let [x1, y1] = points[i + 1];
+                Some(if y1 == y0 {
+                    x0
+                } else {
+                    x0 + (eng - y0) * (x1 - x0) / (y1 - y0)
+                })
+            }
+        }
+    }
 }
 
 /// Engineering-unit limit bands, each `[low, high]` inclusive.

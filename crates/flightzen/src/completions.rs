@@ -12,12 +12,12 @@ _flightzen() {
     cmd="${COMP_WORDS[1]}"
 
     if ((COMP_CWORD == 1)); then
-        COMPREPLY=($(compgen -W "lint decode verify import explain diff fmt gen completions rules --help --version" -- "$cur"))
+        COMPREPLY=($(compgen -W "lint decode verify sim import explain diff fmt gen completions rules --help --version" -- "$cur"))
         return
     fi
 
     case "$prev" in
-        --dict|-d|--input|-i|--mission|--version|--define|--packet|--command|--cuc|--epoch|--sheet|--golden)
+        --dict|-d|--input|-i|--mission|--version|--define|--packet|--command|--cuc|--epoch|--sheet|--golden|--seed|--count|-n|--vcid)
             COMPREPLY=($(compgen -f -- "$cur")); return ;;
         -o|--output)
             COMPREPLY=($(compgen -f -- "$cur")); return ;;
@@ -37,6 +37,7 @@ _flightzen() {
             lint)        COMPREPLY=($(compgen -W "--format --deny-warnings" -- "$cur")) ;;
             decode)      COMPREPLY=($(compgen -W "--dict --frames --binary --format --keep-idle --fail-on-anomaly" -- "$cur")) ;;
             verify)      COMPREPLY=($(compgen -W "--dict --frames --binary --keep-idle --golden --bless" -- "$cur")) ;;
+            sim)         COMPREPLY=($(compgen -W "--dict --count --seed --frames --vcid --binary" -- "$cur")) ;;
             import)      COMPREPLY=($(compgen -W "--mission --version --define --packet --command --endianness --cuc --epoch --sheet -o --output" -- "$cur")) ;;
             explain)     COMPREPLY=($(compgen -W "--dict --input --binary --packets --frames --format" -- "$cur")) ;;
             diff)        COMPREPLY=($(compgen -W "--format --allow-breaking --no-version-check" -- "$cur")) ;;
@@ -48,7 +49,7 @@ _flightzen() {
     fi
 
     case "$cmd" in
-        lint|diff|fmt|gen|explain|verify)
+        lint|diff|fmt|gen|explain|verify|sim)
             COMPREPLY=($(compgen -f -X '!*.flightzen' -- "$cur")) ;;
         import)
             COMPREPLY=($(compgen -f -X '!*.@(csv|xlsx|xlsm|xls|ods|xml|json|h|hpp|hh|flightzen)' -- "$cur")) ;;
@@ -65,7 +66,7 @@ const ZSH: &str = r#"#compdef flightzen
 # (any directory in your $fpath works; then `compinit`)
 _flightzen() {
     local -a cmds
-    cmds=(lint decode verify import explain diff fmt gen completions rules)
+    cmds=(lint decode verify sim import explain diff fmt gen completions rules)
 
     if ((CURRENT == 2)); then
         _describe 'command' cmds
@@ -75,7 +76,7 @@ _flightzen() {
 
     local cmd="$words[2]"
     case "$words[CURRENT-1]" in
-        --dict|-d|--input|-i|--mission|--version|--define|--packet|--command|--cuc|--epoch|--sheet|--golden|-o|--output)
+        --dict|-d|--input|-i|--mission|--version|--define|--packet|--command|--cuc|--epoch|--sheet|--golden|--seed|--count|-n|--vcid|-o|--output)
             _files; return ;;
         --format)
             case "$cmd" in
@@ -92,6 +93,7 @@ _flightzen() {
         lint)    _arguments '--format[output format]:format:(text json github gitlab)' '--deny-warnings[fail on warnings]' '*:dictionary:_files -g "*.flightzen"' ;;
         decode)  _arguments '--dict[dictionary file]:dictionary:_files -g "*.flightzen"' '--frames[TM frames]' '--binary[raw bytes]' '--format[output]:format:(jsonl csv)' '--keep-idle[keep idle packets]' '--fail-on-anomaly[exit 1 on anomalies]' '*:input:_files' ;;
         verify)  _arguments '--dict[dictionary file]:dictionary:_files -g "*.flightzen"' '--frames[TM frames]' '--binary[raw bytes]' '--keep-idle[keep idle packets]' '--golden[golden file]:golden:_files' '--bless[re-record the golden file]' '*:input:_files' ;;
+        sim)     _arguments '--dict[dictionary file]:dictionary:_files -g "*.flightzen"' '--count[packets per definition]:count:' '--seed[deterministic seed]:seed:' '--frames[pack into TM frames]' '--vcid[virtual channel]:vcid:(0 1 2 3 4 5 6 7)' '--binary[raw bytes]' '*:packet/command:_files' ;;
         import)  _arguments '--mission[name]:' '--version[semver]:' '*--define[PKG/NAME=VALUE]:' '*--packet[STRUCT=APID]:' '*--command[STRUCT=APID]:' '--endianness:endianness:(big little)' '--cuc[coarse,fine]:' '--epoch[epoch]:' '--sheet[sheet]:' '(-o --output)'{-o,--output}'[out file]:file:_files' '*:ICD:_files' ;;
         explain) _arguments '--dict[dictionary file]:dictionary:_files -g "*.flightzen"' '--input[input file]:file:_files' '--binary[raw bytes]' '--packets[space packets]' '--frames[TM frames]' '--format[output]:format:(text json)' '*:hex:' ;;
         diff)    _arguments '--format[output]:format:(text json github gitlab)' '--allow-breaking[accept breaking changes]' '--no-version-check[skip bump check]' '1:old dictionary:_files -g "*.flightzen"' '2:new dictionary:_files -g "*.flightzen"' ;;
@@ -109,6 +111,7 @@ complete -c flightzen -f
 complete -c flightzen -n '__fish_use_subcommand' -a 'lint' -d 'Check dictionaries'
 complete -c flightzen -n '__fish_use_subcommand' -a 'decode' -d 'Packets/frames to JSONL/CSV'
 complete -c flightzen -n '__fish_use_subcommand' -a 'verify' -d 'Compare a capture with its golden decode'
+complete -c flightzen -n '__fish_use_subcommand' -a 'sim' -d 'Generate synthetic packets'
 complete -c flightzen -n '__fish_use_subcommand' -a 'import' -d 'ICD/XTCE/EDS/F Prime/C to .flightzen'
 complete -c flightzen -n '__fish_use_subcommand' -a 'explain' -d 'Bit-by-bit hex breakdown'
 complete -c flightzen -n '__fish_use_subcommand' -a 'diff' -d 'PATCH/MINOR/BREAKING between dictionaries'
@@ -136,6 +139,12 @@ complete -c flightzen -n '__fish_seen_subcommand_from verify' -l binary
 complete -c flightzen -n '__fish_seen_subcommand_from verify' -l keep-idle
 complete -c flightzen -n '__fish_seen_subcommand_from verify' -l golden -r -F
 complete -c flightzen -n '__fish_seen_subcommand_from verify' -l bless
+complete -c flightzen -n '__fish_seen_subcommand_from sim' -l dict -r -F
+complete -c flightzen -n '__fish_seen_subcommand_from sim' -l count -r
+complete -c flightzen -n '__fish_seen_subcommand_from sim' -l seed -r
+complete -c flightzen -n '__fish_seen_subcommand_from sim' -l frames
+complete -c flightzen -n '__fish_seen_subcommand_from sim' -l vcid -r
+complete -c flightzen -n '__fish_seen_subcommand_from sim' -l binary
 complete -c flightzen -n '__fish_seen_subcommand_from explain' -l dict -r -F
 complete -c flightzen -n '__fish_seen_subcommand_from explain' -l input -r -F
 complete -c flightzen -n '__fish_seen_subcommand_from explain' -l format -a 'text json'
@@ -165,11 +174,12 @@ const POWERSHELL: &str = r#"# powershell completion for flightzen(1). Install by
 Register-ArgumentCompleter -Native -CommandName flightzen -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
     $words = $commandAst.CommandElements | ForEach-Object { $_.ToString() }
-    $commands = 'lint','decode','verify','import','explain','diff','fmt','gen','completions','rules'
+    $commands = 'lint','decode','verify','sim','import','explain','diff','fmt','gen','completions','rules'
     $opts = @{
         lint    = '--format','--deny-warnings'
         decode  = '--dict','--frames','--binary','--format','--keep-idle','--fail-on-anomaly'
         verify  = '--dict','--frames','--binary','--keep-idle','--golden','--bless'
+        sim     = '--dict','--count','--seed','--frames','--vcid','--binary'
         import  = '--mission','--version','--define','--packet','--command','--endianness','--cuc','--epoch','--sheet','-o','--output'
         explain = '--dict','--input','--binary','--packets','--frames','--format'
         diff    = '--format','--allow-breaking','--no-version-check'

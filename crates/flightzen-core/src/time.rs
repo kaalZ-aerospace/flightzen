@@ -200,8 +200,8 @@ pub fn encode(tc: &TimeCode, since_epoch_ns: i128) -> Vec<u8> {
             let ms = rem / 1_000_000;
             let sub_ns = rem % 1_000_000;
             let sub = match submillis_octets {
-                2 => sub_ns / 1_000,      // microseconds of millisecond
-                4 => sub_ns * 1_000,      // picoseconds of millisecond
+                2 => sub_ns / 1_000, // microseconds of millisecond
+                4 => sub_ns * 1_000, // picoseconds of millisecond
                 _ => 0,
             };
             put(&mut out[..d], day as u128);

@@ -236,6 +236,63 @@ fn verify_golden_workflow() {
 }
 
 #[test]
+fn sim_generates_decodable_traffic() {
+    // Deterministic per seed; different seeds differ.
+    let a = stdout(&fz(&["sim", "--dict", DICT, "--seed", "42"]));
+    assert_eq!(a, stdout(&fz(&["sim", "--dict", DICT, "--seed", "42"])));
+    assert_ne!(a, stdout(&fz(&["sim", "--dict", DICT, "--seed", "43"])));
+    assert_eq!(a.lines().count(), 8, "{a}"); // one line per packet
+
+    // The stream decodes anomaly-free — the round-trip is the claim.
+    let dir = std::env::temp_dir().join(format!("fz-sim-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cap = dir.join("cap.hex");
+    std::fs::write(&cap, a).unwrap();
+    let o = fz(&["decode", "--dict", DICT, cap.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0));
+    let decoded = stdout(&o);
+    assert_eq!(decoded.lines().count(), 8);
+    assert!(
+        decoded.lines().all(|l| l.contains("\"anomalies\":[]")),
+        "{decoded}"
+    );
+    // Limited values land inside their bands.
+    assert!(!decoded.contains("\"limit\":\"ALARM"), "{decoded}");
+
+    // …and verifies against its own golden, completing the loop.
+    let o = fz(&["verify", "--dict", DICT, cap.to_str().unwrap(), "--bless"]);
+    assert_eq!(o.status.code(), Some(0));
+    let o = fz(&["verify", "--dict", DICT, cap.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0));
+
+    // Commands by name; a packet and a command can share the stream.
+    let o = fz(&["sim", "--dict", DICT, "PING", "EPS_HK", "--seed", "1"]);
+    let s = stdout(&o);
+    assert_eq!(s.lines().count(), 2, "{s}");
+    assert!(s.contains("18c8"), "{s}"); // TC packet: type bit set
+
+    // --frames wraps telemetry; unknown names and bad flags are usage errors.
+    let o = fz(&["sim", "--dict", DICT, "--frames", "--seed", "1"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let frames_hex = stdout(&o);
+    assert!(frames_hex.starts_with("1acffc1d"), "{frames_hex}");
+    let fcap = dir.join("frames.hex");
+    std::fs::write(&fcap, &frames_hex).unwrap();
+    let o = fz(&["decode", "--dict", DICT, fcap.to_str().unwrap(), "--frames"]);
+    assert_eq!(stdout(&o).lines().count(), 8, "{}", stdout(&o));
+    assert_eq!(fz(&["sim", "--dict", DICT, "NOPE"]).status.code(), Some(2));
+    assert_eq!(
+        fz(&["sim", "--dict", DICT, "--vcid", "2"]).status.code(),
+        Some(2)
+    );
+}
+
+#[test]
 fn import_csv_then_lint() {
     let dir = std::env::temp_dir().join(format!("fz-import-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

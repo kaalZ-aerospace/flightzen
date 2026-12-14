@@ -31,7 +31,7 @@ use crate::model::{
 };
 use crate::spp::PrimaryHeader;
 use crate::time;
-use crate::tm::{self, FrameHeader, FRAME_HEADER_LEN, FHP_NO_PACKET_START};
+use crate::tm::{self, FrameHeader, FHP_NO_PACKET_START, FRAME_HEADER_LEN};
 
 /// SplitMix64 — a small portable generator. Same seed, same stream on any
 /// machine: the determinism promise covers `sim` too.
@@ -72,6 +72,34 @@ fn masked_int(v: u64, ty: DataType) -> Raw {
         DataType::Int(n) => Raw::Int(((v << (64 - n)) as i64) >> (64 - n)),
         // Enumerations and `id` never target float fields (FZ010).
         DataType::F32 | DataType::F64 => Raw::Uint(v),
+    }
+}
+
+/// A real-valued target (an inverted engineering value) rounded and
+/// clamped into `ty`'s domain. Rounding goes through `i128` — `no_std`
+/// has no `f64::round` (and libm is off-limits anyway).
+fn masked_float(v: f64, ty: DataType) -> Raw {
+    match ty {
+        DataType::Uint(n) => {
+            let hi = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+            let r = if v >= 0.0 { (v + 0.5) as i128 } else { 0 };
+            Raw::Uint(r.min(hi as i128) as u64)
+        }
+        DataType::Int(n) => {
+            let (lo, hi) = if n == 64 {
+                (i64::MIN as i128, i64::MAX as i128)
+            } else {
+                (-(1i128 << (n - 1)), (1i128 << (n - 1)) - 1)
+            };
+            let r = if v >= 0.0 {
+                (v + 0.5) as i128
+            } else {
+                (v - 0.5) as i128
+            };
+            Raw::Int(r.clamp(lo, hi) as i64)
+        }
+        DataType::F32 => Raw::Float(v as f32 as f64),
+        DataType::F64 => Raw::Float(v),
     }
 }
 
@@ -166,9 +194,7 @@ impl<'d> Sim<'d> {
             pkt[n - 2..].copy_from_slice(&c.to_be_bytes());
         }
         // The onboard clock advances at the declared rate (1 Hz default).
-        let period = p
-            .rate_hz
-            .map_or(1_000_000_000, |hz| (1e9 / hz) as i128);
+        let period = p.rate_hz.map_or(1_000_000_000, |hz| (1e9 / hz) as i128);
         self.since_epoch_ns += period;
         Ok(pkt)
     }
@@ -187,8 +213,7 @@ impl<'d> Sim<'d> {
                 source as u8,
             ]);
         }
-        let mut user =
-            vec![0u8; span(c.args.iter().map(|a| (a.offset_bits, a.ty))) as usize];
+        let mut user = vec![0u8; span(c.args.iter().map(|a| (a.offset_bits, a.ty))) as usize];
         for a in &c.args {
             let raw = self.arg_raw(a, c);
             bits::write(
@@ -229,8 +254,10 @@ impl<'d> Sim<'d> {
 
     /// A raw value for one member. `fixed` is the `id` match value; `band`
     /// is an engineering range the value should land inside (limits on
-    /// fields, `range` on arguments) — up to sixteen re-draws, after which
-    /// the last draw stands.
+    /// fields, `range` on arguments). With a band, the engineering value is
+    /// drawn inside it and inverted through the calibration; when the
+    /// calibration cannot be inverted, up to sixteen domain draws try to
+    /// land inside the band instead.
     fn member_raw(
         &mut self,
         ty: DataType,
@@ -246,43 +273,45 @@ impl<'d> Sim<'d> {
             let e = &enumeration[self.rng.below(enumeration.len() as u64) as usize];
             return masked_int(e.raw as u64, ty);
         }
-        let mut raw = self.domain(ty);
         if let Some((lo, hi)) = band {
+            let raw = match cal {
+                // Uncalibrated: the raw value is the engineering value.
+                None => Some(self.rng.between(lo, hi)),
+                Some(c) => c.invert(self.rng.between(lo, hi)),
+            };
+            if let Some(r) = raw {
+                return masked_float(r, ty);
+            }
             for _ in 0..16 {
-                let eng = cal.map_or_else(|| raw.as_f64(), |c| c.apply(raw.as_f64()));
+                let r = self.domain(ty);
+                let eng = cal.map_or_else(|| r.as_f64(), |c| c.apply(r.as_f64()));
                 if (lo..=hi).contains(&eng) {
-                    return raw;
+                    return r;
                 }
-                raw = self.domain(ty);
             }
         }
-        raw
+        self.domain(ty)
     }
 
     fn field_raw(&mut self, f: &Field, p: &Packet) -> Raw {
-        let fixed = p
-            .id
-            .as_ref()
-            .filter(|id| id.field == f.name)
-            .map(|id| id.value);
+        let fixed =
+            p.id.as_ref()
+                .filter(|id| id.field == f.name)
+                .map(|id| id.value);
         let band = f
             .limits
             .as_ref()
             .and_then(|l| l.warn.or(l.alarm))
             .map(|[lo, hi]| (lo, hi));
-        let cal = f
-            .calibration
-            .as_ref()
-            .and_then(|c| self.dict.resolve(c));
+        let cal = f.calibration.as_ref().and_then(|c| self.dict.resolve(c));
         self.member_raw(f.ty, &f.enumeration, cal, band, fixed)
     }
 
     fn arg_raw(&mut self, a: &Argument, c: &Command) -> Raw {
-        let fixed = c
-            .id
-            .as_ref()
-            .filter(|id| id.field == a.name)
-            .map(|id| id.value);
+        let fixed =
+            c.id.as_ref()
+                .filter(|id| id.field == a.name)
+                .map(|id| id.value);
         // A declared default without a calibration is already the raw value.
         if fixed.is_none() && a.calibration.is_none() && a.enumeration.is_empty() {
             if let Some(d) = a.default {
@@ -294,10 +323,7 @@ impl<'d> Sim<'d> {
             }
         }
         let band = a.range.map(|[lo, hi]| (lo, hi));
-        let cal = a
-            .calibration
-            .as_ref()
-            .and_then(|r| self.dict.resolve(r));
+        let cal = a.calibration.as_ref().and_then(|r| self.dict.resolve(r));
         self.member_raw(a.ty, &a.enumeration, cal, band, fixed)
     }
 }
@@ -343,12 +369,7 @@ fn idle_packet(len: usize) -> Option<Vec<u8>> {
 /// pointer marking where the next packet starts; the tail of the stream
 /// is closed by an idle packet (or zeros) so no frame carries junk. Frame
 /// counters run from 0 on one virtual channel.
-pub fn frames(
-    cfg: &TmFrameConfig,
-    spacecraft_id: u16,
-    vcid: u8,
-    packets: &[Vec<u8>],
-) -> Vec<u8> {
+pub fn frames(cfg: &TmFrameConfig, spacecraft_id: u16, vcid: u8, packets: &[Vec<u8>]) -> Vec<u8> {
     let zone = cfg.length as usize - FRAME_HEADER_LEN - tm::trailer_len(cfg);
     let mut stream = Vec::new();
     let mut starts = Vec::new();
@@ -410,8 +431,8 @@ pub fn frames(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dict;
     use crate::decode::Decoder;
+    use crate::dict;
 
     const DICT: &str = r#"
 [mission]
@@ -532,9 +553,7 @@ subservice = 1
     fn frames_carry_every_packet() {
         let d = dict::from_str(DICT).unwrap();
         let mut sim = Sim::with_seed(&d, 5);
-        let packets: Vec<Vec<u8>> = (0..6)
-            .map(|_| sim.packet(&d.packets[0]).unwrap())
-            .collect();
+        let packets: Vec<Vec<u8>> = (0..6).map(|_| sim.packet(&d.packets[0]).unwrap()).collect();
         let cfg = TmFrameConfig {
             length: 64,
             ocf: false,

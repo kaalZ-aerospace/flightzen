@@ -30,6 +30,7 @@ FlightZen treats your telemetry and telecommand definitions like source code. Ke
 | `flightzen fmt` | Rewrite a dictionary in canonical form | ✅ |
 | `flightzen diff` | Classify dictionary changes as PATCH / MINOR / BREAKING; exits non-zero on breaking changes (CI gate) | ✅ |
 | `flightzen verify` | Decode a recorded capture and compare it with a committed golden file; exits non-zero when a decoded value moved — the data half of the CI gate ([docs](docs/ci.md#verify-golden-decode)) | ✅ |
+| `flightzen sim` | Generate valid synthetic packets (and commands) from the dictionary — seeded, honouring enums, ids, defaults and limit bands; pipes straight into `decode`/`verify` — a whole capture pipeline with no hardware | ✅ |
 | `flightzen explain` | Paste hex, get a bit-by-bit breakdown; also runs in the browser [playground](playground/) | ✅ |
 | CI integration | GitHub Action, GitLab CI template and pre-commit hooks; `--format github` / `gitlab` annotate the exact dictionary line ([docs](docs/ci.md)) | ✅ |
 | `flightzen gen` | A C99 header, a Python module or an XTCE 1.2 document from the dictionary; generated decoders match `flightzen decode` bit for bit ([docs](docs/codegen.md)) | ✅ |

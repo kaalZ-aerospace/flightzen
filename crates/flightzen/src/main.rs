@@ -5,8 +5,8 @@
 use flightzen_core::decode::{Decoder, Event};
 use flightzen_core::lint;
 use flightzen_core::{
-    cheader, codegen, dict, diff, eds, explain, fprime, hex, icd, json, report, verify, xtce,
-    Dictionary, Endianness, TimeCode, Version,
+    cheader, codegen, dict, diff, eds, explain, fprime, hex, icd, json, report, sim, tm, verify,
+    xtce, Dictionary, Endianness, TimeCode, Version,
 };
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
@@ -39,6 +39,8 @@ Usage:
                  [--no-version-check]
   flightzen fmt <DICT>... [--check | --write]
   flightzen gen <DICT> --target c|python|xtce [-o <OUT>]
+  flightzen sim --dict <DICT> [NAME]... [--count N] [--seed S]
+                [--frames [--vcid N]] [--binary]
   flightzen completions bash|zsh|fish|powershell
   flightzen rules
   flightzen --help | --version
@@ -66,6 +68,13 @@ file — <INPUT>.golden.jsonl unless --golden says otherwise. It exits 1
 when a decoded value moved: diff guards the schema, verify guards the
 data. Re-record goldens with --bless — treat that as a review event:
 read the reported differences first.
+
+sim generates valid synthetic packets from the dictionary — every packet
+when no NAME is given, or the named packets and commands. Values are
+seeded (--seed makes runs reproducible), honour enums, id matches,
+defaults and limit/range bands. Output is hex text — `sim | decode`
+pipelines directly — or raw bytes with --binary. --frames packs the
+telemetry into TM frames per [mission].tm_frame.
 
 Exit codes: 0 ok, 1 findings (lint errors, breaking or under-versioned diff,
 anomalies with --fail-on-anomaly, fmt --check differences, verify
@@ -466,6 +475,155 @@ fn cmd_verify(mut a: Args) -> CliResult {
     );
     write_out(&s)?;
     Ok(1)
+}
+
+// ---------------------------------------------------------------------------
+// sim
+
+/// A definition `sim` can emit.
+enum SimDef<'d> {
+    Telemetry(&'d flightzen_core::Packet),
+    Command(&'d flightzen_core::Command),
+}
+
+/// A seed for runs that do not pass --seed: wall-clock nanos mixed with the
+/// pid. Determinism across machines is a --seed property, not a default.
+fn entropy_seed() -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    nanos ^ ((std::process::id() as u64) << 32)
+}
+
+fn cmd_sim(mut a: Args) -> CliResult {
+    let dict_path = a
+        .value(&["--dict", "-d"])?
+        .ok_or_else(|| usage_err("sim needs --dict <DICT>"))?;
+    let count = match a.value(&["--count", "-n"])? {
+        Some(s) => s
+            .parse::<u32>()
+            .map_err(|_| usage_err(format!("--count `{s}` is not a number")))?,
+        None => 1,
+    };
+    let seed = match a.value(&["--seed"])? {
+        Some(s) => s
+            .parse::<u64>()
+            .map_err(|_| usage_err(format!("--seed `{s}` is not a number")))?,
+        None => entropy_seed(),
+    };
+    let frames = a.flag(&["--frames"]);
+    let binary = a.flag(&["--binary"]);
+    let vcid_arg = a.value(&["--vcid"])?;
+    let vcid = match &vcid_arg {
+        Some(s) => s
+            .parse::<u8>()
+            .ok()
+            .filter(|v| *v < 8)
+            .ok_or_else(|| usage_err(format!("--vcid `{s}` must be 0..=7")))?,
+        None => 0,
+    };
+    if vcid_arg.is_some() && !frames {
+        return Err(usage_err("--vcid only makes sense with --frames"));
+    }
+    let names = a.positionals(usize::MAX)?;
+
+    let d = load_dict(&dict_path)?;
+    let mut sel: Vec<SimDef> = Vec::new();
+    if names.is_empty() {
+        sel.extend(d.packets.iter().map(SimDef::Telemetry));
+        if sel.is_empty() {
+            eprintln!("note: {dict_path} declares no telemetry packets");
+        }
+    } else {
+        for n in &names {
+            let p = d.packets.iter().find(|p| &p.name == n);
+            let c = d.commands.iter().find(|c| &c.name == n);
+            match (p, c) {
+                (Some(_), Some(_)) => {
+                    return Err(usage_err(format!(
+                        "`{n}` names both a packet and a command — rename one"
+                    )))
+                }
+                (Some(p), None) => sel.push(SimDef::Telemetry(p)),
+                (None, Some(c)) => sel.push(SimDef::Command(c)),
+                (None, None) => return Err(usage_err(format!("no packet or command named `{n}`"))),
+            }
+        }
+    }
+    let cfg = if frames {
+        if sel.iter().any(|d| matches!(d, SimDef::Command(_))) {
+            return Err(usage_err(
+                "--frames carries telemetry; commands cannot be framed",
+            ));
+        }
+        let cfg = d.mission.tm_frame.ok_or_else(|| {
+            input_err(format!(
+                "{dict_path}: --frames needs [mission].tm_frame in the dictionary"
+            ))
+        })?;
+        let _ = d.mission.spacecraft_id.ok_or_else(|| {
+            input_err(format!(
+                "{dict_path}: --frames needs [mission].spacecraft_id in the dictionary"
+            ))
+        })?;
+        Some(cfg)
+    } else {
+        None
+    };
+
+    let mut sim = sim::Sim::with_seed(&d, seed);
+    let mut packets = Vec::new();
+    for def in &sel {
+        for _ in 0..count {
+            let pkt = match def {
+                SimDef::Telemetry(p) => sim
+                    .packet(p)
+                    .map_err(|e| input_err(format!("packet `{}`: {e:?}", p.name)))?,
+                SimDef::Command(c) => sim
+                    .command(c)
+                    .map_err(|e| input_err(format!("command `{}`: {e:?}", c.name)))?,
+            };
+            packets.push(pkt);
+        }
+    }
+
+    if binary {
+        let mut out = Vec::new();
+        match cfg {
+            Some(cfg) => out.extend_from_slice(&sim::frames(
+                &cfg,
+                d.mission.spacecraft_id.unwrap_or(0),
+                vcid,
+                &packets,
+            )),
+            None => packets.iter().for_each(|p| out.extend_from_slice(p)),
+        }
+        let mut stdout = io::stdout().lock();
+        stdout
+            .write_all(&out)
+            .and_then(|_| stdout.flush())
+            .map_err(|e| input_err(format!("stdout: {e}")))?;
+        return Ok(0);
+    }
+    let mut s = String::new();
+    match cfg {
+        // One hex line per frame; chunk length covers the optional ASM.
+        Some(cfg) => {
+            let stream = sim::frames(&cfg, d.mission.spacecraft_id.unwrap_or(0), vcid, &packets);
+            let flen = cfg.length as usize + if cfg.asm { tm::ASM.len() } else { 0 };
+            for f in stream.chunks(flen) {
+                let _ = writeln!(s, "{}", hex::encode(f));
+            }
+        }
+        None => {
+            for p in &packets {
+                let _ = writeln!(s, "{}", hex::encode(p));
+            }
+        }
+    }
+    write_out(&s)?;
+    Ok(0)
 }
 
 // ---------------------------------------------------------------------------
@@ -999,6 +1157,7 @@ fn run(argv: Vec<String>) -> CliResult {
         Some("explain") => cmd_explain(args),
         Some("fmt") => cmd_fmt(args),
         Some("gen") => cmd_gen(args),
+        Some("sim") => cmd_sim(args),
         Some("completions") => cmd_completions(args),
         Some("rules") => cmd_rules(),
         Some(other) => Err(usage_err(format!("unknown command `{other}`"))),

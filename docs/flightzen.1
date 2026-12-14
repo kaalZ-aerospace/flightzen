@@ -19,6 +19,12 @@ flightzen \- spacecraft packet dictionaries as code
 [\fB\-\-golden\fR " " FILE] [\fB\-\-bless\fR] [\fB\-\-keep\-idle\fR]
 .br
 .B flightzen
+.BR sim " " \-\-dict " " <DICT>
+.RI [ NAME ]...
+[\fB\-\-count\fR " " N] [\fB\-\-seed\fR " " S]
+[\fB\-\-frames\fR [\fB\-\-vcid\fR " " N]] [\fB\-\-binary\fR]
+.br
+.B flightzen
 .BR import " " <ICD>...
 .RI [ \-\-mission " " NAME ]
 .RI [ \-\-version " " SEMVER ]
@@ -107,6 +113,23 @@ guards the data. Re-record goldens with
 .BR \-\-bless ;
 treat that as a review event: read the reported differences first.
 .PP
+.B sim
+generates valid synthetic packets from the dictionary — every packet
+when no
+.IR NAME
+is given, or the named packets and commands. Values are seeded
+.RB ( \-\-seed
+makes runs reproducible), honour enumerations,
+.BR id
+matches, argument defaults and limit/range bands. Output is hex text
+(one packet per line, so
+.BR "sim | decode"
+pipelines directly) or raw bytes with
+.BR \-\-binary .
+.B \-\-frames
+packs the telemetry into TM transfer frames per
+.IR [mission].tm_frame .
+.PP
 .B \-\-format github
 prints GitHub Actions annotations;
 .B \-\-format gitlab
@@ -137,6 +160,9 @@ CI gate: annotate breaking dictionary changes in a pull request.
 .TP
 flightzen verify \-\-dict sat.flightzen capture.hex
 Fail CI when a dictionary edit changes what the recorded bytes decode to.
+.TP
+flightzen sim \-\-dict sat.flightzen \-\-seed 42 | flightzen decode \-\-dict sat.flightzen -
+Generate a seeded capture and decode it: a hardware-free pipeline.
 .SH FILES
 Shell completions are generated with
 .BR "flightzen completions" " (see the script header for install paths)."

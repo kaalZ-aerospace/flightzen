@@ -121,6 +121,23 @@ only after the reported differences have been read and accepted — that is
 what the gate exists to force. Both a broken golden and a genuinely
 changed decode look identical until someone reads them.
 
+### No capture yet? `sim` makes one
+
+`flightzen sim` generates valid packets from the dictionary itself —
+seeded, honouring enums, `id` matches, defaults and limit bands — so the
+whole loop runs in CI with zero hardware:
+
+```console
+$ flightzen sim --dict dict/sat.flightzen HK --count 100 --seed 42 > captures/hk.hex
+$ flightzen verify --dict dict/sat.flightzen captures/hk.hex --bless
+blessed 100 event(s) -> captures/hk.hex.golden.jsonl
+```
+
+`--seed` makes a run reproducible; without it every run differs. Named
+arguments select specific packets or commands — with none, `sim` emits
+every telemetry packet once. `--frames` packs the telemetry into TM
+transfer frames when `[mission].tm_frame` and `spacecraft_id` are set.
+
 ## Related
 
 - [Dictionary format](dictionary-format.md)
