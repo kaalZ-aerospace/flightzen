@@ -65,22 +65,19 @@ fn sanitise(d: &mut Dictionary) {
         if p.secondary_header == SecondaryHeader::PusTcV2 {
             p.secondary_header = SecondaryHeader::PusTmV2;
         }
-        match p.secondary_header {
-            // A PUS TM header needs a time code; without one the packet's own
-            // fields describe the header ("custom").
-            SecondaryHeader::PusTmV2 if d.mission.time_code.is_none() => {
-                p.secondary_header = SecondaryHeader::Custom;
-            }
-            // service/subservice are only meaningful with the matching PUS
-            // header; on anything else they could never match at decode time.
-            SecondaryHeader::PusTmV2 => {
-                p.service = Some(p.service.unwrap_or(0));
-                p.subservice = Some(p.subservice.unwrap_or(0));
-            }
-            _ => {
-                p.service = None;
-                p.subservice = None;
-            }
+        // A PUS TM header needs a time code; without one the packet's own
+        // fields describe the header ("custom").
+        if p.secondary_header == SecondaryHeader::PusTmV2 && d.mission.time_code.is_none() {
+            p.secondary_header = SecondaryHeader::Custom;
+        }
+        // service/subservice are only meaningful with the matching PUS
+        // header; on anything else they could never match at decode time.
+        if p.secondary_header == SecondaryHeader::PusTmV2 {
+            p.service = Some(p.service.unwrap_or(0));
+            p.subservice = Some(p.subservice.unwrap_or(0));
+        } else {
+            p.service = None;
+            p.subservice = None;
         }
         p.length_bytes = Some(
             p.fields
@@ -137,10 +134,13 @@ fn fix_calibration(c: &mut Calibration) {
     match c {
         Calibration::Poly { coeffs } if coeffs.is_empty() => *coeffs = vec![0.0, 1.0],
         Calibration::Table { points } => {
+            // NaN/∞ raws can never be "strictly increasing"; a surviving
+            // single point is replaced by a canonical two-point table.
+            points.retain(|p| p[0].is_finite() && p[1].is_finite());
             points.sort_by(|a, b| a[0].total_cmp(&b[0]));
             points.dedup_by(|a, b| a[0] == b[0]);
-            if points.is_empty() {
-                points.push([0.0, 0.0]);
+            if points.len() < 2 {
+                *points = vec![[0.0, 0.0], [1.0, 0.0]];
             }
         }
         _ => {}
@@ -297,9 +297,9 @@ fn fix_enum(entries: &mut Vec<EnumEntry>, ty: DataType) {
     let n = ty.bits();
     for e in entries.iter_mut() {
         e.raw = match ty {
-            DataType::Uint(_) => {
-                (e.raw as u64 & if n == 64 { u64::MAX } else { (1u64 << n) - 1 }) as i64
-            }
+            // The i64 store can only hold the low half of u64's domain; clamp.
+            DataType::Uint(64) => e.raw.clamp(0, i64::MAX),
+            DataType::Uint(_) => (e.raw as u64 & ((1u64 << n) - 1)) as i64,
             _ => {
                 let m = 1i128 << n;
                 (((e.raw as i128 % m) + m) % m - (m / 2)) as i64
@@ -513,7 +513,11 @@ fn assert_raw_eq(got: Raw, want: Raw, ty: DataType, at: &str) -> Result<(), Test
 
 fn assert_eng_eq(a: Option<f64>, b: Option<f64>, at: &str) -> Result<(), TestCaseError> {
     match (a, b) {
-        (Some(e), Some(f)) => prop_assert_eq!(e.to_bits(), f.to_bits(), "{}", at),
+        // Engineering values are compared numerically: -0.0 == 0.0 (the two
+        // calibrations also diff equal), NaN never equals itself.
+        (Some(e), Some(f)) => {
+            prop_assert!(e == f || (e.is_nan() && f.is_nan()), "{at}: {e:?} != {f:?}")
+        }
         (a, b) => prop_assert_eq!(a, b, "{}", at),
     }
     Ok(())
