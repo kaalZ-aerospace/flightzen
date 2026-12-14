@@ -8,6 +8,7 @@
 
 use crate::model::{Epoch, TimeCode};
 use alloc::string::String;
+use alloc::vec::Vec;
 
 const NS_PER_S: i128 = 1_000_000_000;
 const NS_PER_DAY: i128 = 86_400 * NS_PER_S;
@@ -165,6 +166,52 @@ pub fn decode(tc: &TimeCode, bytes: &[u8]) -> Option<OnboardTime> {
         since_epoch_ns: since,
         tai_ns: tc.epoch().tai_ns_since_1958 + since,
     })
+}
+
+/// Encodes `since_epoch_ns` into `tc`'s wire octets — the inverse of
+/// [`decode`]. Values past the field's range wrap around its width.
+pub fn encode(tc: &TimeCode, since_epoch_ns: i128) -> Vec<u8> {
+    let mut out = alloc::vec![0u8; tc.len()];
+    let put = |buf: &mut [u8], v: u128| {
+        let b = v.to_be_bytes();
+        buf.copy_from_slice(&b[b.len() - buf.len()..]);
+    };
+    match *tc {
+        TimeCode::Cuc {
+            coarse_octets,
+            fine_octets,
+            ..
+        } => {
+            let (co, fo) = (coarse_octets as usize, fine_octets as usize);
+            let coarse = since_epoch_ns.div_euclid(NS_PER_S);
+            let scale = 1i128 << (8 * fo as u32);
+            let fine = since_epoch_ns.rem_euclid(NS_PER_S) * scale / NS_PER_S;
+            put(&mut out[..co], coarse as u128);
+            put(&mut out[co..], fine as u128);
+        }
+        TimeCode::Cds {
+            day_octets,
+            submillis_octets,
+            ..
+        } => {
+            let d = day_octets as usize;
+            let day = since_epoch_ns.div_euclid(NS_PER_DAY);
+            let rem = since_epoch_ns.rem_euclid(NS_PER_DAY);
+            let ms = rem / 1_000_000;
+            let sub_ns = rem % 1_000_000;
+            let sub = match submillis_octets {
+                2 => sub_ns / 1_000,      // microseconds of millisecond
+                4 => sub_ns * 1_000,      // picoseconds of millisecond
+                _ => 0,
+            };
+            put(&mut out[..d], day as u128);
+            put(&mut out[d..d + 4], ms as u128);
+            if submillis_octets > 0 {
+                put(&mut out[d + 4..], sub as u128);
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

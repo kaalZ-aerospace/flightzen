@@ -41,6 +41,7 @@ pub mod json;
 pub mod lint;
 pub mod model;
 pub mod report;
+pub mod sim;
 pub mod spp;
 pub mod time;
 pub mod tm;

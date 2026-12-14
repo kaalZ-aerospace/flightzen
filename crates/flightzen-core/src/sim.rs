@@ -1,0 +1,562 @@
+//! Simulated traffic: valid synthetic packets generated from a dictionary.
+//!
+//! `flightzen sim` produces capture files when no hardware exists. Every
+//! emitted packet or telecommand is shaped exactly like the real thing —
+//! primary header, PUS-C secondary header with a running onboard clock,
+//! the declared application-data length, the packet error control — with
+//! values drawn deterministically from a seed:
+//!
+//! * an `id` member always carries its match value, so the packet
+//!   identifies back to its own definition,
+//! * an enumeration picks one of the declared states,
+//! * a field with limits or an argument with `range` is re-sampled until
+//!   the *engineering* value lands inside the band (typical traffic is
+//!   nominal), falling back to a plain draw after sixteen tries,
+//! * a command argument with `default` and no calibration uses it,
+//! * everything else draws uniformly from the type's domain — a
+//!   believable spread for floats, the full width for integers.
+//!
+//! Same seed, same stream on every platform. Output decodes through
+//! [`crate::decode`] anomaly-free — that is also the harness test.
+
+use alloc::collections::BTreeMap;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::bits::{self, Raw};
+use crate::crc::crc16_ccitt;
+use crate::model::{
+    Argument, Calibration, Command, DataType, Dictionary, EnumEntry, Field, Packet,
+    SecondaryHeader, TmFrameConfig,
+};
+use crate::spp::PrimaryHeader;
+use crate::time;
+use crate::tm::{self, FrameHeader, FRAME_HEADER_LEN, FHP_NO_PACKET_START};
+
+/// SplitMix64 — a small portable generator. Same seed, same stream on any
+/// machine: the determinism promise covers `sim` too.
+#[derive(Debug, Clone)]
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform in `0..n`, rejection-sampling the ragged top of the range.
+    fn below(&mut self, n: u64) -> u64 {
+        let top = u64::MAX - (u64::MAX % n);
+        loop {
+            let v = self.next();
+            if v < top {
+                return v % n;
+            }
+        }
+    }
+
+    /// Uniform f64 in `[lo, hi)` from the top 53 bits.
+    fn between(&mut self, lo: f64, hi: f64) -> f64 {
+        let u = (self.next() >> 11) as f64 / (1u64 << 53) as f64;
+        lo + u * (hi - lo)
+    }
+}
+
+/// `v` masked into `ty`'s integer domain (sign-extended for `i*`).
+fn masked_int(v: u64, ty: DataType) -> Raw {
+    match ty {
+        DataType::Uint(n) => Raw::Uint(if n == 64 { v } else { v & ((1u64 << n) - 1) }),
+        DataType::Int(n) => Raw::Int(((v << (64 - n)) as i64) >> (64 - n)),
+        // Enumerations and `id` never target float fields (FZ010).
+        DataType::F32 | DataType::F64 => Raw::Uint(v),
+    }
+}
+
+/// Field `field_span`: application-data octets covering every field.
+fn span<'a>(members: impl Iterator<Item = (u32, DataType)> + 'a) -> u32 {
+    members
+        .map(|(o, t)| o + t.bits())
+        .max()
+        .unwrap_or(0)
+        .div_ceil(8)
+}
+
+/// Stateful traffic generator: per-APID sequence counts and the onboard
+/// clock carry across calls, so a generated stream reads like telemetry.
+#[derive(Debug, Clone)]
+pub struct Sim<'d> {
+    dict: &'d Dictionary,
+    rng: Rng,
+    seqs: BTreeMap<u16, u16>,
+    /// Onboard clock: nanoseconds since the mission epoch.
+    since_epoch_ns: i128,
+}
+
+impl<'d> Sim<'d> {
+    /// A generator with a fixed seed — deterministic output.
+    pub fn new(dict: &'d Dictionary) -> Self {
+        Self::with_seed(dict, 0)
+    }
+
+    pub fn with_seed(dict: &'d Dictionary, seed: u64) -> Self {
+        Self {
+            dict,
+            rng: Rng(seed),
+            seqs: BTreeMap::new(),
+            since_epoch_ns: 0,
+        }
+    }
+
+    /// Points the onboard clock at `since` nanoseconds past the mission epoch.
+    pub fn at(&mut self, since: i128) -> &mut Self {
+        self.since_epoch_ns = since;
+        self
+    }
+
+    /// One telemetry packet: primary header, secondary header per the
+    /// definition, declared length, packet error control.
+    pub fn packet(&mut self, p: &Packet) -> Result<Vec<u8>, bits::BitError> {
+        let mut data = Vec::new();
+        if p.secondary_header == SecondaryHeader::PusTmV2 {
+            let counter = self.rng.next() as u16;
+            data.extend_from_slice(&[
+                0x20, // PUS version 2, time-reference status 0
+                p.service.unwrap_or(0),
+                p.subservice.unwrap_or(0),
+                (counter >> 8) as u8,
+                counter as u8,
+                0,
+                0, // destination id
+            ]);
+            if let Some(tc) = self.dict.mission.time_code.as_ref() {
+                data.extend_from_slice(&time::encode(tc, self.since_epoch_ns));
+            }
+        }
+        let user_len = p
+            .length_bytes
+            .unwrap_or_else(|| span(p.fields.iter().map(|f| (f.offset_bits, f.ty))));
+        let mut user = vec![0u8; user_len as usize];
+        for f in &p.fields {
+            let raw = self.field_raw(f, p);
+            bits::write(
+                &mut user,
+                f.offset_bits as u64,
+                f.ty,
+                f.endianness.unwrap_or(self.dict.mission.endianness),
+                raw,
+            )?;
+        }
+        data.extend_from_slice(&user);
+        if p.crc {
+            data.extend_from_slice(&[0, 0]);
+        }
+        let mut pkt = primary(
+            false,
+            p.secondary_header != SecondaryHeader::None,
+            p.apid,
+            self.next_seq(p.apid),
+            data,
+        );
+        if p.crc {
+            let n = pkt.len();
+            let c = crc16_ccitt(&pkt[..n - 2]);
+            pkt[n - 2..].copy_from_slice(&c.to_be_bytes());
+        }
+        // The onboard clock advances at the declared rate (1 Hz default).
+        let period = p
+            .rate_hz
+            .map_or(1_000_000_000, |hz| (1e9 / hz) as i128);
+        self.since_epoch_ns += period;
+        Ok(pkt)
+    }
+
+    /// One telecommand: TC primary header, PUS-C TC secondary header when
+    /// declared, argument data.
+    pub fn command(&mut self, c: &Command) -> Result<Vec<u8>, bits::BitError> {
+        let mut data = Vec::new();
+        if c.secondary_header == SecondaryHeader::PusTcV2 {
+            let source = self.rng.next() as u16;
+            data.extend_from_slice(&[
+                0x2F, // PUS version 2, all acknowledgement flags
+                c.service.unwrap_or(0),
+                c.subservice.unwrap_or(0),
+                (source >> 8) as u8,
+                source as u8,
+            ]);
+        }
+        let mut user =
+            vec![0u8; span(c.args.iter().map(|a| (a.offset_bits, a.ty))) as usize];
+        for a in &c.args {
+            let raw = self.arg_raw(a, c);
+            bits::write(
+                &mut user,
+                a.offset_bits as u64,
+                a.ty,
+                a.endianness.unwrap_or(self.dict.mission.endianness),
+                raw,
+            )?;
+        }
+        data.extend_from_slice(&user);
+        Ok(primary(
+            true,
+            c.secondary_header != SecondaryHeader::None,
+            c.apid,
+            self.next_seq(c.apid),
+            data,
+        ))
+    }
+
+    fn next_seq(&mut self, apid: u16) -> u16 {
+        let e = self.seqs.entry(apid).or_insert(0);
+        let v = *e;
+        *e = e.wrapping_add(1) & 0x3FFF;
+        v
+    }
+
+    /// A draw from the type's domain: unsigned is masked to the width,
+    /// signed sign-extends, floats get a believable spread (a raw uniform
+    /// f64 is never realistic telemetry).
+    fn domain(&mut self, ty: DataType) -> Raw {
+        match ty {
+            DataType::Uint(_) | DataType::Int(_) => masked_int(self.rng.next(), ty),
+            DataType::F32 => Raw::Float(self.rng.between(-1e4, 1e4) as f32 as f64),
+            DataType::F64 => Raw::Float(self.rng.between(-1e4, 1e4)),
+        }
+    }
+
+    /// A raw value for one member. `fixed` is the `id` match value; `band`
+    /// is an engineering range the value should land inside (limits on
+    /// fields, `range` on arguments) — up to sixteen re-draws, after which
+    /// the last draw stands.
+    fn member_raw(
+        &mut self,
+        ty: DataType,
+        enumeration: &[EnumEntry],
+        cal: Option<&Calibration>,
+        band: Option<(f64, f64)>,
+        fixed: Option<u64>,
+    ) -> Raw {
+        if let Some(v) = fixed {
+            return masked_int(v, ty);
+        }
+        if !enumeration.is_empty() {
+            let e = &enumeration[self.rng.below(enumeration.len() as u64) as usize];
+            return masked_int(e.raw as u64, ty);
+        }
+        let mut raw = self.domain(ty);
+        if let Some((lo, hi)) = band {
+            for _ in 0..16 {
+                let eng = cal.map_or_else(|| raw.as_f64(), |c| c.apply(raw.as_f64()));
+                if (lo..=hi).contains(&eng) {
+                    return raw;
+                }
+                raw = self.domain(ty);
+            }
+        }
+        raw
+    }
+
+    fn field_raw(&mut self, f: &Field, p: &Packet) -> Raw {
+        let fixed = p
+            .id
+            .as_ref()
+            .filter(|id| id.field == f.name)
+            .map(|id| id.value);
+        let band = f
+            .limits
+            .as_ref()
+            .and_then(|l| l.warn.or(l.alarm))
+            .map(|[lo, hi]| (lo, hi));
+        let cal = f
+            .calibration
+            .as_ref()
+            .and_then(|c| self.dict.resolve(c));
+        self.member_raw(f.ty, &f.enumeration, cal, band, fixed)
+    }
+
+    fn arg_raw(&mut self, a: &Argument, c: &Command) -> Raw {
+        let fixed = c
+            .id
+            .as_ref()
+            .filter(|id| id.field == a.name)
+            .map(|id| id.value);
+        // A declared default without a calibration is already the raw value.
+        if fixed.is_none() && a.calibration.is_none() && a.enumeration.is_empty() {
+            if let Some(d) = a.default {
+                return match a.ty {
+                    DataType::Uint(_) | DataType::Int(_) => masked_int(d as i64 as u64, a.ty),
+                    DataType::F32 => Raw::Float(d as f32 as f64),
+                    DataType::F64 => Raw::Float(d),
+                };
+            }
+        }
+        let band = a.range.map(|[lo, hi]| (lo, hi));
+        let cal = a
+            .calibration
+            .as_ref()
+            .and_then(|r| self.dict.resolve(r));
+        self.member_raw(a.ty, &a.enumeration, cal, band, fixed)
+    }
+}
+
+/// A primary header plus application data as one space packet.
+fn primary(
+    is_telecommand: bool,
+    has_secondary_header: bool,
+    apid: u16,
+    seq: u16,
+    mut data: Vec<u8>,
+) -> Vec<u8> {
+    if data.is_empty() {
+        data.push(0);
+    }
+    let h = PrimaryHeader {
+        version: 0,
+        is_telecommand,
+        has_secondary_header,
+        apid,
+        seq_flags: 3,
+        seq_count: seq & 0x3FFF,
+        data_length_field: (data.len() - 1) as u16,
+    };
+    let mut pkt = h.encode().to_vec();
+    pkt.extend_from_slice(&data);
+    pkt
+}
+
+/// An idle packet (APID 0x7FF) of exactly `len` octets — `None` when fewer
+/// than seven octets remain, where plain zeros fill safely (no header can
+/// start there).
+fn idle_packet(len: usize) -> Option<Vec<u8>> {
+    if len < 7 {
+        return None;
+    }
+    Some(primary(false, false, 0x7FF, 0, vec![0u8; len - 6]))
+}
+
+/// Packs space packets into a TM frame stream per `cfg`.
+///
+/// The data field carries back-to-back packets with the first header
+/// pointer marking where the next packet starts; the tail of the stream
+/// is closed by an idle packet (or zeros) so no frame carries junk. Frame
+/// counters run from 0 on one virtual channel.
+pub fn frames(
+    cfg: &TmFrameConfig,
+    spacecraft_id: u16,
+    vcid: u8,
+    packets: &[Vec<u8>],
+) -> Vec<u8> {
+    let zone = cfg.length as usize - FRAME_HEADER_LEN - tm::trailer_len(cfg);
+    let mut stream = Vec::new();
+    let mut starts = Vec::new();
+    for p in packets {
+        starts.push(stream.len());
+        stream.extend_from_slice(p);
+    }
+    // Close the partial last frame with an idle packet so every data
+    // field is all packet bytes.
+    let rem = stream.len() % zone;
+    if rem != 0 {
+        if let Some(idle) = idle_packet(zone - rem) {
+            starts.push(stream.len());
+            stream.extend_from_slice(&idle);
+        } else {
+            stream.resize(stream.len() + (zone - rem), 0);
+        }
+    }
+    let mut out = Vec::new();
+    let mut at = 0;
+    for (mc, chunk) in stream.chunks(zone).enumerate() {
+        // First packet start inside this chunk, or none.
+        let fhp = starts
+            .iter()
+            .copied()
+            .find(|&s| s >= at && s < at + chunk.len())
+            .map_or(FHP_NO_PACKET_START, |s| (s - at) as u16);
+        let h = FrameHeader {
+            version: 0,
+            spacecraft_id,
+            vcid,
+            ocf_flag: cfg.ocf,
+            mc_frame_count: mc as u8,
+            vc_frame_count: mc as u8,
+            secondary_header_flag: false,
+            sync_flag: false,
+            packet_order_flag: false,
+            segment_length_id: 3,
+            first_header_pointer: fhp,
+        };
+        if cfg.asm {
+            out.extend_from_slice(&tm::ASM);
+        }
+        let mut frame = h.encode().to_vec();
+        frame.extend_from_slice(chunk);
+        if cfg.ocf {
+            frame.extend_from_slice(&[0, 0, 0, 0]);
+        }
+        if cfg.fecf {
+            let c = crc16_ccitt(&frame);
+            frame.extend_from_slice(&c.to_be_bytes());
+        }
+        out.extend_from_slice(&frame);
+        at += chunk.len();
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dict;
+    use crate::decode::Decoder;
+
+    const DICT: &str = r#"
+[mission]
+name = "SIM"
+version = "1.0.0"
+endianness = "big"
+time_code = { kind = "CUC", coarse_octets = 4, fine_octets = 2, epoch = "2020-01-01T00:00:00 TAI" }
+spacecraft_id = 42
+
+[[packet]]
+name = "HK"
+apid = 0x10
+secondary_header = "pus_tm_v2"
+service = 3
+subservice = 25
+rate_hz = 1
+crc = true
+  [[packet.field]]
+  name = "mode"
+  offset_bits = 0
+  type = "u8"
+  enum = { 0 = "SAFE", 1 = "NOMINAL" }
+  [[packet.field]]
+  name = "temp"
+  offset_bits = 8
+  type = "i16"
+  unit = "degC"
+  calibration = { kind = "poly", coeffs = [-40.0, 0.1] }
+  limits = { warn = [-20.0, 50.0], alarm = [-40.0, 60.0] }
+
+[[command]]
+name = "PING"
+apid = 0x20
+secondary_header = "pus_tc_v2"
+service = 17
+subservice = 1
+  [[command.arg]]
+  name = "opcode"
+  offset_bits = 0
+  type = "u16"
+  [[command.arg]]
+  name = "level"
+  offset_bits = 16
+  type = "u8"
+  default = 3.0
+"#;
+
+    #[test]
+    fn generated_packets_decode_anomaly_free() {
+        let d = dict::from_str(DICT).unwrap();
+        let mut sim = Sim::with_seed(&d, 42);
+        let mut stream = Vec::new();
+        for _ in 0..4 {
+            stream.extend(sim.packet(&d.packets[0]).unwrap());
+        }
+        stream.extend(sim.command(&d.commands[0]).unwrap());
+        let mut dec = Decoder::new(&d);
+        let events = dec.decode_packets(&stream);
+        assert_eq!(events.len(), 5);
+        for e in &events {
+            let crate::decode::Event::Packet(p) = e else {
+                panic!("anomaly event: {e:?}")
+            };
+            assert!(p.anomalies.is_empty(), "{:?}", p.anomalies);
+        }
+    }
+
+    #[test]
+    fn same_seed_same_bytes() {
+        let d = dict::from_str(DICT).unwrap();
+        let a = Sim::with_seed(&d, 7).packet(&d.packets[0]).unwrap();
+        let b = Sim::with_seed(&d, 7).packet(&d.packets[0]).unwrap();
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn onboard_time_advances_at_rate_hz() {
+        let d = dict::from_str(DICT).unwrap();
+        let mut sim = Sim::with_seed(&d, 1);
+        let mut stream = Vec::new();
+        for _ in 0..3 {
+            stream.extend(sim.packet(&d.packets[0]).unwrap());
+        }
+        let mut dec = Decoder::new(&d);
+        let events = dec.decode_packets(&stream);
+        let times: Vec<i128> = events
+            .iter()
+            .filter_map(|e| match e {
+                crate::decode::Event::Packet(p) => p.onboard_time.map(|t| t.since_epoch_ns),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(times, [0, 1_000_000_000, 2_000_000_000]);
+    }
+
+    #[test]
+    fn enum_states_and_default_are_used() {
+        let d = dict::from_str(DICT).unwrap();
+        let mut sim = Sim::with_seed(&d, 9);
+        let mut stream = Vec::new();
+        stream.extend(sim.packet(&d.packets[0]).unwrap());
+        stream.extend(sim.command(&d.commands[0]).unwrap());
+        let mut dec = Decoder::new(&d);
+        let events = dec.decode_packets(&stream);
+        let crate::decode::Event::Packet(hk) = &events[0] else {
+            panic!()
+        };
+        let mode = hk.values.iter().find(|v| v.name == "mode").unwrap();
+        assert!(matches!(mode.state, Some("SAFE" | "NOMINAL")));
+        let crate::decode::Event::Packet(ping) = &events[1] else {
+            panic!()
+        };
+        let level = ping.values.iter().find(|v| v.name == "level").unwrap();
+        assert_eq!(level.raw, Raw::Uint(3));
+    }
+
+    #[test]
+    fn frames_carry_every_packet() {
+        let d = dict::from_str(DICT).unwrap();
+        let mut sim = Sim::with_seed(&d, 5);
+        let packets: Vec<Vec<u8>> = (0..6)
+            .map(|_| sim.packet(&d.packets[0]).unwrap())
+            .collect();
+        let cfg = TmFrameConfig {
+            length: 64,
+            ocf: false,
+            fecf: true,
+            asm: true,
+        };
+        let stream = frames(&cfg, 42, 0, &packets);
+        assert!(stream.starts_with(&tm::ASM));
+        let mut dec = Decoder::new(&d);
+        let events = dec.decode_frames(&stream, &cfg);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, crate::decode::Event::Packet(_)))
+                .count(),
+            6
+        );
+        for e in &events {
+            let crate::decode::Event::Packet(p) = e else {
+                panic!("anomaly event: {e:?}")
+            };
+            assert!(p.anomalies.is_empty(), "{:?}", p.anomalies);
+        }
+    }
+}
