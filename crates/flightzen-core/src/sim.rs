@@ -193,9 +193,14 @@ impl<'d> Sim<'d> {
             let c = crc16_ccitt(&pkt[..n - 2]);
             pkt[n - 2..].copy_from_slice(&c.to_be_bytes());
         }
-        // The onboard clock advances at the declared rate (1 Hz default).
-        let period = p.rate_hz.map_or(1_000_000_000, |hz| (1e9 / hz) as i128);
-        self.since_epoch_ns += period;
+        // The onboard clock advances at the declared rate (1 Hz default);
+        // a non-positive or non-finite rate leaves it where it is.
+        let period = match p.rate_hz {
+            Some(hz) if hz.is_finite() && hz > 0.0 => ((1e9 / hz) as i128).min(i64::MAX as i128),
+            Some(_) => 0,
+            None => 1_000_000_000,
+        };
+        self.since_epoch_ns = self.since_epoch_ns.saturating_add(period);
         Ok(pkt)
     }
 

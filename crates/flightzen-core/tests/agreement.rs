@@ -24,6 +24,7 @@ use flightzen_core::decode::{Decoder, Event};
 use flightzen_core::diff::{self, Class};
 use flightzen_core::explain::{explain, Mode};
 use flightzen_core::model::*;
+use flightzen_core::sim::Sim;
 use flightzen_core::spp::{PrimaryHeader, SpacePacket};
 use flightzen_core::{dict, lint, xtce};
 use proptest::prelude::*;
@@ -589,6 +590,52 @@ proptest! {
                     }
                 }
             }
+        }
+    }
+
+    /// The `sim` surface: traffic the dictionary *generates* decodes back
+    /// through it — every emitted packet identifies a definition with zero
+    /// anomalies (per-APID sequence counters, onboard clock, declared
+    /// lengths and CRCs all hold up).
+    #[test]
+    fn sim_output_decodes_cleanly(mut d in dictionary()) {
+        sanitise(&mut d);
+        prop_assume!(lint::error_count(&lint::lint(&d)) == 0);
+        let mut sim = Sim::with_seed(&d, 0x515EED);
+        let mut stream = Vec::new();
+        let mut emitted = 0;
+        for p in &d.packets {
+            let w = sim
+                .packet(p)
+                .map_err(|e| TestCaseError::fail(format!("sim.packet {}: {e:?}", p.name)))?;
+            stream.extend_from_slice(&w);
+            emitted += 1;
+        }
+        for c in &d.commands {
+            let w = sim
+                .command(c)
+                .map_err(|e| TestCaseError::fail(format!("sim.command {}: {e:?}", c.name)))?;
+            stream.extend_from_slice(&w);
+            emitted += 1;
+        }
+        let mut dec = Decoder::new(&d);
+        let events = dec.decode_packets(&stream);
+        prop_assert_eq!(events.len(), emitted, "events vs emitted");
+        for e in &events {
+            let Event::Packet(p) = e else {
+                return Err(TestCaseError::fail(format!("stream anomaly: {e:?}")));
+            };
+            prop_assert!(
+                p.definition.is_some(),
+                "apid {:#05x} matched no definition",
+                p.header.apid
+            );
+            prop_assert!(
+                p.anomalies.is_empty(),
+                "{}: {:?}",
+                p.definition.map(|x| x.name().to_string()).unwrap_or_default(),
+                p.anomalies
+            );
         }
     }
 
