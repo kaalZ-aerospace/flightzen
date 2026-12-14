@@ -31,6 +31,7 @@ def cli(*args: str, check: bool = False) -> str:
         [BIN, *args],
         capture_output=True,
         text=True,
+        encoding="utf-8",  # CLI output is UTF-8 on every platform
         cwd=REPO,
         check=check,
     )
