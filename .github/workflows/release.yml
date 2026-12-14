@@ -3,6 +3,12 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "build all binaries, bundles and wheels as artifacts; create no release"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -127,6 +133,50 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  wheel-test:
+    # Every built wheel installed in a fresh venv on its own OS, then the
+    # parity suite against a freshly built CLI.
+    needs: wheels
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheels-${{ matrix.target }}
+          path: dist/
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: cargo build -p flightzen
+      - name: Fresh venv, install the wheel, run parity tests
+        shell: bash
+        run: |
+          set -e
+          python -m venv /tmp/fz-wheel-venv
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            source /tmp/fz-wheel-venv/Scripts/activate
+          else
+            source /tmp/fz-wheel-venv/bin/activate
+          fi
+          pip install dist/flightzen-*.whl pytest
+          FLIGHTZEN_BIN=target/debug/flightzen pytest crates/flightzen-py/tests/
+
   sdist:
     runs-on: ubuntu-latest
     steps:
@@ -142,7 +192,9 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [build, wheels, sdist]
+    needs: [build, wheels, wheel-test, sdist]
+    # Tag pushes create the release; a manual dry run only produces artifacts.
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4 # --generate-notes diffs against the previous tag
