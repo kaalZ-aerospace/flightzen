@@ -120,6 +120,18 @@ struct Item {
     ty: String,
     description: Option<String>,
     initial: Option<f64>,
+    /// Dictionary name from `FlightZen:name` ancillary, when the XTCE name
+    /// had to be mangled or prefixed.
+    fz_name: Option<String>,
+}
+
+/// The `FlightZen:name` ancillary payload on a parameter or argument.
+fn fz_name(e: &Element) -> Option<String> {
+    e.child("AncillaryDataSet")?
+        .children_named("AncillaryData")
+        .find(|a| a.attr("name") == Some("FlightZen:name"))
+        .map(|a| a.text.clone())
+        .filter(|t| !t.is_empty())
 }
 
 /// One laid-out entry of a container chain.
@@ -547,6 +559,7 @@ fn collect<'a>(ss: &'a Element, d: &mut Defs<'a>, cx: &mut Ctx) {
                     ty: short(t).to_string(),
                     description: description(p),
                     initial: p.attr("initialValue").and_then(num),
+                    fz_name: fz_name(p),
                 };
                 insert_unique(&mut d.params, n, item, "parameter", cx);
             }
@@ -766,7 +779,7 @@ fn restricted_octet<'a>(
 
 fn field_from(p: &Placed, origin: u32, item: &Item, ty: &Ty) -> Field {
     Field {
-        name: p.name.clone(),
+        name: item.fz_name.clone().unwrap_or_else(|| p.name.clone()),
         offset_bits: p.start - origin,
         ty: ty.raw.unwrap_or(DataType::Uint(8)),
         endianness: ty.endianness,
@@ -869,7 +882,11 @@ fn import_packets(
             let in_data = placed.iter().any(|x| &x.name == p && x.start >= origin);
             if in_data && id.is_none() && *v >= 0 {
                 id = Some(IdMatch {
-                    field: p.clone(),
+                    field: d
+                        .params
+                        .get(p)
+                        .and_then(|it| it.fz_name.clone())
+                        .unwrap_or_else(|| p.clone()),
                     value: *v as u64,
                 });
             } else {
@@ -982,6 +999,7 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
                                 ty: short(t).to_string(),
                                 description: description(a),
                                 initial: a.attr("initialValue").and_then(num),
+                                fz_name: fz_name(a),
                             },
                             a.line,
                         ));
@@ -1132,14 +1150,15 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
             // can only be defaults, never a dispatch value.
             let idv = assigned_int.get(&p.name).copied();
             let is_id = idv.is_some_and(|v| v >= 0) && id.is_none();
+            let arg_name = item.fz_name.clone().unwrap_or_else(|| p.name.clone());
             if is_id {
                 id = Some(IdMatch {
-                    field: p.name.clone(),
+                    field: arg_name.clone(),
                     value: idv.unwrap() as u64,
                 });
             }
             args.push(Argument {
-                name: p.name.clone(),
+                name: arg_name,
                 offset_bits: p.start - origin,
                 ty: ty.raw.unwrap_or(DataType::Uint(8)),
                 endianness: ty.endianness,

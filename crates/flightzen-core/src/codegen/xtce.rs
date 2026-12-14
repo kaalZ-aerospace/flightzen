@@ -423,10 +423,20 @@ pub fn generate(d: &Dictionary) -> String {
                 .description
                 .map(|s| format!(" shortDescription=\"{}\"", esc(s)))
                 .unwrap_or_default();
-            let _ = writeln!(
-                o,
-                "      <xtce:Parameter name=\"{n}\" parameterTypeRef=\"{n}_T\"{desc}/>"
-            );
+            // XTCE parameter names are global: a renamed field keeps its
+            // dictionary name in ancillary data so import can restore it.
+            if pnames[&(di, ii)] == it.name {
+                let _ = writeln!(
+                    o,
+                    "      <xtce:Parameter name=\"{n}\" parameterTypeRef=\"{n}_T\"{desc}/>"
+                );
+            } else {
+                let _ = writeln!(
+                    o,
+                    "      <xtce:Parameter name=\"{n}\" parameterTypeRef=\"{n}_T\"{desc}><xtce:AncillaryDataSet><xtce:AncillaryData name=\"FlightZen:name\">{}</xtce:AncillaryData></xtce:AncillaryDataSet></xtce:Parameter>",
+                    esc(it.name)
+                );
+            }
         }
     }
     o.push_str("    </xtce:ParameterSet>\n    <xtce:ContainerSet>\n");
@@ -639,10 +649,18 @@ pub fn generate(d: &Dictionary) -> String {
                     if let Some(desc) = it.description {
                         let _ = write!(attrs, " shortDescription=\"{}\"", esc(desc));
                     }
-                    let _ = writeln!(
-                        o,
-                        "          <xtce:Argument name=\"{n}\" argumentTypeRef=\"{t}_T\"{attrs}/>"
-                    );
+                    if lnames[ii] == it.name {
+                        let _ = writeln!(
+                            o,
+                            "          <xtce:Argument name=\"{n}\" argumentTypeRef=\"{t}_T\"{attrs}/>"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            o,
+                            "          <xtce:Argument name=\"{n}\" argumentTypeRef=\"{t}_T\"{attrs}><xtce:AncillaryDataSet><xtce:AncillaryData name=\"FlightZen:name\">{}</xtce:AncillaryData></xtce:AncillaryDataSet></xtce:Argument>",
+                            esc(it.name)
+                        );
+                    }
                 }
                 o.push_str("        </xtce:ArgumentList>\n");
             }
