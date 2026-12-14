@@ -131,6 +131,9 @@ jobs:
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
             sh -s -- -y --default-toolchain stable --profile minimal --target "${{ matrix.target }}"
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          # maturin probes `python3`; make it a real interpreter, not the
+          # image's bare 3.6
+          ls -d /opt/python/cp3*/bin | sort -V | tail -1 >> "$GITHUB_PATH"
       - uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
