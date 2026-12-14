@@ -238,7 +238,7 @@ dependencies = [
 
 [[package]]
 name = "flightzen"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "calamine",
  "flightzen-core",
@@ -246,14 +246,14 @@ dependencies = [
 
 [[package]]
 name = "flightzen-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "flightzen-wasm"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "flightzen-core",
 ]

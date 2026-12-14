@@ -1,0 +1,20 @@
+[package]
+name = "flightzen-py"
+version = "0.3.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["People of Product"]
+repository = "https://github.com/kaalZ-aerospace/flightzen"
+description = "Python bindings for flightzen-core (built by maturin; not published to crates.io)"
+publish = false
+
+[lib]
+name = "flightzen_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+flightzen-core = { path = "../flightzen-core" }
+pyo3 = { version = "0.30", features = ["abi3-py39", "extension-module"] }
+
+# Workspace lints are not inherited: pyo3's generated glue needs unsafe code.
+# flightzen-core itself stays forbid(unsafe_code).

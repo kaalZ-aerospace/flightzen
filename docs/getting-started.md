@@ -18,6 +18,10 @@ sudo mv flightzen /usr/local/bin/
 brew tap kaalz-aerospace/tap && brew trust kaalz-aerospace/tap && brew install flightzen   # macOS / Linux
 scoop bucket add kaalz https://github.com/kaalZ-aerospace/scoop-bucket && scoop install flightzen   # Windows
 
+# or from Python / Docker
+pip install flightzen                                            # Python package
+docker run --rm ghcr.io/kaalz-aerospace/flightzen --version      # static image
+
 # or from crates.io / source (Rust 1.89+)
 cargo install flightzen
 cargo install --path crates/flightzen
@@ -155,6 +159,33 @@ flightzen gen my-sat.flightzen --target xtce    # XTCE 1.2 SpaceSystem
 ```
 
 Generated decoders match `flightzen decode` bit for bit.
+
+## 9. From Python
+
+```python
+import flightzen
+
+flightzen.lint("my-sat.flightzen")                          # [] when clean
+rows = flightzen.decode("my-sat.flightzen", hex_text)       # list of dicts
+flightzen.diff("old.flightzen", "new.flightzen")["pass"]    # the CI verdict
+flightzen.explain("18c8c00000042f11010001")                 # headers, no dict
+```
+
+`pip install flightzen` gives you the same core as the CLI — same JSON,
+bit for bit (that's what the CI `pytest` job checks against the fixtures).
+
+## 10. From Docker (air-gapped too)
+
+```bash
+docker run --rm ghcr.io/kaalz-aerospace/flightzen lint - < my-sat.flightzen
+docker run --rm -v "$PWD:/w" ghcr.io/kaalz-aerospace/flightzen \
+    decode --dict /w/my-sat.flightzen /w/packets.hex
+```
+
+The image is `FROM scratch` + the static musl binary — no shell, no libc,
+no package manager. For networks with no registry access, each release also
+carries a `-offline` archive per platform with the binary, docs and
+fixtures inside. flightzen never makes network calls (CI-verified).
 
 ## Feedback
 

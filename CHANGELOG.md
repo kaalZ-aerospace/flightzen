@@ -2,6 +2,20 @@
 
 All notable changes to FlightZen. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-14
+
+### Added
+
+- **`flightzen` Python package** (`pip install flightzen`): the same `no_std` core behind a Python API — `load`, `lint`, `decode`, `diff`, `explain`, `fmt`, `gen`, `rules` — returning plain dicts that match the CLI's `--format json` output bit for bit (checked by pytest against the KZ-SIM-1 fixtures in CI). abi3 wheels for Linux x86_64/aarch64, macOS x86_64/arm64 and Windows x86_64, Python ≥3.9.
+- **Docker image**: `ghcr.io/kaalz-aerospace/flightzen` — `FROM scratch` plus the static musl binary (no shell, no libc), multi-arch amd64/arm64.
+- **Offline bundles**: `flightzen-<platform>-offline.*` assets on each release carry the binary, man page, completions, every doc and the KZ-SIM-1 fixtures, for air-gapped ground networks.
+- `ci/check-no-network.sh`: proves the binary contains no socket/HTTP/TLS code and no networking crates — runs in the CI `zero-deps` job. Backs the README's "no network calls" statement.
+- `flightzen_core::report`: the lint/diff/decode report renderers moved from the CLI into core so every front end (CLI, WASM, Python) emits byte-identical output. `core::json` gained the small writer (`Obj`, `string`, `float`).
+
+### Changed
+
+- The CLI now renders `--format json`/`jsonl`/`csv` through `flightzen_core::report`; output is unchanged.
+
 ## [0.2.1] - 2026-12-13
 
 ### Added

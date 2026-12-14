@@ -3,6 +3,12 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "build all binaries, bundles and wheels as artifacts; create no release"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -72,14 +78,134 @@ jobs:
           if command -v sha256sum >/dev/null; then s256=sha256sum
           else s256="shasum -a 256"; fi
           (cd dist && $s256 "$(basename "$asset")" > "$(basename "$asset").sha256")
+          # Offline bundle: everything a ground network needs without a network —
+          # binary, man page, completions, all docs and the KZ-SIM-1 fixtures.
+          bundle="$(mktemp -d)/$name-offline"
+          mkdir -p "$bundle"
+          cp -R "$pkg/." "$bundle/"
+          cp -R docs fixtures "$bundle/"
+          if [ "$bin" = "flightzen.exe" ]; then
+            if command -v 7z >/dev/null; then
+              (cd "$bundle" && 7z a -tzip "$GITHUB_WORKSPACE/dist/$name-offline.zip" . >/dev/null)
+            else
+              (cd "$bundle" && powershell -NoProfile -Command "Compress-Archive -Path '*' -DestinationPath '$GITHUB_WORKSPACE/dist/$name-offline.zip'")
+            fi
+            (cd dist && $s256 "$name-offline.zip" > "$name-offline.zip.sha256")
+          else
+            tar -czf "dist/$name-offline.tar.gz" -C "$bundle" .
+            (cd dist && $s256 "$name-offline.tar.gz" > "$name-offline.tar.gz.sha256")
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.target }}
           path: dist/
           if-no-files-found: error
 
+  wheels:
+    # abi3 wheels for the `flightzen` Python package (cp39+).
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            container: quay.io/pypa/manylinux_2_28_x86_64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            container: quay.io/pypa/manylinux_2_28_aarch64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container || null }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain inside the manylinux container
+        if: matrix.container
+        shell: bash
+        run: |
+          yum install -y python3-pip
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+            sh -s -- -y --default-toolchain stable --profile minimal --target "${{ matrix.target }}"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          # maturin probes `python3`; make it a real interpreter, not the
+          # image's bare 3.6
+          ls -d /opt/python/cp3*/bin | sort -V | tail -1 >> "$GITHUB_PATH"
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist --manifest-path crates/flightzen-py/Cargo.toml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  wheel-test:
+    # Every built wheel installed in a fresh venv on its own OS, then the
+    # parity suite against a freshly built CLI.
+    needs: wheels
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheels-${{ matrix.target }}
+          path: dist/
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: cargo build -p flightzen
+      - name: Fresh venv, install the wheel, run parity tests
+        shell: bash
+        run: |
+          set -e
+          python -m venv /tmp/fz-wheel-venv
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            source /tmp/fz-wheel-venv/Scripts/activate
+          else
+            source /tmp/fz-wheel-venv/bin/activate
+          fi
+          pip install dist/flightzen-*.whl pytest
+          FLIGHTZEN_BIN=target/debug/flightzen pytest crates/flightzen-py/tests/
+
+  sdist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist --manifest-path crates/flightzen-py/Cargo.toml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/
+          if-no-files-found: error
+
   release:
-    needs: build
+    needs: [build, wheels, wheel-test, sdist]
+    # Tag pushes create the release; a manual dry run only produces artifacts.
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4 # --generate-notes diffs against the previous tag

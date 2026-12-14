@@ -106,6 +106,8 @@ cargo install flightzen                           # crates.io (Rust 1.89+)
 cargo install --path crates/flightzen             # from a clone
 ```
 
+Each release also ships an **offline bundle** per platform (`flightzen-<platform>-offline.tar.gz` / `.zip`): binary, man page, completions, every doc and the KZ-SIM-1 fixtures — for air-gapped ground networks. And flightzen makes **no network calls**: it does file parsing and bit math only — the CI `zero-deps` job runs `ci/check-no-network.sh`, which proves the binary has no socket/HTTP/TLS code and no networking crates in its dependency tree.
+
 ## Quick start
 
 New here? [docs/getting-started.md](docs/getting-started.md) walks through install to CI in about five minutes, and [docs/faq.md](docs/faq.md) answers by role — flight software, ground segment, systems, test, managers and contributors.
