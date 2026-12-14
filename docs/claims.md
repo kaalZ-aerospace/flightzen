@@ -1,0 +1,113 @@
+# What FlightZen claims — and what it does not
+
+Every public statement about FlightZen — in docs, on the site, in talks and in
+release notes — must stay inside this file. Each claim lists the evidence that
+backs it and the boundary where it stops. If a claim and reality ever disagree,
+reality wins: file a bug, do not quietly edit the claim.
+
+## Determinism
+
+**Claim.** The same bytes and the same dictionary produce the same output on
+any supported platform — Linux, macOS, Windows, WASM and `no_std` targets.
+
+**Evidence.** Calibrations use Horner and linear-interpolation arithmetic only
+(no platform `libm` calls); the core never reads the clock, the environment or
+randomness — onboard time comes from packet bytes; golden fixtures run in CI
+on all three desktop operating systems.
+
+**Boundary.** Engineering values are IEEE-754 `f64`. Generated C matches bit
+for bit only when compiled with `-ffp-contract=off`; fused multiply-add may
+differ in the last bit. Any future dictionary feature that cannot meet this
+bar must say so in `docs/dictionary-format.md`, not weaken this section.
+
+## Never panics on input
+
+**Claim.** Parsers and decoders return errors — they do not panic — on any
+byte stream or text fed to them.
+
+**Evidence.** The "never panic" property tests in
+`crates/flightzen-core/tests/props.rs`, the `fuzz/` corpus, and the fuzz runs
+reported at release time.
+
+**Boundary.** This covers input handling only; it is not a proof of semantic
+correctness. That is what the five-surface agreement harness
+(`crates/flightzen-core/tests/agreement.rs`) and the golden fixtures are for.
+
+## Generated decoders match `flightzen decode`
+
+**Claim.** The C99 header and the Python module emitted by `flightzen gen`
+produce the same raw and engineering values as `flightzen decode`, bit for
+bit — and the XTCE they emit re-imports to the same dictionary semantics.
+
+**Evidence.** `crates/flightzen-core/tests/codegen.rs` compiles and runs both
+targets against the KZ-SIM-1 fixture corpus; `tests/agreement.rs` extends the
+check to randomly generated lint-clean dictionaries.
+
+**Boundary.** Application data only: primary and secondary headers and
+framing stay with the integrator's code.
+
+## XTCE
+
+**Claim.** FlightZen imports XTCE 1.2 and emits schema-valid XTCE 1.2
+(`gen --target xtce` output round-trips through `flightzen import`).
+
+**Boundary.** A documented subset. Anything a source file can say that the
+model cannot is reported as a `note:` line on import, never guessed. Mission
+link-layer metadata (`tm_frame`, `spacecraft_id`), `length_bytes`, `crc` and
+`rate_hz` have no home in the generated XTCE layout and are dropped on that
+path. XTCE 1.3 is not yet supported.
+
+## Interoperability parity
+
+Any "decodes identically to tool X" claim refers to a named, published corpus
+with a stated coverage boundary — never to general equivalence. The corpus
+and its boundary ship next to the claim.
+
+## No network calls
+
+**Claim.** The `flightzen` binary performs no network calls.
+
+**Evidence.** `ci/check-no-network.sh` proves the binary contains no
+socket/HTTP/TLS code paths and no networking crates in its dependency tree;
+it runs in the CI `zero-deps` job.
+
+**Boundary.** The claim covers the binaries. The browser playground runs
+entirely client-side — nothing leaves the page — but it is served as static
+assets like any web page.
+
+## Dependencies
+
+**Claim.** `flightzen-core` has zero third-party dependencies (CI enforces it).
+
+**Boundary.** The CLI links `calamine` for XLSX import; building with
+`--no-default-features` removes it and the XLSX feature.
+
+## Units
+
+**Today.** `unit` is a label: `flightzen lint` checks presence (FZ006), not
+dimensional consistency.
+
+**When unit typing ships,** the approved phrasing is: *"units as
+machine-checked types, not comments — the class of failure Mars Climate
+Orbiter made famous, made structurally impossible between FlightZen-generated
+interfaces."* Never claim FlightZen "would have caught MCO": that was an
+inter-system process failure, and typed units only protect interfaces where
+both sides use them.
+
+## Flight qualification
+
+FlightZen — including generated C — is **not** qualified flight software and
+not a qualified mission-operations tool. No claim of MISRA compliance, WCET
+bounds or flight heritage may be made until the corresponding evidence exists
+in this repository. Approved phrasing: *"designed to run onboard eventually;
+treat it as unqualified today."*
+
+## Heritage and testing numbers
+
+Counts such as "millions of fuzz runs" cite the corpus state at release time.
+Update them honestly; never round them into marketing.
+
+## Correcting a claim
+
+If you find a statement outside these boundaries, open an issue. Security
+claims follow [SECURITY.md](../SECURITY.md).

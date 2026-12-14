@@ -125,3 +125,12 @@ Run `flightzen rules` for the list. Codes are stable.
 | PATCH | Documentation only | Descriptions, rates, unused calibrations |
 
 It also checks that `[mission] version` was bumped enough (major for breaking, minor for minor, patch for patch). Under `0.y.z`, a minor bump may carry breaking changes. Exit code 1 means a breaking change (unless `--allow-breaking` with a major bump) or a too-small version bump; skip the version check with `--no-version-check`.
+
+## Stability commitment
+
+The contract — and what is *not* covered by it:
+
+- **Model v0 is additive-only.** Keys are only ever added: a `.flightzen` file that parses today parses under every future v0 tool. A rename, removal or meaning change requires a new `MODEL_VERSION` and a major FlightZen version bump — and ships with `flightzen fmt --migrate` to rewrite dictionaries mechanically. Semantics never change silently.
+- **Stable identifiers.** Lint codes (`FZ0xx`), diff classes (`PATCH`/`MINOR`/`BREAKING`), decode anomaly codes (`CRC_FAIL`, `SEQ_GAP`, …) and CLI exit codes never change meaning once published; new checks take new codes.
+- **Not part of the contract:** diagnostic message *text*, JSON field order, generated-code internals and `note:` wording on imports — these may change between minor versions.
+- The five-surface agreement harness (`crates/flightzen-core/tests/agreement.rs`) enforces this mechanically: random lint-clean dictionaries must round-trip the text format identically, diff clean against themselves, and decode generated packets identically across surfaces.

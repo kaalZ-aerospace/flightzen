@@ -2,6 +2,13 @@
 
 All notable changes to FlightZen. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Added
+
+- `docs/claims.md`: the public claims policy — every statement FlightZen makes about itself, the evidence behind it and where it stops.
+- `docs/dictionary-format.md`: formal stability commitment (model v0 additive-only, stable lint/diff/anomaly codes, migration promise via `fmt --migrate`).
+
 ## [0.3.0] - 2026-12-14
 
 ### Added
