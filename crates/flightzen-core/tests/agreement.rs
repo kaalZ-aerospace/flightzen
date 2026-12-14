@@ -1,0 +1,647 @@
+//! Five-surface agreement harness.
+//!
+//! The product's core promise is that every surface agrees: the `.flightzen`
+//! text format, `lint`, `diff`, `decode` and the code generators. Over
+//! randomly generated, lint-clean dictionaries this file proves:
+//!
+//! 1. the dictionary survives its own text format unchanged and `diff`
+//!    reports nothing — canonicalisation never changes semantics;
+//! 2. packets and commands the dictionary *encodes* decode to the same
+//!    values — the model and the wire format agree;
+//! 3. `gen --target xtce` output re-imports without a `BREAKING` semantic
+//!    drift inside the documented XTCE boundary and decodes the same bytes
+//!    to the same values.
+//!
+//! New dictionary-model features must pass this harness before they ship.
+
+mod common;
+
+use common::*;
+use flightzen_core::bits::{self, Raw};
+use flightzen_core::codegen::xtce as gen_xtce;
+use flightzen_core::crc::crc16_ccitt;
+use flightzen_core::decode::{Decoder, Event};
+use flightzen_core::diff::{self, Class};
+use flightzen_core::explain::{explain, Mode};
+use flightzen_core::model::*;
+use flightzen_core::spp::{PrimaryHeader, SpacePacket};
+use flightzen_core::{dict, lint, xtce};
+use proptest::prelude::*;
+use std::collections::BTreeSet;
+
+// ----- from arbitrary to lint-clean ----------------------------------------
+
+/// Repairs a generated dictionary into lint-clean shape, keeping as much
+/// randomness as the rules allow. Field `limits` and argument `range`s are
+/// dropped: their validity depends on calibration reachability, which the
+/// dedicated lint tests cover — what this harness exercises is wire semantics
+/// (offsets, types, endianness, calibrations, enums, ids, headers, crc).
+fn sanitise(d: &mut Dictionary) {
+    if let Some(f) = &mut d.mission.tm_frame {
+        f.length = f.length.max(16);
+    }
+    // A PUS time field is an integer parameter like any other: past 8 octets
+    // it exceeds the 64-bit integer domain the model (and XTCE re-import)
+    // can hold. The format allows 0..=10; keep the round-trip part inside.
+    if let Some(TimeCode::Cuc { fine_octets, .. }) = &mut d.mission.time_code {
+        *fine_octets = (*fine_octets).min(8);
+    }
+    for c in &mut d.calibrations {
+        fix_calibration(&mut c.calibration);
+    }
+    uniq_names(d.calibrations.iter_mut().map(|c| &mut c.name).collect());
+    // Packet and command names share one namespace in the lint rules.
+    uniq_names(
+        d.packets
+            .iter_mut()
+            .map(|p| &mut p.name)
+            .chain(d.commands.iter_mut().map(|c| &mut c.name))
+            .collect(),
+    );
+    let mut apids = BTreeSet::new();
+    for p in &mut d.packets {
+        p.apid = free_apid(&mut apids, p.apid);
+        sanitise_members(&mut p.fields, d.mission.endianness, &d.calibrations);
+        if p.secondary_header == SecondaryHeader::PusTcV2 {
+            p.secondary_header = SecondaryHeader::PusTmV2;
+        }
+        match p.secondary_header {
+            // A PUS TM header needs a time code; without one the packet's own
+            // fields describe the header ("custom").
+            SecondaryHeader::PusTmV2 if d.mission.time_code.is_none() => {
+                p.secondary_header = SecondaryHeader::Custom;
+            }
+            // service/subservice are only meaningful with the matching PUS
+            // header; on anything else they could never match at decode time.
+            SecondaryHeader::PusTmV2 => {
+                p.service = Some(p.service.unwrap_or(0));
+                p.subservice = Some(p.subservice.unwrap_or(0));
+            }
+            _ => {
+                p.service = None;
+                p.subservice = None;
+            }
+        }
+        p.length_bytes = Some(
+            p.fields
+                .iter()
+                .map(|f| f.offset_bits + f.ty.bits())
+                .max()
+                .unwrap_or(0)
+                .div_ceil(8),
+        );
+        let id = p.id.take();
+        p.id = id.and_then(|id| fix_id(id, p.fields.iter().map(|f| (&f.name, f.ty))));
+    }
+    d.packets.retain(|p| !p.fields.is_empty());
+    let mut capids = BTreeSet::new();
+    for c in &mut d.commands {
+        c.apid = free_apid(&mut capids, c.apid);
+        sanitise_members(&mut c.args, d.mission.endianness, &d.calibrations);
+        if c.secondary_header == SecondaryHeader::PusTmV2 {
+            c.secondary_header = SecondaryHeader::PusTcV2;
+        }
+        match c.secondary_header {
+            SecondaryHeader::PusTcV2 => {
+                c.service = Some(c.service.unwrap_or(0));
+                c.subservice = Some(c.subservice.unwrap_or(0));
+            }
+            _ => {
+                c.service = None;
+                c.subservice = None;
+            }
+        }
+        let id = c.id.take();
+        c.id = id.and_then(|id| fix_id(id, c.args.iter().map(|a| (&a.name, a.ty))));
+    }
+}
+
+fn free_apid(used: &mut BTreeSet<u16>, want: u16) -> u16 {
+    let mut a = want.min(0x7FE);
+    while !used.insert(a) {
+        a = (a + 1) % 0x7FF;
+    }
+    a
+}
+
+fn uniq_names(names: Vec<&mut String>) {
+    let mut seen = BTreeSet::new();
+    for (i, n) in names.into_iter().enumerate() {
+        while !seen.insert(n.clone()) {
+            *n = format!("{n}_d{i}");
+        }
+    }
+}
+
+fn fix_calibration(c: &mut Calibration) {
+    match c {
+        Calibration::Poly { coeffs } if coeffs.is_empty() => *coeffs = vec![0.0, 1.0],
+        Calibration::Table { points } => {
+            points.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            points.dedup_by(|a, b| a[0] == b[0]);
+            if points.is_empty() {
+                points.push([0.0, 0.0]);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Shared fixups for packet fields and command arguments.
+trait Member {
+    fn name(&self) -> &str;
+    fn rename(&mut self, name: String);
+    fn offset(&self) -> u32;
+    fn set_offset(&mut self, v: u32);
+    fn ty(&self) -> DataType;
+    fn endianness(&self) -> Option<Endianness>;
+    fn set_endianness(&mut self, v: Option<Endianness>);
+    fn calibration_mut(&mut self) -> &mut Option<CalibrationRef>;
+    fn enumeration_mut(&mut self) -> &mut Vec<EnumEntry>;
+    fn unit_mut(&mut self) -> &mut Option<String>;
+    /// Drop members whose validity depends on calibration reachability.
+    fn drop_extras(&mut self);
+}
+
+impl Member for Field {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn rename(&mut self, name: String) {
+        self.name = name;
+    }
+    fn offset(&self) -> u32 {
+        self.offset_bits
+    }
+    fn set_offset(&mut self, v: u32) {
+        self.offset_bits = v;
+    }
+    fn ty(&self) -> DataType {
+        self.ty
+    }
+    fn endianness(&self) -> Option<Endianness> {
+        self.endianness
+    }
+    fn set_endianness(&mut self, v: Option<Endianness>) {
+        self.endianness = v;
+    }
+    fn calibration_mut(&mut self) -> &mut Option<CalibrationRef> {
+        &mut self.calibration
+    }
+    fn enumeration_mut(&mut self) -> &mut Vec<EnumEntry> {
+        &mut self.enumeration
+    }
+    fn unit_mut(&mut self) -> &mut Option<String> {
+        &mut self.unit
+    }
+    fn drop_extras(&mut self) {
+        self.limits = None;
+    }
+}
+
+impl Member for Argument {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn rename(&mut self, name: String) {
+        self.name = name;
+    }
+    fn offset(&self) -> u32 {
+        self.offset_bits
+    }
+    fn set_offset(&mut self, v: u32) {
+        self.offset_bits = v;
+    }
+    fn ty(&self) -> DataType {
+        self.ty
+    }
+    fn endianness(&self) -> Option<Endianness> {
+        self.endianness
+    }
+    fn set_endianness(&mut self, v: Option<Endianness>) {
+        self.endianness = v;
+    }
+    fn calibration_mut(&mut self) -> &mut Option<CalibrationRef> {
+        &mut self.calibration
+    }
+    fn enumeration_mut(&mut self) -> &mut Vec<EnumEntry> {
+        &mut self.enumeration
+    }
+    fn unit_mut(&mut self) -> &mut Option<String> {
+        &mut self.unit
+    }
+    fn drop_extras(&mut self) {
+        self.range = None;
+    }
+}
+
+/// Sequential, non-overlapping layout; little-endian only on whole-octet
+/// aligned fields; unresolved calibration names rebound to an identity
+/// polynomial; enums clamped into the field's integer domain.
+fn sanitise_members<T: Member>(
+    members: &mut [T],
+    mission_endian: Endianness,
+    cals: &[NamedCalibration],
+) {
+    let mut cursor = 0u32;
+    for (i, m) in members.iter_mut().enumerate() {
+        m.drop_extras();
+        m.rename(format!("f{i}_{}", m.name()));
+        let bits = m.ty().bits();
+        let mut endian = m.endianness().unwrap_or(mission_endian);
+        if bits <= 8 {
+            endian = Endianness::Big;
+            m.set_endianness(None);
+        } else if endian == Endianness::Little && bits % 8 != 0 {
+            // Little-endian requires whole octets; force big instead.
+            endian = Endianness::Big;
+            m.set_endianness(Some(Endianness::Big));
+        }
+        if endian == Endianness::Little {
+            cursor = cursor.div_ceil(8) * 8;
+        }
+        m.set_offset(cursor);
+        cursor += bits;
+        match m.calibration_mut() {
+            Some(r @ CalibrationRef::Named(_)) => {
+                if let CalibrationRef::Named(n) = r {
+                    if cals.iter().all(|c| &c.name != n) {
+                        *r = CalibrationRef::Inline(Calibration::Poly {
+                            coeffs: vec![0.0, 1.0],
+                        });
+                    }
+                }
+            }
+            Some(CalibrationRef::Inline(c)) => fix_calibration(c),
+            _ => {}
+        }
+        let ty = m.ty();
+        fix_enum(m.enumeration_mut(), ty);
+        // XTCE keeps a unit only as element text: blank is absent and outer
+        // whitespace is trimmed on the way back.
+        match m.unit_mut().as_deref().map(str::trim) {
+            Some("") => *m.unit_mut() = None,
+            Some(u) => *m.unit_mut() = Some(u.to_string()),
+            None => {}
+        }
+    }
+}
+
+/// Enum raw values must exist inside the field's integer domain; floats
+/// cannot hold enumerations.
+fn fix_enum(entries: &mut Vec<EnumEntry>, ty: DataType) {
+    if ty.is_float() {
+        entries.clear();
+        return;
+    }
+    let n = ty.bits();
+    for e in entries.iter_mut() {
+        e.raw = match ty {
+            DataType::Uint(_) => {
+                (e.raw as u64 & if n == 64 { u64::MAX } else { (1u64 << n) - 1 }) as i64
+            }
+            _ => {
+                let m = 1i128 << n;
+                (((e.raw as i128 % m) + m) % m - (m / 2)) as i64
+            }
+        };
+    }
+    let mut seen = BTreeSet::new();
+    entries.retain(|e| seen.insert(e.raw));
+}
+
+/// Retarget `id` to the first unsigned-integer member, clamping the value;
+/// drop it when no such member exists.
+fn fix_id<'a>(
+    mut id: IdMatch,
+    members: impl Iterator<Item = (&'a String, DataType)>,
+) -> Option<IdMatch> {
+    let mut first: Option<(&'a String, u8)> = None;
+    for (name, ty) in members {
+        let DataType::Uint(n) = ty else { continue };
+        if *name == id.field {
+            first = Some((name, n));
+            break;
+        }
+        if first.is_none() {
+            first = Some((name, n));
+        }
+    }
+    let (name, n) = first?;
+    id.field = name.clone();
+    id.value &= if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+    Some(id)
+}
+
+// ----- wire builders ---------------------------------------------------------
+
+fn rng(seed: u64) -> impl FnMut() -> u64 {
+    let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    move || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s
+    }
+}
+
+fn rand_raw(next: &mut impl FnMut() -> u64, ty: DataType) -> Raw {
+    let v = next();
+    match ty {
+        DataType::Uint(n) => Raw::Uint(if n == 64 { v } else { v & ((1u64 << n) - 1) }),
+        DataType::Int(n) => Raw::Int(((v << (64 - n)) as i64) >> (64 - n)),
+        DataType::F32 => Raw::Float(((v >> 40) as f32 / 1024.0) as f64),
+        DataType::F64 => Raw::Float((v >> 11) as f64 / 4096.0),
+    }
+}
+
+/// Writes random raw values into each member's position — the `id` member
+/// always carries the expected value — and returns `(name, ty, raw)`.
+fn fill_members<T: Member>(
+    buf: &mut [u8],
+    members: &[T],
+    mission_endian: Endianness,
+    id: &Option<IdMatch>,
+    next: &mut impl FnMut() -> u64,
+) -> Vec<(String, DataType, Raw)> {
+    let mut out = Vec::new();
+    for m in members {
+        let mut r = rand_raw(next, m.ty());
+        if let Some(id) = id {
+            if id.field == m.name() {
+                r = Raw::Uint(id.value);
+            }
+        }
+        bits::write(
+            buf,
+            m.offset() as u64,
+            m.ty(),
+            m.endianness().unwrap_or(mission_endian),
+            r,
+        )
+        .unwrap();
+        out.push((m.name().to_string(), m.ty(), r));
+    }
+    out
+}
+
+fn wrap_primary(
+    is_telecommand: bool,
+    has_secondary_header: bool,
+    apid: u16,
+    seq: u64,
+    mut data: Vec<u8>,
+) -> Vec<u8> {
+    if data.is_empty() {
+        data.push(0);
+    }
+    let h = PrimaryHeader {
+        version: 0,
+        is_telecommand,
+        has_secondary_header,
+        apid,
+        seq_flags: 3,
+        seq_count: (seq as u16) & 0x3FFF,
+        data_length_field: (data.len() - 1) as u16,
+    };
+    let mut pkt = h.encode().to_vec();
+    pkt.extend_from_slice(&data);
+    pkt
+}
+
+/// Wire bytes for one telemetry packet: primary header, PUS secondary header
+/// when declared, field data, trailing CRC-16-CCITT when declared.
+fn wire_packet(d: &Dictionary, pk: &Packet, seed: u64) -> (Vec<u8>, Vec<(String, DataType, Raw)>) {
+    let mut next = rng(seed);
+    let mut data = Vec::new();
+    if pk.secondary_header == SecondaryHeader::PusTmV2 {
+        data.extend_from_slice(&[
+            0x20,
+            pk.service.unwrap_or(0),
+            pk.subservice.unwrap_or(0),
+            0,
+            0,
+            0,
+            0,
+        ]);
+        data.resize(
+            data.len() + d.mission.time_code.as_ref().map_or(0, TimeCode::len),
+            0,
+        );
+    }
+    let user_len = pk.length_bytes.unwrap_or_else(|| {
+        pk.fields
+            .iter()
+            .map(|f| f.offset_bits + f.ty.bits())
+            .max()
+            .unwrap_or(0)
+            .div_ceil(8)
+    });
+    let mut user = vec![0u8; user_len as usize];
+    let raws = fill_members(
+        &mut user,
+        &pk.fields,
+        d.mission.endianness,
+        &pk.id,
+        &mut next,
+    );
+    data.extend_from_slice(&user);
+    if pk.crc {
+        data.extend_from_slice(&[0, 0]);
+    }
+    let mut pkt = wrap_primary(
+        false,
+        pk.secondary_header != SecondaryHeader::None,
+        pk.apid,
+        seed,
+        data,
+    );
+    if pk.crc {
+        let n = pkt.len();
+        let c = crc16_ccitt(&pkt[..n - 2]);
+        pkt[n - 2..].copy_from_slice(&c.to_be_bytes());
+    }
+    (pkt, raws)
+}
+
+/// Wire bytes for one command: TC primary header, PUS TC secondary header
+/// when declared, argument data.
+fn wire_command(d: &Dictionary, c: &Command, seed: u64) -> (Vec<u8>, Vec<(String, DataType, Raw)>) {
+    let mut next = rng(seed);
+    let mut data = Vec::new();
+    if c.secondary_header == SecondaryHeader::PusTcV2 {
+        data.extend_from_slice(&[
+            0x2F,
+            c.service.unwrap_or(0),
+            c.subservice.unwrap_or(0),
+            0,
+            1,
+        ]);
+    }
+    let need = c
+        .args
+        .iter()
+        .map(|a| a.offset_bits + a.ty.bits())
+        .max()
+        .unwrap_or(0)
+        .div_ceil(8) as usize;
+    let mut user = vec![0u8; need];
+    let raws = fill_members(&mut user, &c.args, d.mission.endianness, &c.id, &mut next);
+    data.extend_from_slice(&user);
+    (
+        wrap_primary(
+            true,
+            c.secondary_header != SecondaryHeader::None,
+            c.apid,
+            seed,
+            data,
+        ),
+        raws,
+    )
+}
+
+fn assert_raw_eq(got: Raw, want: Raw, ty: DataType, at: &str) -> Result<(), TestCaseError> {
+    match (got, want) {
+        (Raw::Float(a), Raw::Float(b)) if ty == DataType::F32 => {
+            prop_assert_eq!((a as f32).to_bits(), (b as f32).to_bits(), "{}", at)
+        }
+        (Raw::Float(a), Raw::Float(b)) => prop_assert_eq!(a.to_bits(), b.to_bits(), "{}", at),
+        (a, b) => prop_assert_eq!(a, b, "{}", at),
+    }
+    Ok(())
+}
+
+fn assert_eng_eq(a: Option<f64>, b: Option<f64>, at: &str) -> Result<(), TestCaseError> {
+    match (a, b) {
+        (Some(e), Some(f)) => prop_assert_eq!(e.to_bits(), f.to_bits(), "{}", at),
+        (a, b) => prop_assert_eq!(a, b, "{}", at),
+    }
+    Ok(())
+}
+
+// ----- the harness -----------------------------------------------------------
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    /// Text, diff and decode agree on lint-clean dictionaries: the dictionary
+    /// survives serialisation, diffs clean against itself, and every packet
+    /// and command it encodes decodes to the encoded values.
+    #[test]
+    fn encode_decode_and_diff_agree(mut d in dictionary()) {
+        sanitise(&mut d);
+        prop_assume!(lint::error_count(&lint::lint(&d)) == 0);
+
+        // Text surface.
+        let text = dict::to_string(&d);
+        let back = dict::from_str(&text).map_err(|e| TestCaseError::fail(format!("{e}\n{text}")))?;
+        prop_assert_eq!(&back, &d);
+
+        // Diff surface: identical, and identical through the text format.
+        prop_assert!(diff::diff(&d, &d).changes.is_empty());
+        prop_assert!(diff::diff(&d, &back).changes.is_empty());
+
+        // Decode surface: one decoder over a concatenated stream.
+        let mut stream = Vec::new();
+        let mut expected = Vec::new();
+        for (i, pk) in d.packets.iter().enumerate() {
+            let (wire, raws) = wire_packet(&d, pk, 0xBEEF + i as u64);
+            let _ = explain(&wire, Some(&d), Mode::Packets); // must not panic
+            stream.extend_from_slice(&wire);
+            expected.push((pk.name.clone(), raws));
+        }
+        for (i, c) in d.commands.iter().enumerate() {
+            let (wire, raws) = wire_command(&d, c, 0xCAFE + i as u64);
+            stream.extend_from_slice(&wire);
+            expected.push((c.name.clone(), raws));
+        }
+        let mut dec = Decoder::new(&d);
+        let events = dec.decode_packets(&stream);
+        prop_assert_eq!(events.len(), expected.len());
+        for (e, (name, raws)) in events.iter().zip(&expected) {
+            let Event::Packet(p) = e else {
+                return Err(TestCaseError::fail(format!("{name}: not a packet event")));
+            };
+            prop_assert_eq!(p.definition.map(|x| x.name().to_string()), Some(name.clone()));
+            prop_assert!(p.anomalies.is_empty(), "{}: {:?}", name, p.anomalies);
+            prop_assert_eq!(p.values.len(), raws.len(), "{}", name);
+            for (v, (fname, ty, r)) in p.values.iter().zip(raws) {
+                assert_raw_eq(v.raw, *r, *ty, &format!("{name}.{fname}"))?;
+            }
+        }
+
+        // Every calibrated value carries the calibration's engineering value.
+        for (i, pk) in d.packets.iter().enumerate() {
+            let (wire, raws) = wire_packet(&d, pk, 0xBEEF + i as u64);
+            let (sp, rest) = SpacePacket::parse(&wire).unwrap();
+            prop_assert!(rest.is_empty());
+            let out = Decoder::new(&d).decode_packet(&sp, i);
+            for ((v, (_, _, r)), f) in out.values.iter().zip(&raws).zip(&pk.fields) {
+                if let Some(cal) = f.calibration.as_ref().and_then(|c| d.resolve(c)) {
+                    let e = cal.apply(r.as_f64());
+                    match (v.eng, e) {
+                        (Some(g), e) if e.is_nan() => prop_assert!(g.is_nan(), "{}.{}", pk.name, f.name),
+                        (g, e) => prop_assert_eq!(g, Some(e), "{}.{}", pk.name, f.name),
+                    }
+                }
+            }
+        }
+    }
+
+    /// `gen --target xtce` output re-imports without semantic drift inside the
+    /// documented XTCE boundary (no `tm_frame`/`spacecraft_id`/`length_bytes`/
+    /// `crc`/`rate_hz`), and the imported dictionary decodes the same bytes
+    /// to the same values.
+    #[test]
+    fn xtce_export_reimports_without_breaking(mut d in dictionary()) {
+        sanitise(&mut d);
+        prop_assume!(lint::error_count(&lint::lint(&d)) == 0);
+
+        // Keys outside the XTCE 1.2 boundary are stripped before comparing;
+        // they are documented as dropped (docs/claims.md).
+        let mut x = d.clone();
+        x.mission.tm_frame = None;
+        x.mission.spacecraft_id = None;
+        for p in &mut x.packets {
+            p.length_bytes = None;
+            p.crc = false;
+        }
+
+        let text = gen_xtce::generate(&x);
+        let back = xtce::import(
+            &text,
+            xtce::XtceOptions {
+                time_code: x.mission.time_code.clone(),
+                endianness: Some(x.mission.endianness),
+                ..xtce::XtceOptions::default()
+            },
+        )
+        .map_err(|e| TestCaseError::fail(format!("reimport: {e}\n{text}")))?;
+
+        // No breaking change except under `mission`, which carries the
+        // link-layer metadata XTCE cannot express.
+        let rep = diff::diff(&x, &back.dictionary);
+        for c in rep.changes.iter().filter(|c| c.class == Class::Breaking) {
+            prop_assert_eq!(c.path.as_str(), "mission", "breaking drift: {}\n{}", c, text);
+        }
+
+        // Same bytes decode the same values through the re-imported dictionary.
+        for (i, pk) in x.packets.iter().enumerate() {
+            if back.dictionary.packets.iter().all(|q| q.name != pk.name) {
+                return Err(TestCaseError::fail(format!("{} lost on export\n{text}", pk.name)));
+            }
+            let (wire, raws) = wire_packet(&x, pk, 0xD00D + i as u64);
+            let (sp, rest) = SpacePacket::parse(&wire).unwrap();
+            prop_assert!(rest.is_empty());
+            let a = Decoder::new(&x).decode_packet(&sp, 0);
+            let b = Decoder::new(&back.dictionary).decode_packet(&sp, 0);
+            prop_assert_eq!(b.definition.map(|x| x.name().to_string()), Some(pk.name.clone()));
+            prop_assert_eq!(a.values.len(), b.values.len(), "{}", pk.name);
+            for ((v, w), (fname, ty, r)) in a.values.iter().zip(&b.values).zip(&raws) {
+                assert_raw_eq(v.raw, w.raw, *ty, &format!("{}.{fname}", pk.name))?;
+                assert_eng_eq(v.eng, w.eng, &format!("{}.{fname}", pk.name))?;
+                assert_raw_eq(v.raw, *r, *ty, &format!("{}.{fname}", pk.name))?;
+            }
+        }
+    }
+}

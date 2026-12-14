@@ -302,9 +302,13 @@ fn xtce_reads_back_to_the_same_dictionary() {
         for (f, g) in p.fields.iter().zip(&q.fields) {
             let at = format!("{}.{}", p.name, f.name);
             assert_eq!(g.name, f.name, "{at}");
+            // Endianness is compared resolved: XTCE byteOrder is explicit, so
+            // a `big` field on a `big` mission comes back as `Some(Big)`.
+            let gend = g.endianness.unwrap_or(b.mission.endianness);
+            let fend = f.endianness.unwrap_or(d.mission.endianness);
             assert_eq!(
-                (g.offset_bits, g.ty, g.endianness, &g.unit, g.limits),
-                (f.offset_bits, f.ty, f.endianness, &f.unit, f.limits),
+                (g.offset_bits, g.ty, gend, &g.unit, g.limits),
+                (f.offset_bits, f.ty, fend, &f.unit, f.limits),
                 "{at}"
             );
             assert_eq!(cal(b, &g.calibration), cal(&d, &f.calibration), "{at}");

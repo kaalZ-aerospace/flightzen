@@ -156,11 +156,26 @@ fn opt<T: fmt::Display>(v: &Option<T>) -> String {
 }
 
 fn cal_text(d: &Dictionary, c: &Option<CalibrationRef>) -> String {
+    // `c + 0.0` folds -0.0 to 0.0: the two are numerically equal, and XTCE
+    // export drops zero terms so -0.0 re-imports as 0.0. Trailing zeros never
+    // contribute to the polynomial either, so they are trimmed the same way.
     match c {
         None => "none".into(),
         Some(r) => match d.resolve(r) {
-            Some(Calibration::Poly { coeffs }) => format!("poly {coeffs:?}"),
-            Some(Calibration::Table { points }) => format!("table {points:?}"),
+            Some(Calibration::Poly { coeffs }) => format!(
+                "poly {:?}",
+                coeffs[..coeffs.iter().rposition(|c| *c != 0.0).map_or(0, |i| i + 1)]
+                    .iter()
+                    .map(|c| c + 0.0)
+                    .collect::<Vec<_>>()
+            ),
+            Some(Calibration::Table { points }) => format!(
+                "table {:?}",
+                points
+                    .iter()
+                    .map(|p| [p[0] + 0.0, p[1] + 0.0])
+                    .collect::<Vec<_>>()
+            ),
             None => format!(
                 "unknown `{}`",
                 match r {

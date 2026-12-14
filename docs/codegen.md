@@ -56,13 +56,14 @@ One module, standard library only. Each packet and command is a `@dataclass` nam
 One XTCE 1.2 `SpaceSystem`:
 
 - **Telemetry**: an abstract `CCSDSPacket` container holds the primary header, and `PusTmHeader` (PUS-C TM data field header plus the mission's onboard time code) extends it for `pus_tm_v2` packets.
-  - Each packet is a container restricted by APID, plus service and subservice for PUS packets and the `id` field when set.
+  - Each packet is a container restricted by APID and `ccsds_sec_hdr_flag` (0 or 1, matching `secondary_header`), plus service and subservice for PUS packets and the `id` field when set. The flag restriction is what brings a `custom` header back on import: its fields describe the header as ordinary entries.
   - Entries are placed with `previousEntry` offsets.
-- **Commands**: abstract `CCSDSCommand` and `PusTcCommand` meta-commands hold the headers. Each command assigns its APID, service and subservice, and lists its own arguments with `initialValue` (from `default`) and valid ranges.
-- **Types**: one per field: integer, float or enumerated. Each carries its encoding (with `leastSignificantByteFirst` for little-endian fields), polynomial or spline calibrator, units and static alarm ranges.
+- **Commands**: abstract `CCSDSCommand` and `PusTcCommand` meta-commands hold the headers. Each command assigns its APID, `ccsds_sec_hdr_flag`, the `id` argument when set, and service and subservice for PUS commands, and lists its own arguments with `initialValue` (from `default`) and valid ranges.
+- **Types**: one per field: integer, float or enumerated. Each carries its encoding (with `byteOrder` always explicit), polynomial or spline calibrator, units and static alarm ranges.
+- **Enumerated, calibrated fields**: XTCE 1.2 cannot attach an `EnumerationList` to a calibrated or float type, so the labels ride in a `FlightZen:enum` ancillary element on the type (`raw\t"label"` lines). `flightzen import` restores them; other tools can read or ignore the convention.
 - **Names**: parameter names shared by several packets get the packet name as a prefix. Argument names stay as written, since XTCE scopes them to their command.
 
-Reading the output back with `flightzen import` gives the same dictionary: secondary headers, service and subservice, `id`, field offsets, types, units, calibrations, limits, enumerations, ranges and defaults. The test suite checks this on KZ-SIM-1. XTCE has no place for the mission's onboard time code in this layout, so pass it again on import (`--cuc 4,2 --epoch …`); without it, PUS TM headers come back as ordinary fields.
+Reading the output back with `flightzen import` gives the same dictionary: secondary headers, service and subservice, `id`, field offsets, types, units, calibrations, limits, enumerations, ranges and defaults. The test suite checks this on KZ-SIM-1, and the agreement harness (`tests/agreement.rs`) checks it on random lint-clean dictionaries. XTCE has no place for the mission's onboard time code in this layout, so pass it again on import (`--cuc 4,2 --epoch …`); without it, PUS TM headers come back as ordinary fields. A CUC `fine_octets` past 8 yields a time field wider than 64 bits, which the model cannot represent — such a time code does not round-trip.
 
 ## Related
 

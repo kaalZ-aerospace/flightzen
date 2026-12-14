@@ -12,11 +12,11 @@
 //! | `SpaceSystem@name`, `Header@version` | `[mission]` name and version (version only if it is `MAJOR.MINOR.PATCH`) |
 //! | `Integer`/`Float`/`Enumerated`/`Boolean` parameter and argument types | `u*` / `i*` / `f32` / `f64`, from the *data encoding* |
 //! | `IntegerDataEncoding@encoding` | `unsigned` → `u*`, `twosComplement` → `i*` |
-//! | `byteOrder="leastSignificantByteFirst"` | `endianness = "little"` |
+//! | `byteOrder` (`least`/`mostSignificantByteFirst`) | `endianness` |
 //! | `PolynomialCalibrator` / linear `SplineCalibrator` | `poly` / `table` calibration |
 //! | `UnitSet/Unit` | `unit` |
 //! | `StaticAlarmRanges` `WarningRange` / `CriticalRange` (both bounds) | `limits.warn` / `limits.alarm` |
-//! | `EnumerationList`, `Boolean@zero/oneStringValue` | `enum` |
+//! | `EnumerationList`, `Boolean@zero/oneStringValue`, `FlightZen:enum` ancillary | `enum` |
 //! | `ValidRange` on argument types | argument `range` |
 //! | `SequenceContainer` + `BaseContainer` with an APID restriction | one packet per concrete container |
 //! | `MetaCommand` + `BaseMetaCommand` with an APID assignment | one command per concrete meta-command |
@@ -39,7 +39,9 @@
 //! * Other secondary-header parameters become ordinary fields, so decoding
 //!   stays exact: the packet gets `secondary_header = "custom"` (flag set,
 //!   header described by its fields); otherwise `"none"`.
-//! * A restriction on a field of the data becomes the packet's `id`.
+//! * A restriction on the flag bit (offset 4, value 1) also marks `custom`.
+//! * A restriction on a field of the data becomes the packet's `id`; the
+//!   first argument assignment on command data likewise.
 //!
 //! ## Not read (reported as notes)
 //!
@@ -157,6 +159,23 @@ fn num(s: &str) -> Option<f64> {
     v.is_finite().then_some(v)
 }
 
+/// Exact integer value, in decimal or `0x` hex. Integers past `2^53` lose
+/// precision through `f64`, so values whose semantics are integer (enum
+/// raws, `==` restrictions, assignments) go through this first.
+fn int_value(s: &str) -> Option<i64> {
+    let t = s.trim();
+    if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u64::from_str_radix(h, 16).ok().map(|u| u as i64)
+    } else {
+        t.parse::<i64>().ok()
+    }
+}
+
+/// Exact integer if the text is one, else the `f64` parse.
+fn num_or_int(s: &str) -> Option<f64> {
+    int_value(s).map(|v| v as f64).or_else(|| num(s))
+}
+
 /// Whole number check without `f64::fract` (not in `core`).
 fn is_int(v: f64) -> bool {
     v.abs() < 9.0e15 && v == (v as i64) as f64
@@ -186,8 +205,10 @@ fn is_apid(name: &str) -> bool {
 
 fn byte_order(enc: &Element) -> Option<Endianness> {
     match enc.attr("byteOrder") {
-        // Big-endian is XTCE's default and the mission default: leave it implicit.
         Some("leastSignificantByteFirst") => Some(Endianness::Little),
+        // Explicit is explicit: on a little-endian mission an absent
+        // attribute would silently resolve to little.
+        Some("mostSignificantByteFirst") => Some(Endianness::Big),
         _ => None,
     }
 }
@@ -403,11 +424,16 @@ fn parse_type(t: &Element, cx: &mut Ctx) -> Ty {
                         "{what}: enumeration ranges (maxValue) imported as single values"
                     ));
                 }
-                match (e.attr("value").and_then(num), e.attr("label")) {
-                    (Some(v), Some(l)) if is_int(v) => ty.enumeration.push(EnumEntry {
-                        raw: v as i64,
-                        label: l.to_string(),
-                    }),
+                match (e.attr("value"), e.attr("label")) {
+                    (Some(v), Some(l)) => match int_value(v) {
+                        Some(raw) => ty.enumeration.push(EnumEntry {
+                            raw,
+                            label: l.to_string(),
+                        }),
+                        None => cx.note(format!(
+                            "{what}: enumeration value `{v}` is not an integer; ignored"
+                        )),
+                    },
                     _ => cx.note(format!(
                         "{what}: enumeration entry without value/label ignored"
                     )),
@@ -427,7 +453,56 @@ fn parse_type(t: &Element, cx: &mut Ctx) -> Ty {
             },
         ];
     }
+    // `FlightZen:enum` ancillary: labels a calibrated or float type could not
+    // carry as an EnumerationList (see codegen/xtce.rs).
+    if ty.enumeration.is_empty() {
+        if let Some(a) = t.child("AncillaryDataSet").and_then(|s| {
+            s.children_named("AncillaryData")
+                .find(|a| a.attr("name") == Some("FlightZen:enum"))
+        }) {
+            for line in a.text.lines() {
+                if line.is_empty() {
+                    continue;
+                }
+                match line.split_once('\t') {
+                    // `{raw}\t"{label}"` — see enum_ancillary in codegen/xtce.
+                    Some((v, l)) if l.starts_with('"') && l.ends_with('"') => {
+                        match v.parse::<i64>() {
+                            Ok(raw) => ty.enumeration.push(EnumEntry {
+                                raw,
+                                label: unesc_label(&l[1..l.len() - 1]),
+                            }),
+                            Err(_) => {
+                                cx.note(format!("{what}: FlightZen:enum value `{v}` ignored"))
+                            }
+                        }
+                    }
+                    _ => cx.note(format!("{what}: FlightZen:enum line ignored")),
+                }
+            }
+        }
+    }
     ty
+}
+
+/// Reverses the label escaping written by `enum_ancillary` in codegen/xtce.
+fn unesc_label(s: &str) -> String {
+    let mut out = String::new();
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            match it.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(c) => out.push(c),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -556,7 +631,9 @@ fn locate(e: &Element, cursor: u32, origin: u32, what: &str) -> Result<u32, Xtce
 }
 
 /// A container chain (root first) and the `==` restrictions along it.
-type Chain<'a> = (Vec<&'a Element>, Vec<(String, f64)>);
+/// Restrictions are kept as `i64`: APIDs, flags, octets and `id` values are
+/// all integer, and `f64` cannot carry every `i64` exactly.
+type Chain<'a> = (Vec<&'a Element>, Vec<(String, i64)>);
 
 /// The container chain from root to `leaf`, with the restrictions on the way.
 fn container_chain<'a>(leaf: &'a Element, d: &Defs<'a>) -> Result<Chain<'a>, XtceError> {
@@ -570,7 +647,7 @@ fn container_chain<'a>(leaf: &'a Element, d: &Defs<'a>) -> Result<Chain<'a>, Xtc
             for c in comps {
                 let op = c.attr("comparisonOperator").unwrap_or("==");
                 if let (Some(p), Some(v), "==") = (c.attr("parameterRef"), c.attr("value"), op) {
-                    if let Some(v) = num(v) {
+                    if let Some(v) = int_value(v) {
                         restrictions.push((short(p).to_string(), v));
                     }
                 }
@@ -678,13 +755,12 @@ fn data_origin(placed: &[Placed], apid_name: &str) -> u32 {
 /// The restricted parameter that is the octet at `start`, with its value.
 fn restricted_octet<'a>(
     placed: &[Placed],
-    restrictions: &'a [(String, f64)],
+    restrictions: &'a [(String, i64)],
     start: u32,
 ) -> Option<(&'a str, u8)> {
     restrictions.iter().find_map(|(n, v)| {
         let p = placed.iter().find(|p| &p.name == n)?;
-        (p.start == start && p.bits == 8 && is_int(*v) && (0.0..=255.0).contains(v))
-            .then_some((n.as_str(), *v as u8))
+        (p.start == start && p.bits == 8 && (0..=255).contains(v)).then_some((n.as_str(), *v as u8))
     })
 }
 
@@ -719,7 +795,7 @@ fn import_packets(
             ));
             continue;
         };
-        if !(0.0..=2047.0).contains(&apid) || !is_int(apid) {
+        if !(0..=2047).contains(&apid) {
             return Err(err(
                 c.line,
                 format!("container `{name}`: APID {apid} out of range"),
@@ -737,8 +813,16 @@ fn import_packets(
         let mut origin = data_origin(&placed, &apid_name);
         // Base containers that reach past the primary header describe a
         // secondary header: its parameters become fields, and the packet is
-        // marked `custom` so the header flag is expected...
-        let mut secondary_header = if origin == 48 && base_end > 48 {
+        // marked `custom` so the header flag is expected. A restriction on
+        // the flag bit itself (offset 4, 1 bit) says the same when the
+        // header fields are described as ordinary entries instead.
+        let flag_param = restrictions.iter().find(|(n, _)| {
+            placed
+                .iter()
+                .any(|p| &p.name == n && p.start == 4 && p.bits == 1)
+        });
+        let flag_set = flag_param.is_some_and(|(_, v)| *v == 1);
+        let mut secondary_header = if origin == 48 && (base_end > 48 || flag_set) {
             SecondaryHeader::Custom
         } else {
             SecondaryHeader::None
@@ -747,8 +831,11 @@ fn import_packets(
         // bits 56 and 64, 7 octets plus the onboard time code), which becomes
         // `pus_tm_v2` with service and subservice taken from the restrictions.
         let mut used: Vec<&str> = vec![apid_name.as_str()];
+        used.extend(flag_param.map(|(n, _)| n.as_str()));
         let (mut service, mut subservice) = (None, None);
-        if secondary_header == SecondaryHeader::Custom {
+        // Only a header described in the base chain can be a PUS header; a
+        // flag-triggered `custom` has no parameters there to inspect.
+        if secondary_header == SecondaryHeader::Custom && base_end > 48 {
             let svc = restricted_octet(&placed, &restrictions, 56);
             let sub = restricted_octet(&placed, &restrictions, 64);
             if svc.is_some() || sub.is_some() {
@@ -780,7 +867,7 @@ fn import_packets(
                 continue;
             }
             let in_data = placed.iter().any(|x| &x.name == p && x.start >= origin);
-            if in_data && id.is_none() && is_int(*v) && *v >= 0.0 {
+            if in_data && id.is_none() && *v >= 0 {
                 id = Some(IdMatch {
                     field: p.clone(),
                     value: *v as u64,
@@ -852,18 +939,22 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
         // Chain root-first; assignments from every level.
         let mut chain = vec![*c];
         let mut assigned: BTreeMap<String, f64> = BTreeMap::new();
+        let mut assigned_int: BTreeMap<String, i64> = BTreeMap::new();
         let mut cur = *c;
         while let Some(b) = cur.child("BaseMetaCommand") {
             if let Some(list) = b.child("ArgumentAssignmentList") {
                 for a in list.children_named("ArgumentAssignment") {
                     if let (Some(n), Some(v)) = (a.attr("argumentName"), a.attr("argumentValue")) {
-                        match num(v) {
+                        match num_or_int(v) {
                             Some(v) => {
                                 assigned.entry(n.to_string()).or_insert(v);
                             }
                             None => cx.note(format!(
                                 "command `{name}`: assignment `{n} = {v}` is not numeric; ignored"
                             )),
+                        }
+                        if let Some(i) = int_value(v) {
+                            assigned_int.entry(n.to_string()).or_insert(i);
                         }
                     }
                 }
@@ -906,16 +997,17 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
             cx.note(format!("command `{name}` has no APID assignment; skipped"));
             continue;
         };
-        if !(0.0..=2047.0).contains(&apid) || !is_int(apid) {
+        if !(0.0..=2047.0).contains(&apid) || !is_int(apid) || apid < 0.0 {
             return Err(err(
                 c.line,
                 format!("command `{name}`: APID {apid} out of range"),
             ));
         }
-        // Lay out command containers.
+        // Lay out command containers, remembering where the base chain ends.
         let mut placed: Vec<Placed> = Vec::new();
         let mut cursor = 0u32;
-        for m in &chain {
+        let mut base_end = 0u32;
+        for (i, m) in chain.iter().enumerate() {
             let Some(list) = m.path(&["CommandContainer", "EntryList"]) else {
                 continue;
             };
@@ -971,12 +1063,16 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
                     _ => {}
                 }
             }
+            if i + 1 < chain.len() {
+                base_end = placed.iter().map(|p| p.start + p.bits).max().unwrap_or(0);
+            }
         }
         let mut origin = data_origin(&placed, &apid_name);
-        // A PUS-C TC header (5 octets, service and subservice assigned at bits
-        // 56 and 64) becomes `pus_tc_v2`.
-        let (mut secondary_header, mut service, mut subservice) =
-            (SecondaryHeader::None, None, None);
+        // As on the TM side: an assignment on the flag bit says "custom" even
+        // when no header arguments sit in the base chain.
+        let flag_set = placed
+            .iter()
+            .any(|p| p.start == 4 && p.bits == 1 && p.fixed == Some(1.0));
         let fixed_octet = |at: u32| {
             placed.iter().find_map(|p| {
                 let v = p.fixed?;
@@ -985,22 +1081,36 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
             })
         };
         let pus_end = 48 + 8 * SecondaryHeader::PusTcV2.len(None) as u32;
-        let header_bits: u32 = placed
-            .iter()
-            .filter(|p| p.start >= 48 && p.start + p.bits <= pus_end)
-            .map(|p| p.bits)
-            .sum();
-        let straddles = placed
-            .iter()
-            .any(|p| p.start < pus_end && p.start + p.bits > pus_end);
-        if origin == 48 && header_bits == pus_end - 48 && !straddles {
-            if let (Some(svc), sub) = (fixed_octet(56), fixed_octet(64)) {
-                secondary_header = SecondaryHeader::PusTcV2;
-                service = Some(svc);
-                subservice = sub;
-                origin = pus_end;
+        let (mut secondary_header, mut service, mut subservice) =
+            (SecondaryHeader::None, None, None);
+        // A PUS-C TC header (5 octets, service and subservice assigned at bits
+        // 56 and 64) becomes `pus_tc_v2`; other base-chain header arguments
+        // make the header `custom`, as does a flag assignment alone.
+        if origin == 48 && base_end > 48 {
+            let (svc, sub) = (fixed_octet(56), fixed_octet(64));
+            if svc.is_some() || sub.is_some() || flag_set {
+                if base_end == pus_end {
+                    secondary_header = SecondaryHeader::PusTcV2;
+                    service = svc;
+                    subservice = sub;
+                    origin = pus_end;
+                } else {
+                    cx.note(format!(
+                        "command `{name}`: the header before the data is {} octets, not the {} of a PUS-C TC header; kept as arguments",
+                        (base_end - 48) / 8,
+                        (pus_end - 48) / 8
+                    ));
+                    secondary_header = SecondaryHeader::Custom;
+                }
+            } else {
+                secondary_header = SecondaryHeader::Custom;
             }
+        } else if flag_set {
+            secondary_header = SecondaryHeader::Custom;
         }
+        // The first assigned argument of the data selects among commands that
+        // share an APID: the command's `id`. Further assignments stay defaults.
+        let mut id = None;
         let mut args = Vec::new();
         for p in placed.iter().filter(|p| p.start >= origin) {
             let (item, _) = &args_decl[&p.name];
@@ -1018,6 +1128,16 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
                 continue;
             }
             let fixed = p.fixed;
+            // `id` takes the integer-exact assignment; fractional assignments
+            // can only be defaults, never a dispatch value.
+            let idv = assigned_int.get(&p.name).copied();
+            let is_id = idv.is_some_and(|v| v >= 0) && id.is_none();
+            if is_id {
+                id = Some(IdMatch {
+                    field: p.name.clone(),
+                    value: idv.unwrap() as u64,
+                });
+            }
             args.push(Argument {
                 name: p.name.clone(),
                 offset_bits: p.start - origin,
@@ -1027,10 +1147,16 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
                 unit: ty.unit.clone(),
                 range: ty.range,
                 enumeration: ty.enumeration.clone(),
-                default: fixed.or(item.initial),
+                default: if is_id {
+                    item.initial
+                } else {
+                    fixed.or(item.initial)
+                },
                 description: match fixed {
-                    Some(v) => Some(format!("Fixed to {v} by an XTCE argument assignment")),
-                    None => item.description.clone(),
+                    Some(v) if !is_id => {
+                        Some(format!("Fixed to {v} by an XTCE argument assignment"))
+                    }
+                    _ => item.description.clone(),
                 },
             });
         }
@@ -1039,7 +1165,7 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
             apid: apid as u16,
             service,
             subservice,
-            id: None,
+            id,
             secondary_header,
             description: description(c),
             args,

@@ -149,10 +149,35 @@ const PUS_TC: &[Header] = &[
     },
 ];
 
+/// `FlightZen:enum` ancillary payload: `raw\t"label"` lines, with `\\`,
+/// `\"`, `\n`, `\r` and `\t` escaped — XTCE 1.2 cannot attach an
+/// `EnumerationList` to a calibrated or float type, so labels ride as
+/// ancillary data instead. The label is quoted so a line can never begin or
+/// end in whitespace: element text trimming must not eat the delimiters.
+fn enum_ancillary(enumeration: &[EnumEntry]) -> String {
+    let mut s = String::from("<xtce:AncillaryDataSet><xtce:AncillaryData name=\"FlightZen:enum\">");
+    for e in enumeration {
+        let label = e
+            .label
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r")
+            .replace('\t', "\\t");
+        let _ = writeln!(s, "{}\t\"{}\"", e.raw, esc(&label));
+    }
+    s.push_str("</xtce:AncillaryData></xtce:AncillaryDataSet>");
+    s
+}
+
 /// The data-type body (encoding, calibrator, units) shared by parameter and
 /// argument types. Returns (XTCE kind, inner XML, extra attributes).
 fn type_xml(it: &Item<'_>) -> (&'static str, String, String) {
     let mut inner = String::new();
+    // AncillaryDataSet must precede UnitSet and the encoding in the schema.
+    if !it.enumeration.is_empty() && (it.calibration.is_some() || it.ty.is_float()) {
+        inner.push_str(&enum_ancillary(it.enumeration));
+    }
     if let Some(u) = it.unit {
         let _ = write!(
             inner,
@@ -160,10 +185,12 @@ fn type_xml(it: &Item<'_>) -> (&'static str, String, String) {
             esc(u)
         );
     }
-    let order = if it.endianness == Endianness::Little && it.ty.bits() > 8 {
-        " byteOrder=\"leastSignificantByteFirst\""
-    } else {
-        ""
+    // Emit byteOrder even when the XTCE default would match: importers that
+    // assume little-endian otherwise drift on `big` dictionaries, and for
+    // fields <= 8 bits it still records the declared endianness.
+    let order = match it.endianness {
+        Endianness::Little => " byteOrder=\"leastSignificantByteFirst\"",
+        Endianness::Big => " byteOrder=\"mostSignificantByteFirst\"",
     };
     let cal = it.calibration.map(|c| match c {
         Calibration::Poly { coeffs } => {
@@ -466,6 +493,12 @@ pub fn generate(d: &Dictionary) -> String {
             "CCSDSPacket"
         };
         let mut cmp = vec_cmp("ccsds_apid", u64::from(p.apid));
+        // The primary-header flag must match on the wire: a `custom` header
+        // has no other XTCE representation, and `none` means flag = 0.
+        cmp.push(cmp_xml(
+            "ccsds_sec_hdr_flag",
+            u64::from(p.secondary_header != SecondaryHeader::None),
+        ));
         if p.secondary_header == SecondaryHeader::PusTmV2 {
             if let Some(s) = p.service {
                 cmp.push(cmp_xml("pus_service", u64::from(s)));
@@ -555,10 +588,33 @@ pub fn generate(d: &Dictionary) -> String {
                 );
             }
             let base = if pus { "PusTcCommand" } else { "CCSDSCommand" };
+            let mut local = creserved.clone();
+            let lnames: Vec<String> = c
+                .items
+                .iter()
+                .map(|it| unique(&xname(it.name), &mut local))
+                .collect();
             let mut asg = format!(
                 "<xtce:ArgumentAssignment argumentName=\"ccsds_apid\" argumentValue=\"{}\"/>",
                 c.apid
             );
+            // Same wire truth as the TM side: the flag is 1 iff the command
+            // carries a secondary header.
+            let _ = write!(
+                asg,
+                "<xtce:ArgumentAssignment argumentName=\"ccsds_sec_hdr_flag\" argumentValue=\"{}\"/>",
+                u8::from(c.secondary_header != SecondaryHeader::None)
+            );
+            if let Some(id) = &c.id {
+                if let Some(ii) = c.items.iter().position(|it| it.name == id.field) {
+                    let _ = write!(
+                        asg,
+                        "<xtce:ArgumentAssignment argumentName=\"{}\" argumentValue=\"{}\"/>",
+                        esc(&lnames[ii]),
+                        id.value
+                    );
+                }
+            }
             if pus {
                 if let Some(s) = c.service {
                     let _ = write!(asg, "<xtce:ArgumentAssignment argumentName=\"pus_service\" argumentValue=\"{s}\"/>");
@@ -571,12 +627,6 @@ pub fn generate(d: &Dictionary) -> String {
                 o,
                 "        <xtce:BaseMetaCommand metaCommandRef=\"{base}\">\n          <xtce:ArgumentAssignmentList>{asg}</xtce:ArgumentAssignmentList>\n        </xtce:BaseMetaCommand>"
             );
-            let mut local = creserved.clone();
-            let lnames: Vec<String> = c
-                .items
-                .iter()
-                .map(|it| unique(&xname(it.name), &mut local))
-                .collect();
             if !c.items.is_empty() {
                 o.push_str("        <xtce:ArgumentList>\n");
                 for (ii, it) in c.items.iter().enumerate() {

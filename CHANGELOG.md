@@ -8,6 +8,16 @@ All notable changes to FlightZen. The format follows [Keep a Changelog](https://
 
 - `docs/claims.md`: the public claims policy — every statement FlightZen makes about itself, the evidence behind it and where it stops.
 - `docs/dictionary-format.md`: formal stability commitment (model v0 additive-only, stable lint/diff/anomaly codes, migration promise via `fmt --migrate`).
+- `tests/agreement.rs` (flightzen-core): the five-surface agreement harness. Random lint-clean dictionaries are driven through text round-trip, lint, semantic diff, encode/decode against the Rust decoder, and XTCE 1.2 export + re-import; every surface must agree bit for bit. It caught — and now guards — the round-trip fixes below.
+
+### Fixed
+
+- `gen --target xtce`: a field with **both** an enumeration and a calibration exported as a calibrated float type and silently lost its labels — import reported the enum values removed (breaking). Labels on calibrated or float types now ride as `FlightZen:enum` ancillary data and are restored on import.
+- `gen --target xtce` / `import`: the primary-header flag was never expressed, so `secondary_header = "custom"` came back as `"none"` on packets and commands. Export now restricts/assigns `ccsds_sec_hdr_flag` (0 or 1); import reads it (position-based, name-independent) and no longer warns about it.
+- `gen --target xtce` / `import`: a command's `id` was dropped on export and hard-coded `None` on import. Export now emits the `id` argument as an `ArgumentAssignment`; the first assignment on command data becomes `id` (the argument keeps its declared `default`, not the fixed value).
+- `gen --target xtce`: `byteOrder` was only written for little-endian fields, so an explicit `big` field on a `little` mission — or any importer that defaults to little — came back with the wrong endianness. It is now written explicitly on every encoding, and import honours `mostSignificantByteFirst`.
+- `import` (XTCE): integer-valued attributes (enum `value`, `==` restrictions, argument assignments) went through `f64`, silently rounding values past `2^53`. They are now parsed exactly (`int_value`), so 54+-bit enum raws and `id` values round-trip.
+- `diff`: a calibration of `-0.0` vs `0.0` (or trailing-zero polynomial terms, which XTCE export elides) was reported as breaking although `apply` cannot tell them apart. `cal_text` now folds `-0.0` to `0.0` and trims trailing zero coefficients before comparing.
 
 ## [0.3.0] - 2026-12-14
 
