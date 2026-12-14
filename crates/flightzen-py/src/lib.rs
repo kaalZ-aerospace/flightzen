@@ -56,9 +56,9 @@ fn as_bytes(a: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
 #[pyfunction]
 #[pyo3(signature = (dict_src, file = None))]
 fn lint_jsonl(dict_src: &Bound<'_, PyAny>, file: Option<&str>) -> PyResult<String> {
-    let (_, d) = as_dict(dict_src)?;
+    let (text, d) = as_dict(dict_src)?;
     let diags = lint::lint(&d);
-    Ok(report::lint_jsonl(&diags, file))
+    Ok(report::lint_jsonl(&diags, file, Some(&text)))
 }
 
 /// True when the CLI would exit non-zero for this dictionary

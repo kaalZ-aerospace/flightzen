@@ -305,7 +305,7 @@ fn cmd_lint(mut a: Args) -> CliResult {
             "json" => {
                 let file = (paths.len() > 1).then_some(path.as_str());
                 for x in &diags {
-                    s.push_str(&report::lint_finding_json(x, file));
+                    s.push_str(&report::lint_finding_json(x, file, Some(&text)));
                     s.push('\n');
                 }
             }
@@ -321,7 +321,7 @@ fn cmd_lint(mut a: Args) -> CliResult {
                     s.push_str(&ci::github(
                         level,
                         path,
-                        ci::locate(&text, &x.path),
+                        flightzen_core::locate::line(&text, &x.path),
                         x.code,
                         &msg,
                     ));
@@ -339,7 +339,7 @@ fn cmd_lint(mut a: Args) -> CliResult {
                         x.code,
                         sev,
                         path,
-                        ci::locate(&text, &x.path),
+                        flightzen_core::locate::line(&text, &x.path),
                         &msg,
                     ));
                 }
@@ -993,7 +993,7 @@ fn cmd_diff(mut a: Args) -> CliResult {
         "github" | "gitlab" => {
             let mut issues = Vec::new();
             let mut emit = |level: &str, title: &str, path: &str, msg: &str| {
-                let line = ci::locate(&new_text, path);
+                let line = flightzen_core::locate::line(&new_text, path);
                 if format == "github" {
                     s.push_str(&ci::github(level, new_path, line, title, msg));
                 } else {

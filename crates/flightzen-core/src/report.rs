@@ -13,14 +13,17 @@ use crate::dict::DictError;
 use crate::diff::{Bump, DiffReport};
 use crate::json;
 use crate::lint::{Diagnostic, Severity};
+use crate::locate;
 use crate::Dictionary;
 
 // ---------------------------------------------------------------------------
 // lint
 
 /// One lint diagnostic as a JSON line (`lint --format json`).
-/// `file` is set only when several dictionaries were linted together.
-pub fn lint_finding_json(x: &Diagnostic, file: Option<&str>) -> String {
+/// `file` is set only when several dictionaries were linted together;
+/// `source` is the dictionary text — when given, each finding also carries
+/// the `line` its `path` resolves to.
+pub fn lint_finding_json(x: &Diagnostic, file: Option<&str>, source: Option<&str>) -> String {
     let mut o = json::Obj::new();
     if let Some(f) = file {
         o.str("file", f);
@@ -29,14 +32,17 @@ pub fn lint_finding_json(x: &Diagnostic, file: Option<&str>) -> String {
     o.str("severity", x.severity.as_str());
     o.str("path", &x.path);
     o.str("message", &x.message);
+    if let Some(l) = source.and_then(|t| locate::line(t, &x.path)) {
+        o.num("line", l);
+    }
     o.finish()
 }
 
 /// All diagnostics as JSON lines, one per line.
-pub fn lint_jsonl(diags: &[Diagnostic], file: Option<&str>) -> String {
+pub fn lint_jsonl(diags: &[Diagnostic], file: Option<&str>, source: Option<&str>) -> String {
     let mut s = String::new();
     for x in diags {
-        s.push_str(&lint_finding_json(x, file));
+        s.push_str(&lint_finding_json(x, file, source));
         s.push('\n');
     }
     s

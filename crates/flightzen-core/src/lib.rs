@@ -40,6 +40,7 @@ pub mod hex;
 pub mod icd;
 pub mod json;
 pub mod lint;
+pub mod locate;
 pub mod model;
 pub mod report;
 pub mod sim;
