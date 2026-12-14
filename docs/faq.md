@@ -67,6 +67,30 @@ those tools are weak: versioned dictionaries in git, breaking-change gates
 in CI, generated bindings, and a reproducible decoder you can embed in
 scripts and services.
 
+**How does FlightZen differ from ground-segment processors and mission
+control software (like ISRO TTCP/ACSS, OpenC3 COSMOS or Yamcs)?**
+FlightZen sits **upstream** of your ground station and mission control
+software — it is a build-time packet-dictionary compiler and CI linter,
+not a runtime telemetry processor.
+
+- **Baseband & front-end processors** (e.g., ISRO TTCP, Cortex CRT):
+  handle RF/IF modulation, bit and frame sync, forward error correction
+  (Viterbi, Reed–Solomon, LDPC) and raw frame routing. FlightZen does not
+  touch RF hardware or physical-layer framing.
+- **Mission control & checkout systems** (e.g., ISRO ACSS, OpenC3 COSMOS,
+  Yamcs): run live operations — ingesting telemetry, rendering operator
+  displays, evaluating limit alarms, scheduling telecommands, archiving
+  history. FlightZen deliberately excludes runtime replay, storage and
+  operator UIs.
+- **FlightZen (build & CI layer):** governs the static packet contract
+  *before* flight or cleanroom checkout begins. It validates `.flightzen`
+  dictionaries in git CI (`lint`), blocks breaking bit-offset and unit
+  shifts (`diff`), and generates bit-identical C99 headers, Python decoders
+  and XTCE 1.2 (`gen`) that feed your flight binary and ground stack.
+
+In short: **FlightZen compiles and verifies the interface contract; your
+ground processor and mission control software execute it.**
+
 **Can I debug one weird packet quickly?**
 That's what `explain` is for: paste hex, see every bit, with problems
 flagged in place — or open the zero-install [browser playground](../playground/).

@@ -8,6 +8,7 @@ All notable changes to FlightZen. The format follows [Keep a Changelog](https://
 
 - `docs/claims.md`: the public claims policy — every statement FlightZen makes about itself, the evidence behind it and where it stops.
 - `docs/dictionary-format.md`: formal stability commitment (model v0 additive-only, stable lint/diff/anomaly codes, migration promise via `fmt --migrate`).
+- `docs/faq.md`: an upstream/downstream answer for ground-segment and mission-control systems (TTCP/ACSS-class, COSMOS, Yamcs) — FlightZen compiles and verifies the interface contract; those systems execute it.
 - `tests/agreement.rs` (flightzen-core): the five-surface agreement harness. Random lint-clean dictionaries are driven through text round-trip, lint, semantic diff, encode/decode against the Rust decoder, and XTCE 1.2 export + re-import; every surface must agree bit for bit. It caught — and now guards — the round-trip fixes below.
 
 ### Fixed

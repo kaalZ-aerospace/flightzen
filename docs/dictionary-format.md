@@ -63,6 +63,9 @@ The same `{ kind = ..., coeffs/points = ... }` shape can be written inline on a 
 | `enum` | inline table | | `{ 0 = "OFF", 1 = "ON" }` raw value to label |
 | `description` | string | | Free text |
 
+Enum keys are signed 64-bit integers, so a `u64` field's top half
+(≥ 2⁶³) cannot carry enumerations. Fields are at most 64 bits wide.
+
 ## `[[command]]` (telecommands)
 
 | Key | Required | Meaning |
