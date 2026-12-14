@@ -12,7 +12,7 @@ _flightzen() {
     cmd="${COMP_WORDS[1]}"
 
     if ((COMP_CWORD == 1)); then
-        COMPREPLY=($(compgen -W "lint decode verify sim import explain diff fmt gen completions rules --help --version" -- "$cur"))
+        COMPREPLY=($(compgen -W "lint decode verify sim import explain diff fmt gen book completions rules --help --version" -- "$cur"))
         return
     fi
 
@@ -43,13 +43,14 @@ _flightzen() {
             diff)        COMPREPLY=($(compgen -W "--format --allow-breaking --no-version-check" -- "$cur")) ;;
             fmt)         COMPREPLY=($(compgen -W "--check --write" -- "$cur")) ;;
             gen)         COMPREPLY=($(compgen -W "--target -o --output" -- "$cur")) ;;
+            book)        COMPREPLY=($(compgen -W "-o --output" -- "$cur")) ;;
             completions) COMPREPLY=($(compgen -W "bash zsh fish powershell" -- "$cur")) ;;
         esac
         return
     fi
 
     case "$cmd" in
-        lint|diff|fmt|gen|explain|verify|sim)
+        lint|diff|fmt|gen|book|explain|verify|sim)
             COMPREPLY=($(compgen -f -X '!*.flightzen' -- "$cur")) ;;
         import)
             COMPREPLY=($(compgen -f -X '!*.@(csv|xlsx|xlsm|xls|ods|xml|json|h|hpp|hh|flightzen)' -- "$cur")) ;;
@@ -66,7 +67,7 @@ const ZSH: &str = r#"#compdef flightzen
 # (any directory in your $fpath works; then `compinit`)
 _flightzen() {
     local -a cmds
-    cmds=(lint decode verify sim import explain diff fmt gen completions rules)
+    cmds=(lint decode verify sim import explain diff fmt gen book completions rules)
 
     if ((CURRENT == 2)); then
         _describe 'command' cmds
@@ -99,6 +100,7 @@ _flightzen() {
         diff)    _arguments '--format[output]:format:(text json github gitlab)' '--allow-breaking[accept breaking changes]' '--no-version-check[skip bump check]' '1:old dictionary:_files -g "*.flightzen"' '2:new dictionary:_files -g "*.flightzen"' ;;
         fmt)     _arguments '--check[report only]' '--write[rewrite files]' '*:dictionary:_files -g "*.flightzen"' ;;
         gen)     _arguments '--target[code target]:target:(c python xtce)' '(-o --output)'{-o,--output}'[out file]:file:_files' '*:dictionary:_files -g "*.flightzen"' ;;
+        book)    _arguments '(-o --output)'{-o,--output}'[out file]:file:_files' '*:dictionary:_files -g "*.flightzen"' ;;
         completions) _values 'shell' bash zsh fish powershell ;;
     esac
 }
@@ -117,6 +119,7 @@ complete -c flightzen -n '__fish_use_subcommand' -a 'explain' -d 'Bit-by-bit hex
 complete -c flightzen -n '__fish_use_subcommand' -a 'diff' -d 'PATCH/MINOR/BREAKING between dictionaries'
 complete -c flightzen -n '__fish_use_subcommand' -a 'fmt' -d 'Canonical form'
 complete -c flightzen -n '__fish_use_subcommand' -a 'gen' -d 'Generate C/Python/XTCE'
+complete -c flightzen -n '__fish_use_subcommand' -a 'book' -d 'Write the Markdown data book'
 complete -c flightzen -n '__fish_use_subcommand' -a 'completions' -d 'Print a completion script'
 complete -c flightzen -n '__fish_use_subcommand' -a 'rules' -d 'List lint codes'
 complete -c flightzen -l help -d 'Show usage'
@@ -165,8 +168,9 @@ complete -c flightzen -n '__fish_seen_subcommand_from fmt' -l check
 complete -c flightzen -n '__fish_seen_subcommand_from fmt' -l write
 complete -c flightzen -n '__fish_seen_subcommand_from gen' -l target -a 'c python xtce'
 complete -c flightzen -n '__fish_seen_subcommand_from gen' -s o -l output -r -F
+complete -c flightzen -n '__fish_seen_subcommand_from book' -s o -l output -r -F
 complete -c flightzen -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish powershell'
-complete -c flightzen -n '__fish_seen_subcommand_from lint diff fmt gen' -F -a '*.flightzen'
+complete -c flightzen -n '__fish_seen_subcommand_from lint diff fmt gen book' -F -a '*.flightzen'
 "#;
 
 const POWERSHELL: &str = r#"# powershell completion for flightzen(1). Install by adding to $PROFILE:
@@ -174,7 +178,7 @@ const POWERSHELL: &str = r#"# powershell completion for flightzen(1). Install by
 Register-ArgumentCompleter -Native -CommandName flightzen -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
     $words = $commandAst.CommandElements | ForEach-Object { $_.ToString() }
-    $commands = 'lint','decode','verify','sim','import','explain','diff','fmt','gen','completions','rules'
+    $commands = 'lint','decode','verify','sim','import','explain','diff','fmt','gen','book','completions','rules'
     $opts = @{
         lint    = '--format','--deny-warnings'
         decode  = '--dict','--frames','--binary','--format','--keep-idle','--fail-on-anomaly'
@@ -185,6 +189,7 @@ Register-ArgumentCompleter -Native -CommandName flightzen -ScriptBlock {
         diff    = '--format','--allow-breaking','--no-version-check'
         fmt     = '--check','--write'
         gen     = '--target','-o','--output'
+        book    = '-o','--output'
         completions = 'bash','zsh','fish','powershell'
     }
     if ($words.Count -le 2) {

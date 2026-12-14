@@ -57,6 +57,10 @@ flightzen \- spacecraft packet dictionaries as code
 .RI [ \-o " " OUT ]
 .br
 .B flightzen
+.BR book " " <DICT>
+.RI [ \-o " " OUT ]
+.br
+.B flightzen
 .BR completions " " bash|zsh|fish|powershell
 .br
 .B flightzen
@@ -112,6 +116,13 @@ guards the schema,
 guards the data. Re-record goldens with
 .BR \-\-bless ;
 treat that as a review event: read the reported differences first.
+.PP
+.B book
+writes the data book: a Markdown ICD — mission block, calibrations and a
+field or argument table per packet and command (see
+.IR "docs/dictionary-format.md" ).
+Output is deterministic so it diffs cleanly in git; regenerate it with
+the dictionary, do not edit it. Refuses a dictionary with lint errors.
 .PP
 .B sim
 generates valid synthetic packets from the dictionary — every packet

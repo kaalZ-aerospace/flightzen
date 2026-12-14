@@ -5,8 +5,8 @@
 use flightzen_core::decode::{Decoder, Event};
 use flightzen_core::lint;
 use flightzen_core::{
-    cheader, codegen, dict, diff, eds, explain, fprime, hex, icd, json, report, sim, tm, verify,
-    xtce, Dictionary, Endianness, TimeCode, Version,
+    book, cheader, codegen, dict, diff, eds, explain, fprime, hex, icd, json, report, sim, tm,
+    verify, xtce, Dictionary, Endianness, TimeCode, Version,
 };
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
@@ -39,6 +39,7 @@ Usage:
                  [--no-version-check]
   flightzen fmt <DICT>... [--check | --write]
   flightzen gen <DICT> --target c|python|xtce [-o <OUT>]
+  flightzen book <DICT> [-o <OUT>]
   flightzen sim --dict <DICT> [NAME]... [--count N] [--seed S]
                 [--frames [--vcid N]] [--binary]
   flightzen completions bash|zsh|fish|powershell
@@ -51,6 +52,10 @@ frames as laid out in [mission].tm_frame.
 
 gen writes code from the dictionary: a C99 header, a Python 3 module (stdlib
 only) or an XTCE 1.2 document. It refuses a dictionary with lint errors.
+
+book writes the data book: a Markdown ICD — mission block, calibrations and
+a field or argument table per packet and command. Deterministic, so it
+diffs cleanly in git. It refuses a dictionary with lint errors.
 
 --format github prints GitHub Actions annotations; --format gitlab prints a
 GitLab Code Quality report. Both point at the line in the dictionary.
@@ -1070,6 +1075,26 @@ fn cmd_gen(mut a: Args) -> CliResult {
     Ok(0)
 }
 
+fn cmd_book(mut a: Args) -> CliResult {
+    let out = a.value(&["-o", "--output"])?;
+    let pos = a.positionals(1)?;
+    let path = pos
+        .first()
+        .ok_or_else(|| usage_err("book needs a dictionary file"))?;
+    let d = load_dict(path)?;
+    let errors = lint::error_count(&lint::lint(&d));
+    if errors > 0 {
+        eprintln!("{path}: {errors} lint error(s); run `flightzen lint {path}` and fix them first");
+        return Ok(1);
+    }
+    let text = book::book(&d);
+    match out {
+        Some(o) => std::fs::write(&o, text).map_err(|e| input_err(format!("{o}: {e}")))?,
+        None => write_out(&text)?,
+    }
+    Ok(0)
+}
+
 // fmt / rules
 
 fn cmd_fmt(mut a: Args) -> CliResult {
@@ -1157,6 +1182,7 @@ fn run(argv: Vec<String>) -> CliResult {
         Some("explain") => cmd_explain(args),
         Some("fmt") => cmd_fmt(args),
         Some("gen") => cmd_gen(args),
+        Some("book") => cmd_book(args),
         Some("sim") => cmd_sim(args),
         Some("completions") => cmd_completions(args),
         Some("rules") => cmd_rules(),
