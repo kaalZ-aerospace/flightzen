@@ -546,6 +546,19 @@ proptest! {
         prop_assert!(diff::diff(&d, &d).changes.is_empty());
         prop_assert!(diff::diff(&d, &back).changes.is_empty());
 
+        // Book surface: renders without panic, deterministically, and names
+        // every definition.
+        let book = flightzen_core::book::book(&d);
+        prop_assert_eq!(&book, &flightzen_core::book::book(&d));
+        for n in d
+            .packets
+            .iter()
+            .map(|p| &p.name)
+            .chain(d.commands.iter().map(|c| &c.name))
+        {
+            prop_assert!(book.contains(&format!("### `{n}`")), "book misses {n}");
+        }
+
         // Decode surface: one decoder over a concatenated stream.
         let mut stream = Vec::new();
         let mut expected = Vec::new();
