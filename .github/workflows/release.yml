@@ -123,6 +123,13 @@ jobs:
     container: ${{ matrix.container || null }}
     steps:
       - uses: actions/checkout@v4
+      - name: Rust toolchain inside the manylinux container
+        if: matrix.container
+        shell: bash
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+            sh -s -- -y --default-toolchain stable --profile minimal --target "${{ matrix.target }}"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
