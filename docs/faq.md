@@ -13,6 +13,18 @@ cleanly in git — and the CLI lints it, decodes CCSDS packets and TM frames
 against it, explains hex bit-by-bit, diffs versions, and imports/exports
 the formats you already have.
 
+**What do "lint it, diff it" mean?**
+The same verbs you'd use on source code, applied to the dictionary.
+`lint` checks one `.flightzen` file on its own for things that are
+internally wrong — fields claiming the same bits, colliding addresses,
+lengths the fields can't fit in, missing units — like a compiler refusing
+broken code. `diff` compares two *versions* and classifies every change
+as PATCH / MINOR / BREAKING — a moved bit, a changed unit, a dropped
+packet — so a breaking change fails CI before it merges. Lint catches the
+mistake that was always there; diff catches the one someone just
+introduced. Both are "correct" files alone — only the comparison sees
+the break.
+
 **Who makes it?**
 [kaalZ aerospace](https://github.com/kaalZ-aerospace), a People of Product
 venture. Apache-2.0, free forever, no telemetry, nothing phones home.
