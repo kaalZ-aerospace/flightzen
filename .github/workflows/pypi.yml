@@ -34,10 +34,28 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p dist
+          # The sdist is flightzen-<version>.tar.gz — the digit prefix keeps
+          # platform tarballs and -offline bundles out of dist/.
           gh release download "${{ inputs.tag }}" \
-            --pattern "flightzen-*.whl" --pattern "flightzen-*.tar.gz" --dir dist
-          # Wheels and sdist only — platform binary tarballs don't belong on PyPI.
-          rm -f dist/flightzen-*-unknown-linux-musl.tar.gz dist/flightzen-*-apple-darwin.tar.gz
+            --pattern "flightzen-*.whl" --pattern "flightzen-[0-9]*.tar.gz" --dir dist
+          version="${{ inputs.tag }}"
+          version="${version#v}"
+          sdist="flightzen-${version}.tar.gz"
+          bad=0
+          count=0
+          for f in dist/*; do
+            name="$(basename "$f")"
+            case "$name" in
+              *.whl) ;;
+              "$sdist") count=$((count + 1)) ;;
+              *) echo "unexpected file in dist/: $name"; bad=1 ;;
+            esac
+          done
+          if [ "$count" -ne 1 ]; then
+            echo "expected exactly one sdist ($sdist), found $count"
+            bad=1
+          fi
           ls -la dist
+          exit "$bad"
       - name: Publish to PyPI (trusted publisher)
         uses: pypa/gh-action-pypi-publish@release/v1
