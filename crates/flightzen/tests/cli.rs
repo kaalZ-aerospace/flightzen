@@ -175,6 +175,67 @@ fn decode_reads_stdin() {
 }
 
 #[test]
+fn verify_golden_workflow() {
+    let dir = std::env::temp_dir().join(format!("fz-verify-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let golden = dir.join("nominal.golden.jsonl");
+    let g = golden.to_str().unwrap();
+    let verify = |dict: &str, input: &str, extra: &[&str]| {
+        let mut args = vec!["verify", "--dict", dict, input];
+        args.extend_from_slice(extra);
+        fz(&args)
+    };
+    const NOMINAL: &str = "fixtures/packets/nominal.hex";
+
+    // Missing golden is an input error with a --bless hint.
+    let o = verify(DICT, NOMINAL, &["--golden", g]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--bless"));
+
+    // --bless records; then verify passes.
+    let o = verify(DICT, NOMINAL, &["--golden", g, "--bless"]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(stdout(&o).contains("blessed 16 event(s)"), "{}", stdout(&o));
+    let o = verify(DICT, NOMINAL, &["--golden", g]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(
+        stdout(&o).contains("ok: 16 event(s) match"),
+        "{}",
+        stdout(&o)
+    );
+
+    // A moved-field dictionary decodes differently: FAIL, exit 1, named paths.
+    let o = verify(
+        "fixtures/diff/kz-sim-1-moved-field.flightzen",
+        NOMINAL,
+        &["--golden", g],
+    );
+    assert_eq!(o.status.code(), Some(1));
+    let s = stdout(&o);
+    assert!(s.contains("FAIL:"), "{s}");
+    assert!(s.contains("event[0].values.batt_temp.eng: 26.71 ->"), "{s}");
+    assert!(s.contains(".limit: \"NOMINAL\" -> \"ALARM_LOW\""), "{s}");
+
+    // A version bump alone changes no decoded value: still verifies.
+    let bumped = dir.join("bumped.flightzen");
+    let text = std::fs::read_to_string(root().join(DICT))
+        .unwrap()
+        .replacen("version = \"1.0.0\"", "version = \"1.0.1\"", 1);
+    std::fs::write(&bumped, text).unwrap();
+    let o = verify(bumped.to_str().unwrap(), NOMINAL, &["--golden", g]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+
+    // The default golden path is <INPUT>.golden.jsonl.
+    let input = dir.join("cap.hex");
+    std::fs::copy(root().join(NOMINAL), &input).unwrap();
+    let o = verify(DICT, input.to_str().unwrap(), &["--bless"]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(dir.join("cap.hex.golden.jsonl").exists());
+    let o = verify(DICT, input.to_str().unwrap(), &[]);
+    assert_eq!(o.status.code(), Some(0));
+}
+
+#[test]
 fn import_csv_then_lint() {
     let dir = std::env::temp_dir().join(format!("fz-import-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

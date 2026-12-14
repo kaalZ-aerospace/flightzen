@@ -8,8 +8,9 @@ All notable changes to FlightZen. The format follows [Keep a Changelog](https://
 
 - `docs/claims.md`: the public claims policy — every statement FlightZen makes about itself, the evidence behind it and where it stops.
 - `docs/dictionary-format.md`: formal stability commitment (model v0 additive-only, stable lint/diff/anomaly codes, migration promise via `fmt --migrate`).
-- `docs/faq.md`: an upstream/downstream answer for ground-segment and mission-control systems (TTCP/ACSS-class, COSMOS, Yamcs) — FlightZen compiles and verifies the interface contract; those systems execute it.
+- `docs/faq.md`: an upstream/downstream answer for ground-segment and mission-control systems (TTCP/ACSS-class, COSMOS, Yamcs) — FlightZen compiles and verifies the interface contract; those systems execute it. Also the XTCE 1.2 export workflow: `gen --target xtce`, parity boundaries, and a release-tag CI snippet that attaches `mission-xtce.xml` to tagged releases.
 - `tests/agreement.rs` (flightzen-core): the five-surface agreement harness. Random lint-clean dictionaries are driven through text round-trip, lint, semantic diff, encode/decode against the Rust decoder, and XTCE 1.2 export + re-import; every surface must agree bit for bit. It caught — and now guards — the round-trip fixes below.
+- `flightzen verify --dict <DICT> <INPUT> [--golden <FILE>] [--bless]`: the data half of the CI gate. Decodes a recorded capture (packets or `--frames`) and compares every value with a committed golden JSONL file, defaulting to `<INPUT>.golden.jsonl`; `--bless` records it. Exits 1 with per-value paths (`event[0].values.batt_temp.eng: 26.71 -> -2504.29…`) when a decoded value moved; `dictionary_version` is the only ignored key. `flightzen_core::verify::compare` is the reusable comparison — documented in `docs/ci.md` with the review-event guidance for re-blessing.
 
 ### Fixed
 

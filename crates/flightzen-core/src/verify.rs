@@ -56,17 +56,11 @@ const IGNORED: &[&str] = &["dictionary_version"];
 /// Compares golden JSONL (recorded output) with a fresh decode, event by
 /// event. The returned list is empty when the two agree.
 pub fn compare(golden: &str, actual: &str) -> Result<Vec<Difference>, Error> {
-    let expected = parse_jsonl(golden).map_err(|(line, message)| Error {
-        line,
-        message,
-    })?;
+    let expected = parse_jsonl(golden).map_err(|(line, message)| Error { line, message })?;
     // The fresh side always parses: it was serialized by this crate. A parse
     // error here means a caller passed text we did not write — report it the
     // same way, the message names the file at the call site.
-    let decoded = parse_jsonl(actual).map_err(|(line, message)| Error {
-        line,
-        message,
-    })?;
+    let decoded = parse_jsonl(actual).map_err(|(line, message)| Error { line, message })?;
     let mut out = Vec::new();
     if expected.len() != decoded.len() {
         out.push(Difference {
@@ -162,11 +156,7 @@ fn diff_object(
 
 /// `key` as a path segment: `.name` for identifiers, `["name"]` otherwise.
 fn member(key: &str) -> String {
-    if key
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && !key.is_empty()
-    {
+    if key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !key.is_empty() {
         key.to_string()
     } else {
         alloc::format!("[{}]", json::string(key))
@@ -179,9 +169,8 @@ fn num_eq(expected: &str, actual: &str) -> bool {
     if expected == actual {
         return true;
     }
-    match (expected.parse::<i128>(), actual.parse::<i128>()) {
-        (Ok(e), Ok(a)) => return e == a,
-        _ => {}
+    if let (Ok(e), Ok(a)) = (expected.parse::<i128>(), actual.parse::<i128>()) {
+        return e == a;
     }
     match (expected.parse::<f64>(), actual.parse::<f64>()) {
         (Ok(e), Ok(a)) => e == a,

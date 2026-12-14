@@ -80,11 +80,46 @@ The same output formats work anywhere:
 | :--- | :--- |
 | `flightzen lint dict/*.flightzen` | Exit 1 on errors (`--deny-warnings`: on warnings too) |
 | `flightzen diff old.flightzen new.flightzen` | Exit 1 on breaking or under-versioned changes |
+| `flightzen verify --dict dict/mission.flightzen captures/nominal.hex` | Exit 1 when a decoded value moved vs the golden |
 | `--format github` | GitHub Actions annotations, pointing at the dictionary line |
 | `--format gitlab` | GitLab Code Quality report (JSON) |
 | `--format json` | Machine-readable findings for anything else |
 
 Get the old version with `git show "$BASE:dict/mission.flightzen" > old.flightzen`.
+
+## verify: golden decode
+
+`diff` watches the *schema* — it flags when a change would decode
+differently. `verify` watches the *data* — it decodes a recorded capture
+and compares every value with a committed golden file:
+
+```console
+$ flightzen verify --dict dict/sat.flightzen captures/nominal.hex --bless
+blessed 16 event(s) -> captures/nominal.hex.golden.jsonl
+```
+
+Commit the golden file (default `<INPUT>.golden.jsonl`; `--golden` picks
+another path) next to the capture. In CI the same command without
+`--bless` re-decodes and compares:
+
+```console
+$ flightzen verify --dict dict/sat.flightzen captures/nominal.hex
+FAIL: 2 difference(s) vs captures/nominal.hex.golden.jsonl
+  event[0].values.batt_temp.eng: 26.71 -> -2504.2929292929293
+  event[0].values.batt_temp.limit: "NOMINAL" -> "ALARM_LOW"
+```
+
+A version bump alone does not fail — `dictionary_version` is ignored,
+since `diff` already polices it. Everything downstream of `decode`
+(output packet names, sequence counts, onboard times, anomalies, raw and
+engineering values, units, enum labels, limit states) is compared.
+Numbers compare as exact integers past 2⁵³ and otherwise as `f64`, so
+`-0.0` and `0.0` do not produce noise.
+
+Treat `--bless` as a review event: it rewrites the golden file. Re-record
+only after the reported differences have been read and accepted — that is
+what the gate exists to force. Both a broken golden and a genuinely
+changed decode look identical until someone reads them.
 
 ## Related
 

@@ -2,11 +2,11 @@
 //!
 //! FlightZen: spacecraft packet dictionaries as code.
 
-use flightzen_core::decode::Decoder;
+use flightzen_core::decode::{Decoder, Event};
 use flightzen_core::lint;
 use flightzen_core::{
-    cheader, codegen, dict, diff, eds, explain, fprime, hex, icd, json, report, xtce, Dictionary,
-    Endianness, TimeCode, Version,
+    cheader, codegen, dict, diff, eds, explain, fprime, hex, icd, json, report, verify, xtce,
+    Dictionary, Endianness, TimeCode, Version,
 };
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
@@ -25,6 +25,8 @@ Usage:
   flightzen lint <DICT>... [--format text|json|github|gitlab] [--deny-warnings]
   flightzen decode --dict <DICT> [INPUT|-] [--frames] [--binary]
                    [--format jsonl|csv] [--keep-idle] [--fail-on-anomaly]
+  flightzen verify --dict <DICT> [INPUT|-] [--frames] [--binary]
+                   [--golden <FILE>] [--bless] [--keep-idle]
   flightzen import <ICD.csv|ICD.xlsx|XTCE.xml|EDS.xml...|FPRIME.json|HEADER.h...>
                    [--mission <NAME>] [--version <SEMVER>]
                    [--define <PKG/NAME>=<VALUE>]...
@@ -41,9 +43,9 @@ Usage:
   flightzen rules
   flightzen --help | --version
 
-Input for decode is hex text by default (whitespace and # comments ignored);
-use --binary for raw bytes. --frames reads ASM/TM frames as laid out in
-[mission].tm_frame.
+Input for decode and verify is hex text by default (whitespace and #
+comments ignored); use --binary for raw bytes. --frames reads ASM/TM
+frames as laid out in [mission].tm_frame.
 
 gen writes code from the dictionary: a C99 header, a Python 3 module (stdlib
 only) or an XTCE 1.2 document. It refuses a dictionary with lint errors.
@@ -59,9 +61,15 @@ BREAKING change (use --allow-breaking to accept them when the version has a
 major bump) and when the dictionary version bump is too small for the
 changes (skip with --no-version-check).
 
+verify decodes a recorded capture and compares it with a committed golden
+file — <INPUT>.golden.jsonl unless --golden says otherwise. It exits 1
+when a decoded value moved: diff guards the schema, verify guards the
+data. Re-record goldens with --bless — treat that as a review event:
+read the reported differences first.
+
 Exit codes: 0 ok, 1 findings (lint errors, breaking or under-versioned diff,
-anomalies with --fail-on-anomaly, fmt --check differences), 2 usage or
-input error.
+anomalies with --fail-on-anomaly, fmt --check differences, verify
+differences), 2 usage or input error.
 ";
 
 /// A CLI failure: message plus exit code.
@@ -334,6 +342,36 @@ fn cmd_lint(mut a: Args) -> CliResult {
 // ---------------------------------------------------------------------------
 // decode
 
+/// Shared input handling for `decode` and `verify`: hex text or `--binary`
+/// bytes, space packets or `--frames`, decoded against `d`.
+fn decode_events<'d>(
+    d: &'d Dictionary,
+    dict_path: &str,
+    input: &str,
+    frames: bool,
+    binary: bool,
+    keep_idle: bool,
+) -> Result<Vec<Event<'d>>, Fail> {
+    let bytes = if binary {
+        read_bytes(input)?
+    } else {
+        hex::decode(&read_text(input)?).map_err(|e| input_err(format!("{input}: {e}")))?
+    };
+    let mut dec = Decoder::new(d);
+    dec.keep_idle = keep_idle;
+    let events = if frames {
+        let cfg = d.mission.tm_frame.ok_or_else(|| {
+            input_err(format!(
+                "{dict_path}: --frames needs [mission].tm_frame in the dictionary"
+            ))
+        })?;
+        dec.decode_frames(&bytes, &cfg)
+    } else {
+        dec.decode_packets(&bytes)
+    };
+    Ok(events)
+}
+
 fn cmd_decode(mut a: Args) -> CliResult {
     let dict_path = a
         .value(&["--dict", "-d"])?
@@ -350,23 +388,7 @@ fn cmd_decode(mut a: Args) -> CliResult {
     }
 
     let d = load_dict(&dict_path)?;
-    let bytes = if binary {
-        read_bytes(input)?
-    } else {
-        hex::decode(&read_text(input)?).map_err(|e| input_err(format!("{input}: {e}")))?
-    };
-    let mut dec = Decoder::new(&d);
-    dec.keep_idle = keep_idle;
-    let events = if frames {
-        let cfg = d.mission.tm_frame.ok_or_else(|| {
-            input_err(format!(
-                "{dict_path}: --frames needs [mission].tm_frame in the dictionary"
-            ))
-        })?;
-        dec.decode_frames(&bytes, &cfg)
-    } else {
-        dec.decode_packets(&bytes)
-    };
+    let events = decode_events(&d, &dict_path, input, frames, binary, keep_idle)?;
 
     let out = if format == "csv" {
         report::events_csv(&events)
@@ -376,6 +398,74 @@ fn cmd_decode(mut a: Args) -> CliResult {
     let anomalies = report::anomaly_count(&events);
     write_out(&out)?;
     Ok(u8::from(fail_on_anomaly && anomalies > 0))
+}
+
+// ---------------------------------------------------------------------------
+// verify
+
+fn cmd_verify(mut a: Args) -> CliResult {
+    let dict_path = a
+        .value(&["--dict", "-d"])?
+        .ok_or_else(|| usage_err("verify needs --dict <DICT>"))?;
+    let golden = a.value(&["--golden"])?;
+    let bless = a.flag(&["--bless"]);
+    let frames = a.flag(&["--frames"]);
+    let binary = a.flag(&["--binary"]);
+    let keep_idle = a.flag(&["--keep-idle"]);
+    let pos = a.positionals(1)?;
+    let input = pos.first().map_or("-", String::as_str);
+    let golden_path = match golden {
+        Some(g) => g,
+        None if input == "-" => {
+            return Err(usage_err("verify from stdin needs --golden <FILE>"));
+        }
+        None => format!("{input}.golden.jsonl"),
+    };
+
+    let d = load_dict(&dict_path)?;
+    let events = decode_events(&d, &dict_path, input, frames, binary, keep_idle)?;
+    let jsonl = report::events_jsonl(&events, &d, frames);
+
+    if bless {
+        std::fs::write(&golden_path, &jsonl)
+            .map_err(|e| input_err(format!("{golden_path}: {e}")))?;
+        let mut s = String::new();
+        let _ = writeln!(s, "blessed {} event(s) -> {golden_path}", events.len());
+        write_out(&s)?;
+        return Ok(0);
+    }
+
+    let golden_text = match std::fs::read_to_string(&golden_path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(input_err(format!(
+                "{golden_path}: no golden file — record one with `flightzen verify --dict {dict_path} {input} --bless`"
+            )));
+        }
+        Err(e) => return Err(input_err(format!("{golden_path}: {e}"))),
+    };
+    let diffs = verify::compare(&golden_text, &jsonl)
+        .map_err(|e| input_err(format!("{golden_path}: {e}")))?;
+    let mut s = String::new();
+    if diffs.is_empty() {
+        let _ = writeln!(s, "ok: {} event(s) match {golden_path}", events.len());
+        write_out(&s)?;
+        return Ok(0);
+    }
+    const MAX_DIFFS: usize = 20;
+    let _ = writeln!(s, "FAIL: {} difference(s) vs {golden_path}", diffs.len());
+    for d in diffs.iter().take(MAX_DIFFS) {
+        let _ = writeln!(s, "  {}: {} -> {}", d.path, d.expected, d.actual);
+    }
+    if diffs.len() > MAX_DIFFS {
+        let _ = writeln!(s, "  … and {} more", diffs.len() - MAX_DIFFS);
+    }
+    let _ = writeln!(
+        s,
+        "review the changes, then re-record with `flightzen verify --dict {dict_path} {input} --bless`"
+    );
+    write_out(&s)?;
+    Ok(1)
 }
 
 // ---------------------------------------------------------------------------
@@ -903,6 +993,7 @@ fn run(argv: Vec<String>) -> CliResult {
         }
         Some("lint") => cmd_lint(args),
         Some("decode") => cmd_decode(args),
+        Some("verify") => cmd_verify(args),
         Some("import") => cmd_import(args),
         Some("diff") => cmd_diff(args),
         Some("explain") => cmd_explain(args),

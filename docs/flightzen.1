@@ -13,6 +13,12 @@ flightzen \- spacecraft packet dictionaries as code
 [\fB\-\-format\fR jsonl|csv] [\fB\-\-keep-idle\fR] [\fB\-\-fail-on-anomaly\fR]
 .br
 .B flightzen
+.BR verify " " \-\-dict " " <DICT>
+.RI [ INPUT | \- ]
+[\fB\-\-frames\fR] [\fB\-\-binary\fR]
+[\fB\-\-golden\fR " " FILE] [\fB\-\-bless\fR] [\fB\-\-keep\-idle\fR]
+.br
+.B flightzen
 .BR import " " <ICD>...
 .RI [ \-\-mission " " NAME ]
 .RI [ \-\-version " " SEMVER ]
@@ -62,6 +68,8 @@ and explain CCSDS packets and TM transfer frames.
 .PP
 Input for
 .B decode
+and
+.B verify
 is hex text by default (whitespace and
 .B #
 comments ignored);
@@ -86,6 +94,19 @@ changes (see
 and when the dictionary version bump is too small (skip with
 .BR \-\-no\-version\-check ).
 .PP
+.B verify
+decodes a recorded capture and compares it with a committed golden file
+.RI ( INPUT .golden.jsonl
+unless
+.B \-\-golden
+says otherwise). It exits 1 when a decoded value moved:
+.B diff
+guards the schema,
+.B verify
+guards the data. Re-record goldens with
+.BR \-\-bless ;
+treat that as a review event: read the reported differences first.
+.PP
 .B \-\-format github
 prints GitHub Actions annotations;
 .B \-\-format gitlab
@@ -98,7 +119,8 @@ ok
 .TP
 .B 1
 findings: lint errors, breaking or under-versioned diff, anomalies with
-\fB\-\-fail\-on\-anomaly\fR, fmt \-\-check differences
+\fB\-\-fail\-on\-anomaly\fR, fmt \-\-check differences, verify
+differences
 .TP
 .B 2
 usage or input error
@@ -112,6 +134,9 @@ Decode captured packets to CSV.
 .TP
 flightzen diff v1.flightzen v2.flightzen --format github
 CI gate: annotate breaking dictionary changes in a pull request.
+.TP
+flightzen verify \-\-dict sat.flightzen capture.hex
+Fail CI when a dictionary edit changes what the recorded bytes decode to.
 .SH FILES
 Shell completions are generated with
 .BR "flightzen completions" " (see the script header for install paths)."
