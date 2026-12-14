@@ -127,6 +127,7 @@ jobs:
         if: matrix.container
         shell: bash
         run: |
+          yum install -y python3-pip
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
             sh -s -- -y --default-toolchain stable --profile minimal --target "${{ matrix.target }}"
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
