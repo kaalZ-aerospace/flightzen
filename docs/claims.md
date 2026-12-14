@@ -39,9 +39,12 @@ correctness. That is what the five-surface agreement harness
 produce the same raw and engineering values as `flightzen decode`, bit for
 bit — and the XTCE they emit re-imports to the same dictionary semantics.
 
-**Evidence.** `crates/flightzen-core/tests/codegen.rs` compiles and runs both
-targets against the KZ-SIM-1 fixture corpus; `tests/agreement.rs` extends the
-check to randomly generated lint-clean dictionaries.
+**Evidence.** `tests/parity.rs` holds the committed `fixtures/parity/`
+cases — dictionaries, captures and `verify` goldens — to every surface:
+Rust decode, generated C (compiled and run), generated Python (run), and
+XTCE re-import. `tests/codegen.rs` compiles and runs both targets against
+the KZ-SIM-1 fixture; `tests/agreement.rs` extends the check to randomly
+generated lint-clean dictionaries.
 
 **Boundary.** Application data only: primary and secondary headers and
 framing stay with the integrator's code.
@@ -65,7 +68,9 @@ supported.
 
 Any "decodes identically to tool X" claim refers to a named, published corpus
 with a stated coverage boundary — never to general equivalence. The corpus
-and its boundary ship next to the claim.
+and its boundary ship next to the claim. For FlightZen's own surfaces that
+corpus is `fixtures/parity/` (see `fixtures/parity/README.md`), checked by
+`tests/parity.rs`.
 
 ## No network calls
 
