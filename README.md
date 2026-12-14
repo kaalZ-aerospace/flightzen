@@ -73,9 +73,9 @@ $ echo $?
 1
 ```
 
-The same break, caught on film — a 21-second cut from the demo video:
+The same break, caught on film — watch the full demo:
 
-[![FlightZen demo clip: flightzen diff catching the breaking change](assets/demo/demo-poster.png)](https://github.com/kaalZ-aerospace/flightzen/releases/download/v0.3.0/flightzen-demo-clip.mp4)
+[![FlightZen demo video: don't let a moved field reach orbit](assets/demo/flightzen-demo-thumbnail.jpg)](https://lnkd.in/p/dvV_SyAA)
 
 ## Install
 
