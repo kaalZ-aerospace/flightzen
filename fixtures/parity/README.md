@@ -18,6 +18,7 @@ them in CI.
 | `kz` | PUS TM v2 + CUC, named and inline calibrations, enumerations, limits, f32, big endian, CRC (the KZ-SIM-1 reference mission, copied as a stable snapshot) |
 | `endian-mix` | Little-endian mission with explicit big-endian fields, CDS time code, an enumerated *and* calibrated field, a `custom` secondary header, a command with argument defaults/range |
 | `id-match` | Two packets sharing one APID told apart by `id` match on their own `mux` field, plus a PUS telecommand |
+| `varlen` | `length = "n"` on an interior `u8[16]` and a `u8[32]` command argument, `length = "packet"` on a tail `string[16]` — including empty members (`n` = 0) |
 
 ## What each surface is held to
 

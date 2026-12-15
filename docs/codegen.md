@@ -20,6 +20,7 @@ $ flightzen gen fixtures/kz-sim-1.flightzen --target xtce -o kz-sim-1.xml
 | Enumerations | Fields with an enumeration and no calibration have no engineering value, as in `flightzen decode`. |
 | Arrays | A `scalar[N]` member becomes a real array (`float quat[4]` in C, a `list` in Python); calibration, enumeration and units apply per element. |
 | Strings | A `string[N]` member becomes a NUL-terminated `char[N+1]` in C and a `str` in Python; it has no engineering value. |
+| Variable members | A `u8[N]`/`string[N]` member with `length` keeps its cap `N` in the struct (so decoders stay static); decode reads `min(source, cap, octets present)` elements/octets. A last member's encode emits only its runtime count and returns that many fewer octets. |
 
 ## C (`--target c`)
 
@@ -27,13 +28,14 @@ One self-contained header: `<stdint.h>`, `<stddef.h>` and `<string.h>` only, no 
 
 | Per packet or command | Example (KZ-SIM-1 `EPS_HK`) |
 | :--- | :--- |
-| Constants | `KZ_SIM_1_EPS_HK_APID`, `_SERVICE`, `_SUBSERVICE`, `_DATA_BYTES`, `_SECONDARY_HEADER`, `_ID_VALUE` |
+| Constants | `KZ_SIM_1_EPS_HK_APID`, `_SERVICE`, `_SUBSERVICE`, `_DATA_BYTES`, `_DATA_MIN_BYTES`, `_SECONDARY_HEADER`, `_ID_VALUE` |
 | Enumeration values | `KZ_SIM_1_EPS_HK_EPS_MODE_NOMINAL` |
 | Struct of raw values | `kz_sim_1_eps_hk_t` (smallest fitting `uint*_t`, `int*_t`, `float`, `double`) |
 | Decode | `int kz_sim_1_eps_hk_decode(const uint8_t *data, size_t len, kz_sim_1_eps_hk_t *out)`: 0, or -1 if `len` is too short |
 | Encode | `int kz_sim_1_eps_hk_encode(const kz_sim_1_eps_hk_t *in, uint8_t *data, size_t len)`: octets written, or -1 |
 | Engineering value | `double kz_sim_1_eps_hk_batt_voltage_eng(const kz_sim_1_eps_hk_t *v)` for each calibrated field; array fields take an element index (`…_eng(&v, i)`) |
 | Command defaults | `void kz_sim_1_eps_set_mode_init(kz_sim_1_eps_set_mode_t *c)` sets every argument to its `default` |
+| Variable members | For `length = "packet"` the struct gains `uint32_t <f>_len` — the decoded octet count, and the encode count. For `length = "n"` the runtime count is `min(v.n, cap)` like decode; decode also clamps to the octets present |
 
 Compile with `-ffp-contract=off` (GCC, Clang) for engineering values bit-identical to FlightZen; otherwise the compiler may fuse multiply-adds and change the last bit. The test suite builds the header with `-std=c99 -Wall -Wextra -Werror -pedantic`.
 
@@ -43,13 +45,16 @@ One module, standard library only. Each packet and command is a `@dataclass` nam
 
 | Member | What it is |
 | :--- | :--- |
-| `NAME`, `APID`, `SERVICE`, `SUBSERVICE`, `SECONDARY_HEADER`, `ID_FIELD`, `ID_VALUE`, `DATA_BYTES` | Identity and size |
+| `NAME`, `APID`, `SERVICE`, `SUBSERVICE`, `SECONDARY_HEADER`, `ID_FIELD`, `ID_VALUE`, `DATA_BYTES`, `DATA_MIN_BYTES` | Identity and size |
 | `FIELDS`, `UNITS`, `STATES`, `LIMITS` | Field names in order, units, enumeration labels, warn/alarm ranges |
 | `decode(data)` (classmethod), `encode()` | Raw values from and to application data |
 | `eng()` | Engineering values by field name — a `list` per array field (`None` for an uncalibrated enumerated field) |
 | `states()` | Enumeration labels by field name — a `list` per array field |
+| `<f>_len` | For `length = "packet"` members: the decoded octet count; set it before `encode()` to write that many octets |
 
-`PACKETS` and `COMMANDS` list every class. The module is written for Python 3.8 or later.
+`PACKETS` and `COMMANDS` list every class. A variable member's decoded
+`list`/`str` holds exactly the runtime count — `len(p.payload)` is the
+count. The module is written for Python 3.8 or later.
 
 > ⚠️ Unverified: the test suite runs the module on the Python 3 found on `PATH` (3.15 when this was written); older versions have not been tested.
 
@@ -63,6 +68,7 @@ One XTCE 1.2 `SpaceSystem`:
 - **Commands**: abstract `CCSDSCommand` and `PusTcCommand` meta-commands hold the headers. Each command assigns its APID, `ccsds_sec_hdr_flag`, the `id` argument when set, and service and subservice for PUS commands, and lists its own arguments with `initialValue` (from `default`) and valid ranges.
 - **Types**: one per field: integer, float or enumerated. Each carries its encoding (with `byteOrder` always explicit), polynomial or spline calibrator, units and static alarm ranges. A `scalar[N]` field becomes an `ArrayParameterType`/`ArrayArgumentType` over the element type with one dimension (`0` to `N-1`), entered as an `ArrayParameterRefEntry`/`ArrayArgumentRefEntry`; a `string[N]` field becomes a fixed-length `StringParameterType`/`StringArgumentType`.
 - **Enumerated, calibrated fields**: XTCE 1.2 cannot attach an `EnumerationList` to a calibrated or float type, so the labels ride in a `FlightZen:enum` ancillary element on the type (`raw\t"label"` lines). `flightzen import` restores them; other tools can read or ignore the convention.
+- **Variable members**: XTCE entries stay at their cap (fixed dimension/size), and the `length` source rides in a `FlightZen:length` ancillary element on the parameter or argument — `packet` or the count member's name. `flightzen import` restores it.
 - **Names**: parameter names shared by several packets get the packet name as a prefix. Argument names stay as written, since XTCE scopes them to their command.
 
 Reading the output back with `flightzen import` gives the same dictionary: secondary headers, service and subservice, `id`, field offsets, types, units, calibrations, limits, enumerations, ranges and defaults. The test suite checks this on KZ-SIM-1, and the agreement harness (`tests/agreement.rs`) checks it on random lint-clean dictionaries. XTCE has no place for the mission's onboard time code in this layout, so pass it again on import (`--cuc 4,2 --epoch …`); without it, PUS TM headers come back as ordinary fields. A CUC `fine_octets` past 8 yields a time field wider than 64 bits, which the model cannot represent — such a time code does not round-trip.

@@ -80,6 +80,7 @@ The same `{ kind = ..., coeffs/points = ... }` shape can be written inline on a 
 | `name` | string | ✓ | Unique within the packet |
 | `offset_bits` | integer | ✓ | Bit offset from the start of application data, MSB-first |
 | `type` | string | ✓ | `u1`–`u64`, `i2`–`i64`, `f32`, `f64`, a fixed array `u8[16]`/`f32[4]` or a fixed string `string[32]` |
+| `length` | string | | Variable member length: `"packet"` or the name of an earlier unsigned-integer member — see below |
 | `endianness` | string | | Override; little-endian fields must be octet-aligned whole octets |
 | `calibration` | string or inline table | | Named or inline calibration |
 | `unit` | string | | Engineering unit |
@@ -102,6 +103,23 @@ text, octet-aligned on the wire. Decoders read up to the first NUL octet
 (decoded `"raw"` is the text) and treat the rest as padding; encoders
 NUL-pad shorter content. Strings take no calibration, enumeration,
 limits, range, default or endianness.
+
+**Variable-length members** — a `u8[N]` array or `string[N]` may carry
+`length`; `N` stays the byte-bounds cap so generated decoders remain
+static-allocatable.
+
+- `length = "count"` names an *earlier* unsigned-integer member whose
+  wire value is the runtime element/octet count (a length-prefixed
+  payload). The count clamps to the cap and to the octets actually
+  present; each source member drives one variable member.
+- `length = "packet"` means the member occupies the rest of application
+  data — a file block or message — and must be the **last** member on
+  the wire.
+
+A *non-last* variable member still reserves its full cap span on the
+wire, so `offset_bits` of later members stays absolute — only the last
+member's span shrinks to the runtime count. A member that decodes zero
+elements is legitimately empty, not out of bounds.
 
 ## `[[command]]` (telecommands)
 
@@ -159,6 +177,7 @@ Run `flightzen rules` for the list. Codes are stable.
 | FZ015 | Named calibration never used |
 | FZ016 | `id` does not name an unsigned integer field or argument, or its value does not fit |
 | FZ017 | Calibration, enum, limits, range, default, endianness or misalignment misused on an array or string member |
+| FZ018 | `length` on a non-octet type, off an octet boundary, `"packet"` not last, or an invalid/ambiguous source member |
 
 ## Versioning: `flightzen diff`
 
