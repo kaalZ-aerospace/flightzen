@@ -75,14 +75,24 @@ const CASES: &[(&str, Case)] = &[
             golden: include_str!("../../../fixtures/parity/varlen/golden.jsonl"),
         },
     ),
+    (
+        "cond",
+        Case {
+            dict: include_str!("../../../fixtures/parity/cond/dict.flightzen"),
+            capture: include_str!("../../../fixtures/parity/cond/capture.hex"),
+            golden: include_str!("../../../fixtures/parity/cond/golden.jsonl"),
+        },
+    ),
 ];
 
 /// One decoded event as the generated-code drivers see it.
+/// `(member name, type, length source, conditional, calibrated,
+/// enumerated)` in dictionary order.
+type MemberRow<'d> = (&'d str, DataType, Option<&'d LenSource>, bool, bool, bool);
+
 struct Route<'d> {
     name: &'d str,
-    /// `(member name, type, length source, calibrated, enumerated)` in
-    /// dictionary order.
-    items: Vec<(&'d str, DataType, Option<&'d LenSource>, bool, bool)>,
+    items: Vec<MemberRow<'d>>,
     /// Application data: the octets after primary + secondary header.
     data: Vec<u8>,
 }
@@ -116,6 +126,7 @@ fn routed<'d>(d: &'d Dictionary, bytes: &[u8]) -> Vec<Route<'d>> {
                             f.name.as_str(),
                             f.ty,
                             f.length.as_ref(),
+                            f.if_.is_some(),
                             f.calibration.is_some(),
                             !f.enumeration.is_empty(),
                         )
@@ -132,6 +143,7 @@ fn routed<'d>(d: &'d Dictionary, bytes: &[u8]) -> Vec<Route<'d>> {
                             a.name.as_str(),
                             a.ty,
                             a.length.as_ref(),
+                            a.if_.is_some(),
                             a.calibration.is_some(),
                             !a.enumeration.is_empty(),
                         )
@@ -254,7 +266,10 @@ fn c_driver(prefix: &str, routes: &[Route<'_>]) -> String {
             bytes.join(","),
             r.name
         );
-        for (f, t, len, cal, en) in r.items.iter() {
+        for (f, t, len, cond, cal, en) in r.items.iter() {
+            // A conditional member's keys exist only when its `_present`
+            // flag says the member was on the wire.
+            let mut body = String::new();
             // Element access + eng call, parameterised on the index expr so
             // a variable member's runtime count can drive a C loop.
             let elem_io = |i: &str| -> Option<(String, String)> {
@@ -287,7 +302,7 @@ fn c_driver(prefix: &str, routes: &[Route<'_>]) -> String {
                     };
                     let (raw, eng) = elem_io("_i").unwrap();
                     let _ = writeln!(
-                        m,
+                        body,
                         "    for (uint32_t _i = 0; _i < {count}; _i++) {{\n        \
                          if (!first) printf(\",\");\n        first = 0;\n        \
                          printf(\"\\\"{f}[%u]\\\":{{\\\"raw\\\":\", (unsigned)_i); \
@@ -298,7 +313,7 @@ fn c_driver(prefix: &str, routes: &[Route<'_>]) -> String {
                     for i in 0..*n {
                         let (raw, eng) = elem_io(&i.to_string()).unwrap();
                         let _ = writeln!(
-                            m,
+                            body,
                             "    if (!first) printf(\",\");\n    first = 0;\n    \
                              js(\"{f}[{i}]\"); printf(\":{{\\\"raw\\\":\"); {raw}; \
                              printf(\",\\\"eng\\\":\"); {eng}; printf(\"}}\");"
@@ -325,12 +340,21 @@ fn c_driver(prefix: &str, routes: &[Route<'_>]) -> String {
                         }
                     };
                     let _ = writeln!(
-                        m,
+                        body,
                         "    if (!first) printf(\",\");\n    first = 0;\n    \
                          js(\"{f}\"); printf(\":{{\\\"raw\\\":\"); {raw}; \
                          printf(\",\\\"eng\\\":\"); {eng}; printf(\"}}\");"
                     );
                 }
+            }
+            if *cond {
+                let _ = writeln!(m, "    if (v.{f}_present) {{");
+                for line in body.lines() {
+                    let _ = writeln!(m, "{line}");
+                }
+                m.push_str("    }\n");
+            } else {
+                m.push_str(&body);
             }
         }
         m.push_str("    printf(\"}}\\n\");\n  }\n");
@@ -361,15 +385,20 @@ fn python_driver(module: &str, routes: &[Route<'_>]) -> String {
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>(),
         );
-        for (f, t, len, _, _) in r.items.iter() {
+        for (f, t, len, cond, _, _) in r.items.iter() {
             // One `f[i]` key per element — a variable member's decoded list
-            // already holds exactly the runtime count.
+            // already holds exactly the runtime count. A conditional member
+            // is None when absent, so its keys stay out entirely.
+            let ind = if *cond { "    " } else { "" };
+            if *cond {
+                let _ = writeln!(s, "if p.{f} is not None:");
+            }
             match t {
                 DataType::Array(_, n) => match len {
                     Some(_) => {
                         let _ = writeln!(
                             s,
-                            "for _i in range(len(p.{f})):\n    \
+                            "{ind}for _i in range(len(p.{f})):\n{ind}    \
                              vals[f'{f}[{{_i}}]'] = {{'raw': clean(p.{f}[_i]), \
                              'eng': clean(e[{f:?}][_i])}}"
                         );
@@ -378,7 +407,7 @@ fn python_driver(module: &str, routes: &[Route<'_>]) -> String {
                         for i in 0..*n {
                             let _ = writeln!(
                                 s,
-                                "vals[{k:?}] = {{'raw': clean(p.{f}[{i}]), \
+                                "{ind}vals[{k:?}] = {{'raw': clean(p.{f}[{i}]), \
                                  'eng': clean(e[{f:?}][{i}])}}",
                                 k = format!("{f}[{i}]")
                             );
@@ -386,12 +415,12 @@ fn python_driver(module: &str, routes: &[Route<'_>]) -> String {
                     }
                 },
                 DataType::Text(_) => {
-                    let _ = writeln!(s, "vals[{f:?}] = {{'raw': p.{f}, 'eng': None}}");
+                    let _ = writeln!(s, "{ind}vals[{f:?}] = {{'raw': p.{f}, 'eng': None}}");
                 }
                 _ => {
                     let _ = writeln!(
                         s,
-                        "vals[{f:?}] = {{'raw': clean(p.{f}), 'eng': clean(e[{f:?}])}}"
+                        "{ind}vals[{f:?}] = {{'raw': clean(p.{f}), 'eng': clean(e[{f:?}])}}"
                     );
                 }
             }

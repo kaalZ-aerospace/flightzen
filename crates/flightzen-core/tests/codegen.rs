@@ -392,6 +392,54 @@ fn xtce13_emits_native_dynamic_sizes() {
 }
 
 #[test]
+fn xtce_include_conditions() {
+    let d = dict::from_str(
+        "[mission]\nname = \"x\"\nversion = \"1.0.0\"\n\n\
+         [[packet]]\nname = \"P\"\napid = 1\n\n\
+         \u{20} [[packet.field]]\n\u{20} name = \"mode\"\n\u{20} offset_bits = 0\n\u{20} type = \"u2\"\n\n\
+         \u{20} [[packet.field]]\n\u{20} name = \"sci\"\n\u{20} offset_bits = 8\n\u{20} type = \"u16\"\n\u{20} if = \"mode == 2\"\n\n\
+         \u{20} [[packet.field]]\n\u{20} name = \"n\"\n\u{20} offset_bits = 24\n\u{20} type = \"u8\"\n\n\
+         \u{20} [[packet.field]]\n\u{20} name = \"tail\"\n\u{20} offset_bits = 32\n\u{20} type = \"u8[8]\"\n\u{20} length = \"n\"\n\u{20} if = \"mode != 0\"\n\n\
+         [[command]]\nname = \"C\"\napid = 2\n\n\
+         \u{20} [[command.arg]]\n\u{20} name = \"bank\"\n\u{20} offset_bits = 0\n\u{20} type = \"u4\"\n\n\
+         \u{20} [[command.arg]]\n\u{20} name = \"data\"\n\u{20} offset_bits = 8\n\u{20} type = \"u8[8]\"\n\u{20} if = \"bank >= 1\"\n",
+    )
+    .unwrap();
+    for x in [gen_xtce::generate(&d), gen_xtce::generate_v13(&d)] {
+        // Interior members keep their span: `FlightZen:if` ancillary only,
+        // no IncludeCondition (it would declare the span absent).
+        assert!(
+            x.contains("<xtce:AncillaryData name=\"FlightZen:if\">mode == 2</xtce:AncillaryData>"),
+            "{x}"
+        );
+        assert!(
+            x.contains("<xtce:AncillaryData name=\"FlightZen:if\">mode != 0</xtce:AncillaryData>"),
+            "{x}"
+        );
+        assert!(
+            !x.contains("parameterRef=\"sci\"><xtce:IncludeCondition>"),
+            "{x}"
+        );
+        // The wire-last member is XTCE's IncludeCondition: absent, its span
+        // is not in the container.
+        assert!(x.contains("<xtce:ArrayParameterRefEntry parameterRef=\"tail\"><xtce:IncludeCondition><xtce:Comparison parameterRef=\"mode\" comparisonOperator=\"!=\" value=\"0\" useCalibratedValue=\"false\"/></xtce:IncludeCondition></xtce:ArrayParameterRefEntry>"), "{x}");
+        // Command-side conditions compare an ArgumentInstanceRef child.
+        assert!(x.contains("<xtce:Comparison comparisonOperator=\"&gt;=\" value=\"1\"><xtce:ArgumentInstanceRef argumentRef=\"bank\" useCalibratedValue=\"false\"/></xtce:Comparison>"), "{x}");
+        // Round-trip: `if` restored on all three members.
+        let back = xtce::import(&x, xtce::XtceOptions::default()).unwrap();
+        let b = &back.dictionary;
+        assert_eq!(lint::error_count(&lint::lint(b)), 0, "{:?}", back.notes);
+        let f = |n: &str| b.packets[0].fields.iter().find(|f| f.name == n).unwrap();
+        assert_eq!(f("sci").if_.as_ref().unwrap().to_string(), "mode == 2");
+        assert_eq!(f("tail").if_.as_ref().unwrap().to_string(), "mode != 0");
+        assert_eq!(
+            b.commands[0].args[1].if_.as_ref().unwrap().to_string(),
+            "bank >= 1"
+        );
+    }
+}
+
+#[test]
 fn generators_handle_odd_names_and_empty_dictionaries() {
     let empty = dict::from_str("[mission]\nname = \"x\"\nversion = \"0.1.0\"\n").unwrap();
     for out in [

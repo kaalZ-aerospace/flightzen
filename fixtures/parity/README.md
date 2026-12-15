@@ -19,6 +19,7 @@ them in CI.
 | `endian-mix` | Little-endian mission with explicit big-endian fields, CDS time code, an enumerated *and* calibrated field, a `custom` secondary header, a command with argument defaults/range |
 | `id-match` | Two packets sharing one APID told apart by `id` match on their own `mux` field, plus a PUS telecommand |
 | `varlen` | `length = "n"` on an interior `u8[16]` and a `u8[32]` command argument, `length = "packet"` on a tail `string[16]` — including empty members (`n` = 0) |
+| `cond` | `if = "mode == 2"` on an interior `u16` (span kept) and `if = "mode != 0"` on a tail `u8[8]` (span absent — the packet shortens), plus a conditional command argument |
 
 ## What each surface is held to
 

@@ -1,0 +1,64 @@
+# Parity case: conditional members.
+#
+# `if = "<member> <op> <int>"` gates a member on an earlier member's raw
+# value. An interior conditional member still occupies its span (the
+# bytes are ignored when the condition fails); only the last member's
+# span may genuinely be absent — the rule XTCE `IncludeCondition` gives
+# every entry. Every surface — Rust, generated C, generated Python,
+# XTCE round-trip — must decode these captures to the same values.
+
+[mission]
+name = "COND"
+version = "1.0.0"
+endianness = "big"
+description = "Conditional-member parity case (synthetic)"
+
+[[packet]]
+name = "MODE"
+apid = 0x050
+secondary_header = "none"
+  [[packet.field]]
+  name = "mode"
+  offset_bits = 0
+  type = "u2"
+  enum = { 0 = "SAFE", 1 = "IDLE", 2 = "SCI" }
+  # Interior: `sci_frame`'s span is always occupied, but it only decodes
+  # in science mode.
+  [[packet.field]]
+  name = "sci_frame"
+  offset_bits = 8
+  type = "u16"
+  if = "mode == 2"
+  unit = "fr"
+  [[packet.field]]
+  name = "n_tail"
+  offset_bits = 24
+  type = "u8"
+  # Tail: in SAFE mode `tail` is genuinely absent — the packet ends
+  # after `n_tail`.
+  [[packet.field]]
+  name = "tail"
+  offset_bits = 32
+  type = "u8[8]"
+  length = "n_tail"
+  if = "mode != 0"
+
+[[command]]
+name = "LOAD"
+apid = 0x051
+secondary_header = "none"
+  [[command.arg]]
+  name = "bank"
+  offset_bits = 0
+  type = "u4"
+  [[command.arg]]
+  name = "len"
+  offset_bits = 4
+  type = "u4"
+  # `bank == 0` means "clear": no payload octets follow at all.
+  [[command.arg]]
+  name = "data"
+  offset_bits = 8
+  type = "u8[8]"
+  length = "len"
+  if = "bank != 0"

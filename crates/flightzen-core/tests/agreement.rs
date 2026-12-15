@@ -89,7 +89,16 @@ fn sanitise(d: &mut Dictionary) {
                 .div_ceil(8),
         );
         let id = p.id.take();
-        p.id = id.and_then(|id| fix_id(id, p.fields.iter().map(|f| (&f.name, f.ty))));
+        // An id member must be on the wire unconditionally.
+        p.id = id.and_then(|id| {
+            fix_id(
+                id,
+                p.fields
+                    .iter()
+                    .filter(|f| f.if_.is_none())
+                    .map(|f| (&f.name, f.ty)),
+            )
+        });
     }
     d.packets.retain(|p| !p.fields.is_empty());
     let mut capids = BTreeSet::new();
@@ -117,7 +126,15 @@ fn sanitise(d: &mut Dictionary) {
             }
         }
         let id = c.id.take();
-        c.id = id.and_then(|id| fix_id(id, c.args.iter().map(|a| (&a.name, a.ty))));
+        c.id = id.and_then(|id| {
+            fix_id(
+                id,
+                c.args
+                    .iter()
+                    .filter(|a| a.if_.is_none())
+                    .map(|a| (&a.name, a.ty)),
+            )
+        });
     }
 }
 
@@ -171,6 +188,8 @@ trait Member {
     fn drop_extras(&mut self);
     fn length(&self) -> Option<&LenSource>;
     fn length_mut(&mut self) -> &mut Option<LenSource>;
+    fn cond(&self) -> Option<&Cond>;
+    fn cond_mut(&mut self) -> &mut Option<Cond>;
 }
 
 impl Member for Field {
@@ -213,6 +232,12 @@ impl Member for Field {
     fn length_mut(&mut self) -> &mut Option<LenSource> {
         &mut self.length
     }
+    fn cond(&self) -> Option<&Cond> {
+        self.if_.as_ref()
+    }
+    fn cond_mut(&mut self) -> &mut Option<Cond> {
+        &mut self.if_
+    }
 }
 
 impl Member for Argument {
@@ -254,6 +279,12 @@ impl Member for Argument {
     }
     fn length_mut(&mut self) -> &mut Option<LenSource> {
         &mut self.length
+    }
+    fn cond(&self) -> Option<&Cond> {
+        self.if_.as_ref()
+    }
+    fn cond_mut(&mut self) -> &mut Option<Cond> {
+        &mut self.if_
     }
 }
 
@@ -317,11 +348,16 @@ fn sanitise_members<T: Member>(
             None => {}
         }
     }
-    // Length sources name their count member: chase the renames.
+    // Length and condition sources name an earlier member: chase the renames.
     for m in members.iter_mut() {
         if let Some(LenSource::Member(n)) = m.length_mut() {
             if let Some((_, new)) = renames.iter().find(|(old, _)| old == n) {
                 *n = new.clone();
+            }
+        }
+        if let Some(c) = m.cond_mut() {
+            if let Some((_, new)) = renames.iter().find(|(old, _)| old == &c.member) {
+                c.member = new.clone();
             }
         }
     }
@@ -411,34 +447,62 @@ fn rand_text(next: &mut impl FnMut() -> u64, octets: u16) -> Raw {
 /// Writes random raw values into each member's position — the `id` member
 /// always carries the expected value — and returns `(name, ty, raw)` per
 /// decoded value (one entry per array element too).
+/// Raw value an earlier member carries on the wire, for `length`/`if`
+/// source reads — mirrors what the decoder evaluates.
+fn member_raw<T: Member>(
+    buf: &[u8],
+    members: &[T],
+    upto: usize,
+    name: &str,
+    mission_endian: Endianness,
+) -> Option<i128> {
+    members[..upto]
+        .iter()
+        .find(|s| s.name() == name)
+        .and_then(|s| {
+            bits::read(
+                buf,
+                s.offset() as u64,
+                s.ty(),
+                s.endianness().unwrap_or(mission_endian),
+            )
+            .ok()
+        })
+        .and_then(|r| r.as_i128())
+}
+
 fn fill_members<T: Member>(
-    buf: &mut [u8],
+    buf: &mut Vec<u8>,
     members: &[T],
     mission_endian: Endianness,
     id: &Option<IdMatch>,
     next: &mut impl FnMut() -> u64,
 ) -> Vec<(String, DataType, Raw)> {
+    let max_end = members
+        .iter()
+        .map(|m| m.offset() + m.ty().bits())
+        .max()
+        .unwrap_or(0);
     let mut out = Vec::new();
     for (mi, m) in members.iter().enumerate() {
         let ty = m.ty();
         let endian = m.endianness().unwrap_or(mission_endian);
+        // A conditional member whose source fails is absent: an interior
+        // member keeps its (untouched) span; the wire-last member's span
+        // falls off the end of the image.
+        if let Some(c) = m.cond() {
+            if !member_raw(buf, members, mi, &c.member, mission_endian).is_some_and(|v| c.test(v)) {
+                if m.offset() + ty.bits() == max_end {
+                    buf.truncate(m.offset().div_ceil(8) as usize);
+                }
+                continue;
+            }
+        }
         // A `Member`-sourced variable member decodes the count its source
         // member carries — read back what was written and clamp like the
         // decoder does. `RestOfPacket` always sees the whole cap span here.
         let runtime = match m.length() {
-            Some(LenSource::Member(name)) => members[..mi]
-                .iter()
-                .find(|s| s.name() == name.as_str())
-                .and_then(|s| {
-                    bits::read(
-                        buf,
-                        s.offset() as u64,
-                        s.ty(),
-                        s.endianness().unwrap_or(mission_endian),
-                    )
-                    .ok()
-                })
-                .and_then(|r| r.as_i128())
+            Some(LenSource::Member(name)) => member_raw(buf, members, mi, name, mission_endian)
                 .filter(|&n| n >= 0)
                 .map(|n| n as u64),
             _ => None,

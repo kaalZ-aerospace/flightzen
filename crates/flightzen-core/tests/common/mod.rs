@@ -156,6 +156,7 @@ pub fn field() -> impl Strategy<Value = Field> {
                 ty,
                 endianness,
                 length: None,
+                if_: None,
                 calibration,
                 unit,
                 limits,
@@ -163,6 +164,70 @@ pub fn field() -> impl Strategy<Value = Field> {
                 description,
             },
         )
+}
+
+/// `if` injection for generated members — Field and Argument both carry it.
+trait CondMember {
+    fn m_name(&self) -> &str;
+    fn m_ty(&mut self) -> &mut DataType;
+    fn m_if(&mut self) -> &mut Option<Cond>;
+}
+
+impl CondMember for Field {
+    fn m_name(&self) -> &str {
+        &self.name
+    }
+    fn m_ty(&mut self) -> &mut DataType {
+        &mut self.ty
+    }
+    fn m_if(&mut self) -> &mut Option<Cond> {
+        &mut self.if_
+    }
+}
+
+impl CondMember for Argument {
+    fn m_name(&self) -> &str {
+        &self.name
+    }
+    fn m_ty(&mut self) -> &mut DataType {
+        &mut self.ty
+    }
+    fn m_if(&mut self) -> &mut Option<Cond> {
+        &mut self.if_
+    }
+}
+
+/// Wires `mode` 1..=3 onto `members`: member 0 is forced to a u8 source, and
+/// member 1 (interior, or the tail with two members), the last member, or
+/// both carry `if = "src <op> value"`.
+fn apply_cond<T: CondMember>(members: &mut [T], mode: u8, op_idx: u8, value: i64) {
+    if mode == 0 || members.len() < 2 {
+        return;
+    }
+    *members[0].m_ty() = DataType::Uint(8);
+    let src = members[0].m_name().to_string();
+    let op = [
+        CmpOp::Eq,
+        CmpOp::Ne,
+        CmpOp::Lt,
+        CmpOp::Le,
+        CmpOp::Gt,
+        CmpOp::Ge,
+    ][op_idx as usize % 6];
+    if mode == 1 || mode == 3 {
+        *members[1].m_if() = Some(Cond {
+            member: src.clone(),
+            op,
+            value,
+        });
+    }
+    if mode >= 2 {
+        *members.last_mut().unwrap().m_if() = Some(Cond {
+            member: src,
+            op,
+            value,
+        });
+    }
 }
 
 fn id_match() -> impl Strategy<Value = Option<IdMatch>> {
@@ -193,7 +258,7 @@ pub fn packet() -> impl Strategy<Value = Packet> {
         proptest::option::of(text()),
         proptest::collection::vec(field(), 0..4),
         id_match(),
-        0u8..=2,
+        (0u8..=2, 0u8..4, 0u8..6, -2i64..4),
     )
         .prop_map(
             |(
@@ -208,7 +273,7 @@ pub fn packet() -> impl Strategy<Value = Packet> {
                 description,
                 mut fields,
                 id,
-                varlen,
+                (varlen, cond, cop, cval),
             )| {
                 if varlen == 1 && fields.len() >= 2 {
                     let source = fields[0].name.clone();
@@ -222,6 +287,7 @@ pub fn packet() -> impl Strategy<Value = Packet> {
                         last.length = Some(LenSource::RestOfPacket);
                     }
                 }
+                apply_cond(&mut fields, cond, cop, cval);
                 Packet {
                     name,
                     apid,
@@ -268,6 +334,7 @@ pub fn argument() -> impl Strategy<Value = Argument> {
                 ty,
                 endianness: None,
                 length: None,
+                if_: None,
                 calibration,
                 unit,
                 range,
@@ -288,7 +355,7 @@ pub fn command() -> impl Strategy<Value = Command> {
         proptest::option::of(text()),
         proptest::collection::vec(argument(), 0..3),
         id_match(),
-        0u8..=2,
+        (0u8..=2, 0u8..4, 0u8..6, -2i64..4),
     )
         .prop_map(
             |(
@@ -300,7 +367,7 @@ pub fn command() -> impl Strategy<Value = Command> {
                 description,
                 mut args,
                 id,
-                varlen,
+                (varlen, cond, cop, cval),
             )| {
                 if varlen == 1 && args.len() >= 2 {
                     let source = args[0].name.clone();
@@ -314,6 +381,7 @@ pub fn command() -> impl Strategy<Value = Command> {
                         last.length = Some(LenSource::RestOfPacket);
                     }
                 }
+                apply_cond(&mut args, cond, cop, cval);
                 Command {
                     name,
                     apid,
