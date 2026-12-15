@@ -53,7 +53,7 @@ flightzen \- spacecraft packet dictionaries as code
 .br
 .B flightzen
 .BR gen " " <DICT>
-\-\-target c|python|xtce
+\-\-target c|python|xtce|xtce13
 .RI [ \-o " " OUT ]
 .br
 .B flightzen
@@ -89,13 +89,18 @@ reads raw bytes.
 reads ASM/TM frames as laid out in [mission].tm_frame.
 .PP
 .B import
-reads spreadsheet ICDs (CSV/XLSX), XTCE 1.2, cFS EDS, F Prime JSON
+reads spreadsheet ICDs (CSV/XLSX), XTCE 1.2 and 1.3, cFS EDS, F Prime JSON
 dictionaries and C header structs. Anything the source can express that
 the model cannot is reported as a note, never guessed.
 .PP
 .B gen
-writes a C99 header, a Python 3 module (stdlib only) or an XTCE 1.2
-document, and refuses a dictionary with lint errors.
+writes a C99 header, a Python 3 module (stdlib only) or an XTCE document —
+1.2 with
+.BR \-\-target xtce ,
+1.3 with
+.BR \-\-target xtce13 ,
+the latter stating member-sourced variable tails natively
+(DynamicValue and Variable). It refuses a dictionary with lint errors.
 .PP
 .B diff
 classifies changes as PATCH / MINOR / BREAKING, exits 1 on BREAKING

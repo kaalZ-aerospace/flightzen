@@ -51,8 +51,9 @@ framing stay with the integrator's code.
 
 ## XTCE
 
-**Claim.** FlightZen imports XTCE 1.2 and emits schema-valid XTCE 1.2
-(`gen --target xtce` output round-trips through `flightzen import`).
+**Claim.** FlightZen imports XTCE 1.2 and 1.3 and emits schema-valid XTCE
+1.2 (`--target xtce`) and 1.3 (`--target xtce13`) — both round-trip through
+`flightzen import`.
 
 **Boundary.** A documented subset. Anything a source file can say that the
 model cannot is reported as a `note:` line on import, never guessed. Mission
@@ -63,10 +64,14 @@ ancillary element — FlightZen reads it back; other tools may ignore it.
 Fixed arrays ride `ArrayParameterType`/`ArrayArgumentType` with one
 dimension and fixed start/end indices — the byte order applies per element
 — and fixed strings ride `StringParameterType`/`StringArgumentType` with a
-fixed bit length; variable-length and multi-dimensional members report a
-`note:` instead of importing. A CUC `fine_octets` past 8 implies a time
-field wider than 64 bits, which the model cannot represent and does not
-round-trip. XTCE 1.3 is not yet supported.
+fixed bit length. A member-sourced variable member that is last on the wire
+is stated natively in 1.3 (`DynamicValue`, `Variable`); interior variable
+members and `length = "packet"` stay at their fixed cap and ride
+`FlightZen:length` ancillary data. Dynamic bounds that are not plain member
+counts, entries after a dynamically-sized member and multi-dimensional
+arrays report a `note:` instead of importing. A CUC `fine_octets` past 8
+implies a time field wider than 64 bits, which the model cannot represent
+and does not round-trip.
 
 ## Interoperability parity
 

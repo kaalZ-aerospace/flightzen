@@ -5,7 +5,7 @@
 | Source | Command | Mission name and version |
 | :--- | :--- | :--- |
 | Spreadsheet ICD (CSV, XLSX) | `flightzen import icd.xlsx --mission NAME [--sheet TM]` | `--mission` required |
-| XTCE 1.2 | `flightzen import mission.xml` | From the `SpaceSystem`; options override |
+| XTCE 1.2 / 1.3 | `flightzen import mission.xml` | From the `SpaceSystem`; options override |
 | cFS EDS | `flightzen import cfe_es.xml base_types.xml config.xml … [--define PKG/NAME=VALUE]` | From the package; options override |
 | F Prime JSON dictionary | `flightzen import MyTopologyDictionary.json` | From `metadata`; options override |
 | C headers | `flightzen import eps.h [more.h …] --mission NAME --endianness big\|little` | `--mission` required |
@@ -15,6 +15,8 @@ Common options: `--version`, `--endianness`, `--cuc COARSE,FINE` and `--epoch` (
 ## XTCE
 
 Containers and meta-commands become packets and commands when their chain sets an APID. A PUS-C header in the base containers becomes `pus_tm_v2` or `pus_tc_v2`, with service and subservice from the restrictions or argument assignments. For telemetry this needs the onboard time code (`--cuc`, `--epoch`), since the header length depends on it; without it the header stays as ordinary fields and a note says so. A restriction on one field of the data becomes the packet's `id`.
+
+An XTCE 1.3 `DynamicValue` array bound or `Variable` string size becomes `length = "<member>"` when it is a plain member count (`count - 1` element index, or a `8 * count`-bit buffer). A dynamic array bound carries no maximum, so it also needs `FlightZen:cap` — without one the member is skipped with a note. Dynamic forms that cannot map (calibrated size sources, discrete-lookup sizes, leading size tags) report a note, as does an entry placed after a dynamically-sized member.
 
 ## C headers
 

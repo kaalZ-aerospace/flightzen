@@ -22,14 +22,16 @@ Everything risky lands on machinery that catches semantic drift.
 
 Ordered by dependency; each item must keep the harness green.
 
-1. **Fixed arrays and strings.** `type = "u8[16]"`-style fixed-size members and
-   `string[N]` text fields — decode, sim, book, codegen (C/Python), XTCE.
-2. **Sub-dictionary composition.** Shared dictionaries (common headers, platform
-   packets) included by mission dictionaries, linted as one merged document.
-3. **Variable-length fields — behind byte-bounds caps.** Length-prefixed or
-   packet-terminated fields; hard caps keep generated decoders static-allocatable.
-4. **XTCE 1.3 export.** On top of the shipped 1.2 export and its ancillary-data
-   conventions.
+1. ~~**Fixed arrays and strings.** `type = "u8[16]"`-style fixed-size members and
+   `string[N]` text fields — decode, sim, book, codegen (C/Python), XTCE.~~ *shipped*
+2. ~~**Sub-dictionary composition.** Shared dictionaries (common headers, platform
+   packets) included by mission dictionaries, linted as one merged document.~~ *shipped*
+3. ~~**Variable-length fields — behind byte-bounds caps.** Length-prefixed or
+   packet-terminated fields; hard caps keep generated decoders static-allocatable.~~ *shipped*
+4. ~~**XTCE 1.3 export.** On top of the shipped 1.2 export and its ancillary-data
+   conventions.~~ *shipped* — `--target xtce13`; member-sourced variable tails
+   go native (`DynamicValue`/`Variable`), everything else keeps the 1.2 forms
+   plus `FlightZen:*` ancillary data.
 
 ## Later
 

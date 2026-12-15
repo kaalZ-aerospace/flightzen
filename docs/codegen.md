@@ -1,6 +1,6 @@
 # Generating code
 
-`flightzen gen` turns a `.flightzen` dictionary into code that other tools and teams use directly: a C99 header for flight or ground software, a Python module for scripts and test benches, or an XTCE 1.2 document for ground systems that read XTCE. The generated decoders give the same raw and engineering values as `flightzen decode`, bit for bit; the test suite checks that against the KZ-SIM-1 fixtures.
+`flightzen gen` turns a `.flightzen` dictionary into code that other tools and teams use directly: a C99 header for flight or ground software, a Python module for scripts and test benches, or an XTCE document for ground systems that read XTCE (1.2 or 1.3). The generated decoders give the same raw and engineering values as `flightzen decode`, bit for bit; the test suite checks that against the KZ-SIM-1 fixtures.
 
 ```console
 $ flightzen gen fixtures/kz-sim-1.flightzen --target c -o kz_sim_1.h
@@ -58,9 +58,9 @@ count. The module is written for Python 3.8 or later.
 
 > ⚠️ Unverified: the test suite runs the module on the Python 3 found on `PATH` (3.15 when this was written); older versions have not been tested.
 
-## XTCE (`--target xtce`)
+## XTCE (`--target xtce`, `--target xtce13`)
 
-One XTCE 1.2 `SpaceSystem`:
+`--target xtce` writes XTCE 1.2 (`20180204` namespace); `--target xtce13` writes XTCE 1.3 (`20250214` namespace). One `SpaceSystem`:
 
 - **Telemetry**: an abstract `CCSDSPacket` container holds the primary header, and `PusTmHeader` (PUS-C TM data field header plus the mission's onboard time code) extends it for `pus_tm_v2` packets.
   - Each packet is a container restricted by APID and `ccsds_sec_hdr_flag` (0 or 1, matching `secondary_header`), plus service and subservice for PUS packets and the `id` field when set. The flag restriction is what brings a `custom` header back on import: its fields describe the header as ordinary entries.
@@ -68,7 +68,7 @@ One XTCE 1.2 `SpaceSystem`:
 - **Commands**: abstract `CCSDSCommand` and `PusTcCommand` meta-commands hold the headers. Each command assigns its APID, `ccsds_sec_hdr_flag`, the `id` argument when set, and service and subservice for PUS commands, and lists its own arguments with `initialValue` (from `default`) and valid ranges.
 - **Types**: one per field: integer, float or enumerated. Each carries its encoding (with `byteOrder` always explicit), polynomial or spline calibrator, units and static alarm ranges. A `scalar[N]` field becomes an `ArrayParameterType`/`ArrayArgumentType` over the element type with one dimension (`0` to `N-1`), entered as an `ArrayParameterRefEntry`/`ArrayArgumentRefEntry`; a `string[N]` field becomes a fixed-length `StringParameterType`/`StringArgumentType`.
 - **Enumerated, calibrated fields**: XTCE 1.2 cannot attach an `EnumerationList` to a calibrated or float type, so the labels ride in a `FlightZen:enum` ancillary element on the type (`raw\t"label"` lines). `flightzen import` restores them; other tools can read or ignore the convention.
-- **Variable members**: XTCE entries stay at their cap (fixed dimension/size), and the `length` source rides in a `FlightZen:length` ancillary element on the parameter or argument — `packet` or the count member's name. `flightzen import` restores it.
+- **Variable members**: a member-sourced count that sits last on the wire is stated natively in 1.3 — an `EndingIndex` `DynamicValue` (`count - 1` of a `ParameterInstanceRef`/`ArgumentInstanceRef`) for an array, a `Variable` encoding (`maxSizeInBits` = cap, `8 * count` bits) for a string — so XTCE 1.3 readers size it without any FlightZen convention. Since `DynamicValue` carries no maximum, the array's cap also rides in a `FlightZen:cap` ancillary (a string's cap is already `maxSizeInBits`). Every other variable member — an interior one (it still occupies its cap on the wire, which `Fixed` states truthfully) or `length = "packet"` — stays at its fixed cap in both versions. The `length` source always rides in a `FlightZen:length` ancillary element on the parameter or argument; `flightzen import` restores it from the native forms as well as from the ancillary.
 - **Names**: parameter names shared by several packets get the packet name as a prefix. Argument names stay as written, since XTCE scopes them to their command.
 
 Reading the output back with `flightzen import` gives the same dictionary: secondary headers, service and subservice, `id`, field offsets, types, units, calibrations, limits, enumerations, ranges and defaults. The test suite checks this on KZ-SIM-1, and the agreement harness (`tests/agreement.rs`) checks it on random lint-clean dictionaries. XTCE has no place for the mission's onboard time code in this layout, so pass it again on import (`--cuc 4,2 --epoch …`); without it, PUS TM headers come back as ordinary fields. A CUC `fine_octets` past 8 yields a time field wider than 64 bits, which the model cannot represent — such a time code does not round-trip.
