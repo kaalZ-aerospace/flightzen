@@ -33,6 +33,38 @@ Ordered by dependency; each item must keep the harness green.
    go native (`DynamicValue`/`Variable`), everything else keeps the 1.2 forms
    plus `FlightZen:*` ancillary data.
 
+## Phase 1b — language features (determinism-protected)
+
+1. **Conditional containers** — members present only when a condition on an
+   earlier member holds. Same discipline as variable members: interior
+   members keep their span (absent = ignored bytes, layout fixed); a last
+   member's span may be absent entirely.
+2. **Derived parameters** — values computed from other members: integer
+   `+ − × ÷` with fixed evaluation order. No floats, no transcendentals —
+   bit-determinism on every surface.
+
+## Phase 2 — differentiation + credibility
+
+- **Units**: warn-level dimensional lint first → typed codegen second.
+  First-mover: no tool in this space does dimensional analysis.
+- **Parity-certified XTCE**: a published coverage boundary — what the
+  exporter writes and the importer reads, stated, not implied.
+- **MISRA-friendly C**: "not qualified" guardrails — a documented C subset
+  plus CI checks, without claiming certification.
+- **Signed dictionaries**: provenance for dictionaries shipped to ground
+  systems.
+
+## Phase 3 — ecosystem
+
+- Curated vendor dictionaries (EnduroSat/ISISpace class) before any registry.
+- AOS/USLP/TC protocol breadth.
+- npm packaging, MCP server, flown-mission heritage.
+
+## Do not build
+
+- Live ops — the charter keeps FlightZen neutral, so ground systems
+  (Yamcs/COSMOS class) treat it as friendly infrastructure.
+
 ## Later
 
 - Publishing (`cargo publish`, marketplace for the extension).
