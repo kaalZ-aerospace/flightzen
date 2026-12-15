@@ -49,8 +49,8 @@ Usage:
   flightzen --help | --version
 
 Input for decode and verify is hex text by default (whitespace and #
-comments ignored); use --binary for raw bytes. --frames reads ASM/TM
-frames as laid out in [mission].tm_frame or aos_frame.
+comments ignored); use --binary for raw bytes. --frames reads TM, AOS or
+TC frames as laid out in [mission].tm_frame, aos_frame or tc_frame.
 
 gen writes code from the dictionary: a C99 header, a Python 3 module (stdlib
 only) or an XTCE 1.2 document. It refuses a dictionary with lint errors.
@@ -80,8 +80,9 @@ sim generates valid synthetic packets from the dictionary — every packet
 when no NAME is given, or the named packets and commands. Values are
 seeded (--seed makes runs reproducible), honour enums, id matches,
 defaults and limit/range bands. Output is hex text — `sim | decode`
-pipelines directly — or raw bytes with --binary. --frames packs the
-telemetry into TM or AOS frames per [mission].tm_frame or aos_frame.
+pipelines directly — or raw bytes with --binary. --frames packs packets
+into frames per [mission].tm_frame or aos_frame (telemetry downlink) or
+tc_frame (telecommand uplink).
 
 Exit codes: 0 ok, 1 findings (lint errors, breaking or under-versioned diff,
 anomalies with --fail-on-anomaly, fmt --check differences, verify
@@ -413,7 +414,7 @@ fn decode_events<'d>(
     let events = if frames {
         let cfg = d.mission.frame.ok_or_else(|| {
             input_err(format!(
-                "{dict_path}: --frames needs [mission].tm_frame or aos_frame in the dictionary"
+                "{dict_path}: --frames needs [mission].tm_frame, aos_frame or tc_frame in the dictionary"
             ))
         })?;
         dec.decode_frames(&bytes, &cfg)
@@ -572,8 +573,13 @@ fn cmd_sim(mut a: Args) -> CliResult {
     let mut sel: Vec<SimDef> = Vec::new();
     if names.is_empty() {
         sel.extend(d.packets.iter().map(SimDef::Telemetry));
+        // A command-only dictionary still simulates — the TC uplink path
+        // needs them as much as the downlink needs telemetry.
         if sel.is_empty() {
-            eprintln!("note: {dict_path} declares no telemetry packets");
+            sel.extend(d.commands.iter().map(SimDef::Command));
+        }
+        if sel.is_empty() {
+            eprintln!("note: {dict_path} declares no telemetry packets or commands");
         }
     } else {
         for n in &names {
@@ -592,19 +598,29 @@ fn cmd_sim(mut a: Args) -> CliResult {
         }
     }
     let cfg = if frames {
-        if sel.iter().any(|d| matches!(d, SimDef::Command(_))) {
-            return Err(usage_err(
-                "--frames carries telemetry; commands cannot be framed",
-            ));
-        }
         let cfg = d.mission.frame.ok_or_else(|| {
             input_err(format!(
-                "{dict_path}: --frames needs [mission].tm_frame or aos_frame in the dictionary"
+                "{dict_path}: --frames needs [mission].tm_frame, aos_frame or tc_frame in the dictionary"
             ))
         })?;
+        let has_cmds = sel.iter().any(|d| matches!(d, SimDef::Command(_)));
+        let has_tm = sel.iter().any(|d| matches!(d, SimDef::Telemetry(_)));
+        match &cfg {
+            FrameConfig::Tc(_) if has_tm => {
+                return Err(usage_err(
+                    "--frames on a TC uplink carries telecommand; telemetry cannot be framed",
+                ))
+            }
+            FrameConfig::Tm(_) | FrameConfig::Aos(_) if has_cmds => {
+                return Err(usage_err(
+                    "--frames carries telemetry; commands cannot be framed",
+                ))
+            }
+            _ => {}
+        }
         let max_vc = match &cfg {
             FrameConfig::Tm(_) => 7,
-            FrameConfig::Aos(_) => 63,
+            FrameConfig::Aos(_) | FrameConfig::Tc(_) => 63,
         };
         if vcid > max_vc {
             return Err(usage_err(format!("--vcid {vcid} exceeds 0..={max_vc}")));
