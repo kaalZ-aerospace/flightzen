@@ -81,6 +81,7 @@ The same `{ kind = ..., coeffs/points = ... }` shape can be written inline on a 
 | `offset_bits` | integer | ✓ | Bit offset from the start of application data, MSB-first |
 | `type` | string | ✓ | `u1`–`u64`, `i2`–`i64`, `f32`, `f64`, a fixed array `u8[16]`/`f32[4]` or a fixed string `string[32]` |
 | `length` | string | | Variable member length: `"packet"` or the name of an earlier unsigned-integer member — see below |
+| `if` | string | | Presence condition: `"<member> <op> <int>"` — see below |
 | `endianness` | string | | Override; little-endian fields must be octet-aligned whole octets |
 | `calibration` | string or inline table | | Named or inline calibration |
 | `unit` | string | | Engineering unit |
@@ -120,6 +121,24 @@ A *non-last* variable member still reserves its full cap span on the
 wire, so `offset_bits` of later members stays absolute — only the last
 member's span shrinks to the runtime count. A member that decodes zero
 elements is legitimately empty, not out of bounds.
+
+**Conditional members** — `if = "mode == 2"` decodes a member only when
+an *earlier* member's **raw** value satisfies a single comparison
+against an integer: `==`, `!=`, `<`, `<=`, `>`, `>=`. The source must be
+an unconditional integer member that ends before the gated member on the
+wire.
+
+- An interior conditional member still occupies its span: when the
+  condition fails its bytes are ignored and the packet size is
+  unchanged. Rust decode emits no values for it; generated C sets
+  `f_present = 0` and zeroes the member; generated Python decodes
+  `None`.
+- Only the **last** member's span may genuinely be absent — the packet
+  then ends at the member's `offset_bits` (the same wire semantics
+  XTCE `IncludeCondition` gives every entry).
+- The `id` member cannot be conditional, and a conditional last member
+  contradicts `length_bytes` (FZ019). A condition that can never hold —
+  `if = "mode == 9"` on a `u2` — lints as a warning.
 
 ## `[[command]]` (telecommands)
 
@@ -178,6 +197,7 @@ Run `flightzen rules` for the list. Codes are stable.
 | FZ016 | `id` does not name an unsigned integer field or argument, or its value does not fit |
 | FZ017 | Calibration, enum, limits, range, default, endianness or misalignment misused on an array or string member |
 | FZ018 | `length` on a non-octet type, off an octet boundary, `"packet"` not last, or an invalid/ambiguous source member |
+| FZ019 | `if` source is not an earlier always-present integer member, the gated member is the `id`, or a conditional last member contradicts `length_bytes` |
 
 ## Versioning: `flightzen diff`
 

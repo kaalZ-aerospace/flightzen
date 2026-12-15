@@ -21,6 +21,7 @@ $ flightzen gen fixtures/kz-sim-1.flightzen --target xtce -o kz-sim-1.xml
 | Arrays | A `scalar[N]` member becomes a real array (`float quat[4]` in C, a `list` in Python); calibration, enumeration and units apply per element. |
 | Strings | A `string[N]` member becomes a NUL-terminated `char[N+1]` in C and a `str` in Python; it has no engineering value. |
 | Variable members | A `u8[N]`/`string[N]` member with `length` keeps its cap `N` in the struct (so decoders stay static); decode reads `min(source, cap, octets present)` elements/octets. A last member's encode emits only its runtime count and returns that many fewer octets. |
+| Conditional members | A member with `if` is decoded only when its source member's raw satisfies the comparison. In C the struct gains `uint8_t <f>_present` (set it before `encode`; a wire-last member's absence returns fewer octets). In Python the member is `Optional` — `None` when absent. |
 
 ## C (`--target c`)
 
@@ -36,6 +37,7 @@ One self-contained header: `<stdint.h>`, `<stddef.h>` and `<string.h>` only, no 
 | Engineering value | `double kz_sim_1_eps_hk_batt_voltage_eng(const kz_sim_1_eps_hk_t *v)` for each calibrated field; array fields take an element index (`…_eng(&v, i)`) |
 | Command defaults | `void kz_sim_1_eps_set_mode_init(kz_sim_1_eps_set_mode_t *c)` sets every argument to its `default` |
 | Variable members | For `length = "packet"` the struct gains `uint32_t <f>_len` — the decoded octet count, and the encode count. For `length = "n"` the runtime count is `min(v.n, cap)` like decode; decode also clamps to the octets present |
+| Conditional members | For `if` the struct gains `uint8_t <f>_present` — set it before `encode()` to include or omit the member; a wire-last member's absence returns fewer octets |
 
 Compile with `-ffp-contract=off` (GCC, Clang) for engineering values bit-identical to FlightZen; otherwise the compiler may fuse multiply-adds and change the last bit. The test suite builds the header with `-std=c99 -Wall -Wextra -Werror -pedantic`.
 
@@ -51,6 +53,7 @@ One module, standard library only. Each packet and command is a `@dataclass` nam
 | `eng()` | Engineering values by field name — a `list` per array field (`None` for an uncalibrated enumerated field) |
 | `states()` | Enumeration labels by field name — a `list` per array field |
 | `<f>_len` | For `length = "packet"` members: the decoded octet count; set it before `encode()` to write that many octets |
+| Conditional members | `Optional[…] = None`: `None` when the condition failed on the wire; set to `None` before `encode()` to omit |
 
 `PACKETS` and `COMMANDS` list every class. A variable member's decoded
 `list`/`str` holds exactly the runtime count — `len(p.payload)` is the
@@ -69,6 +72,7 @@ count. The module is written for Python 3.8 or later.
 - **Types**: one per field: integer, float or enumerated. Each carries its encoding (with `byteOrder` always explicit), polynomial or spline calibrator, units and static alarm ranges. A `scalar[N]` field becomes an `ArrayParameterType`/`ArrayArgumentType` over the element type with one dimension (`0` to `N-1`), entered as an `ArrayParameterRefEntry`/`ArrayArgumentRefEntry`; a `string[N]` field becomes a fixed-length `StringParameterType`/`StringArgumentType`.
 - **Enumerated, calibrated fields**: XTCE 1.2 cannot attach an `EnumerationList` to a calibrated or float type, so the labels ride in a `FlightZen:enum` ancillary element on the type (`raw\t"label"` lines). `flightzen import` restores them; other tools can read or ignore the convention.
 - **Variable members**: a member-sourced count that sits last on the wire is stated natively in 1.3 — an `EndingIndex` `DynamicValue` (`count - 1` of a `ParameterInstanceRef`/`ArgumentInstanceRef`) for an array, a `Variable` encoding (`maxSizeInBits` = cap, `8 * count` bits) for a string — so XTCE 1.3 readers size it without any FlightZen convention. Since `DynamicValue` carries no maximum, the array's cap also rides in a `FlightZen:cap` ancillary (a string's cap is already `maxSizeInBits`). Every other variable member — an interior one (it still occupies its cap on the wire, which `Fixed` states truthfully) or `length = "packet"` — stays at its fixed cap in both versions. The `length` source always rides in a `FlightZen:length` ancillary element on the parameter or argument; `flightzen import` restores it from the native forms as well as from the ancillary.
+- **Conditional members**: an `if` member that is last on the wire becomes a native `IncludeCondition` on its entry — a single `Comparison` on the source's raw value (`useCalibratedValue="false"`, `parameterRef` for telemetry, an `ArgumentInstanceRef` child for commands) — in both XTCE versions. An interior member keeps its wire span, which no XTCE form states, so it carries `FlightZen:if` ancillary only. `flightzen import` restores `if` from both forms.
 - **Names**: parameter names shared by several packets get the packet name as a prefix. Argument names stay as written, since XTCE scopes them to their command.
 
 Reading the output back with `flightzen import` gives the same dictionary: secondary headers, service and subservice, `id`, field offsets, types, units, calibrations, limits, enumerations, ranges and defaults. The test suite checks this on KZ-SIM-1, and the agreement harness (`tests/agreement.rs`) checks it on random lint-clean dictionaries. XTCE has no place for the mission's onboard time code in this layout, so pass it again on import (`--cuc 4,2 --epoch …`); without it, PUS TM headers come back as ordinary fields. A CUC `fine_octets` past 8 yields a time field wider than 64 bits, which the model cannot represent — such a time code does not round-trip.

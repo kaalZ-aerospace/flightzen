@@ -35,10 +35,12 @@ Ordered by dependency; each item must keep the harness green.
 
 ## Phase 1b — language features (determinism-protected)
 
-1. **Conditional containers** — members present only when a condition on an
+1. ~~**Conditional containers** — members present only when a condition on an
    earlier member holds. Same discipline as variable members: interior
    members keep their span (absent = ignored bytes, layout fixed); a last
-   member's span may be absent entirely.
+   member's span may be absent entirely.~~ *shipped* — `if = "<member> <op>
+   <int>"`; a wire-last conditional member also emits XTCE's native
+   `IncludeCondition`, everything else rides `FlightZen:if` ancillary.
 2. **Derived parameters** — values computed from other members: integer
    `+ − × ÷` with fixed evaluation order. No floats, no transcendentals —
    bit-determinism on every surface.

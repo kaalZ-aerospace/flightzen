@@ -69,9 +69,11 @@ is stated natively in 1.3 (`DynamicValue`, `Variable`); interior variable
 members and `length = "packet"` stay at their fixed cap and ride
 `FlightZen:length` ancillary data. Dynamic bounds that are not plain member
 counts, entries after a dynamically-sized member and multi-dimensional
-arrays report a `note:` instead of importing. A CUC `fine_octets` past 8
-implies a time field wider than 64 bits, which the model cannot represent
-and does not round-trip.
+arrays report a `note:` instead of importing. Conditional members ride `FlightZen:if` ancillary data, and a conditional
+last member also emits XTCE's native `IncludeCondition` — both restore on
+import, while calibrated or compound match criteria report a `note:`
+instead. A CUC `fine_octets` past 8 implies a time field wider than 64
+bits, which the model cannot represent and does not round-trip.
 
 ## Interoperability parity
 

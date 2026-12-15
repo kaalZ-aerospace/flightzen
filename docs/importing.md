@@ -18,6 +18,8 @@ Containers and meta-commands become packets and commands when their chain sets a
 
 An XTCE 1.3 `DynamicValue` array bound or `Variable` string size becomes `length = "<member>"` when it is a plain member count (`count - 1` element index, or a `8 * count`-bit buffer). A dynamic array bound carries no maximum, so it also needs `FlightZen:cap` — without one the member is skipped with a note. Dynamic forms that cannot map (calibrated size sources, discrete-lookup sizes, leading size tags) report a note, as does an entry placed after a dynamically-sized member.
 
+An entry's `IncludeCondition` becomes `if = "<member> <op> <int>"` when it is a single raw-value `Comparison` on an earlier member (`useCalibratedValue` unset or false). A calibrated comparison, a `ComparisonList`, a `BooleanExpression` or a `CustomAlgorithm` reports a note instead. The `FlightZen:if` ancillary (which FlightZen writes on every conditional member) carries the same condition for members whose span is occupied regardless — XTCE's `IncludeCondition` only models the last entry's span being absent, and entries after a conditional last entry report a note since their offsets cannot be resolved.
+
 ## C headers
 
 C structs carry the layout but not the APID, so you say which structs are packets. Either put a `@flightzen` line in the comment right before the struct:
