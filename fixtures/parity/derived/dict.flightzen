@@ -31,13 +31,15 @@ secondary_header = "none"
   name = "rate"
   offset_bits = 8
   type = "u16"
-  # Always-present derived: mul + add.
+  # Always-present derived: mul + add. The operands carry no units —
+  # they are dimensionless raws — so the result is a `count` too (FZ021
+  # checks declared units against the expression's dimensions).
   [[packet.field]]
   name = "volume"
   type = "u32"
   expr = "rate * 2 + mode"
   calibration = "scale2"
-  unit = "cm3"
+  unit = "count"
   # Interior conditional gated on a *derived* source — always-present, so
   # the source is a legal condition source (FZ019).
   [[packet.field]]

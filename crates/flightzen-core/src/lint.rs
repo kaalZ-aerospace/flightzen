@@ -5,6 +5,7 @@
 //! is probably a mistake.
 
 use crate::model::*;
+use crate::units;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
@@ -102,6 +103,10 @@ pub const RULES: &[(&str, &str)] = &[
     (
         "FZ020",
         "invalid derived member: `expr` needs an integer type and earlier integer operands (u64 excluded), takes no wire keys, and the id member cannot be derived",
+    ),
+    (
+        "FZ021",
+        "dimensional warning: `unit` outside the vocabulary, a dimensioned `length` source, or `expr` units inconsistent with the declared member unit",
     ),
 ];
 
@@ -507,6 +512,7 @@ struct MemberSpec<'a> {
     length: Option<&'a LenSource>,
     if_: Option<&'a Cond>,
     expr: Option<&'a Expr>,
+    unit: Option<&'a str>,
 }
 
 /// Whether member `i` always produces a value: unconditional, and either a
@@ -773,6 +779,88 @@ fn expr_checks(
     }
 }
 
+/// FZ021: dimensional consistency, warning only — `unit` strings must
+/// belong to the vocabulary (a typo like `degs` would otherwise silently
+/// mean nothing), a `length` source is a dimensionless count, and a
+/// derived member's expression must agree dimensionally with the unit it
+/// declares. Members without a unit count as dimensionless raws.
+fn unit_checks(cx: &mut Ctx<'_>, owner: &str, kind: &str, items: &[MemberSpec<'_>]) {
+    let member_dims = |m: &MemberSpec<'_>| {
+        m.unit
+            .and_then(units::parse)
+            .unwrap_or(units::Dims::DIMLESS)
+    };
+    for (i, item) in items.iter().enumerate() {
+        let path = format!("{owner}.{kind}[{}]", item.name);
+        if let Some(u) = item.unit {
+            if units::parse(u).is_none() {
+                cx.warn(
+                    "FZ021",
+                    &path,
+                    format!("unit `{u}` is not in the unit vocabulary"),
+                );
+            }
+        }
+        // A count feeding `length` measures elements, not a physical
+        // quantity — `unit = "B"` (it counts octets) is fine, `unit =
+        // "s"` is suspect.
+        if let Some(LenSource::Member(src)) = item.length {
+            if let Some(s) = items.iter().find(|m| m.name == src.as_str()) {
+                if let Some(d) = s.unit.and_then(units::parse) {
+                    if d.0[..7].iter().any(|e| *e != 0) || d.0[7].abs() > 1 {
+                        cx.warn(
+                            "FZ021",
+                            &path,
+                            format!(
+                                "length source `{src}` has unit `{}` ({d}); a count is dimensionless",
+                                s.unit.unwrap_or_default()
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(e) = item.expr {
+            match units::eval_dims(e, &mut |n| {
+                items[..i]
+                    .iter()
+                    .find(|m| m.name == n)
+                    .map(&member_dims)
+                    .unwrap_or(units::Dims::DIMLESS)
+            }) {
+                Ok(d) => {
+                    if let Some(ud) = item.unit.and_then(units::parse) {
+                        if ud != d {
+                            cx.warn(
+                                "FZ021",
+                                &path,
+                                format!(
+                                    "derived member `{}` declares `{}` ({ud}) but its expression yields {d}",
+                                    item.name,
+                                    item.unit.unwrap_or_default()
+                                ),
+                            );
+                        }
+                    }
+                }
+                Err((op, a, b)) => cx.warn(
+                    "FZ021",
+                    &path,
+                    format!(
+                        "`{e}` {} {a} and {b} — `{op}` needs equal dimensions",
+                        if op == ArithOp::Add {
+                            "adds"
+                        } else {
+                            "subtracts"
+                        },
+                        op = op.as_str()
+                    ),
+                ),
+            }
+        }
+    }
+}
+
 fn packets(cx: &mut Ctx<'_>) {
     let d = cx.d;
     let mut names = BTreeMap::new();
@@ -972,11 +1060,13 @@ fn packets(cx: &mut Ctx<'_>) {
                 length: f.length.as_ref(),
                 if_: f.if_.as_ref(),
                 expr: f.expr.as_ref(),
+                unit: f.unit.as_deref(),
             })
             .collect();
         length_checks(cx, &path, "field", &specs);
         cond_checks(cx, &path, "field", &specs, p.id.as_ref(), p.length_bytes);
         expr_checks(cx, &path, "field", &specs, p.id.as_ref());
+        unit_checks(cx, &path, "field", &specs);
         overlap_checks(
             cx,
             &path,
@@ -1117,11 +1207,13 @@ fn commands(cx: &mut Ctx<'_>) {
                 length: a.length.as_ref(),
                 if_: a.if_.as_ref(),
                 expr: None,
+                unit: a.unit.as_deref(),
             })
             .collect();
         length_checks(cx, &path, "arg", &specs);
         // A command declares no fixed length, so a conditional tail is fine.
         cond_checks(cx, &path, "arg", &specs, c.id.as_ref(), None);
+        unit_checks(cx, &path, "arg", &specs);
         overlap_checks(
             cx,
             &path,
@@ -1455,6 +1547,109 @@ id = {{ field = \"x\", value = 1 }}
             !got.iter().any(|(c, _, _)| *c == "FZ019" || *c == "FZ020"),
             "{got:?}"
         );
+    }
+
+    #[test]
+    fn dimensional_warnings() {
+        let pkt = |fields: &str| {
+            alloc::format!(
+                "{HEAD}
+[[packet]]
+name = \"P\"
+apid = 0x50
+{fields}"
+            )
+        };
+        // Consistent units and dimensioned derived members: clean.
+        let got = codes(&pkt(r#"  [[packet.field]]
+  name = "rate"
+  offset_bits = 0
+  type = "u16"
+  unit = "Hz"
+  [[packet.field]]
+  name = "volts"
+  offset_bits = 16
+  type = "u16"
+  unit = "mV"
+  [[packet.field]]
+  name = "n"
+  offset_bits = 32
+  type = "u8"
+  unit = "B"
+  [[packet.field]]
+  name = "flux"
+  type = "u32"
+  expr = "rate * volts"
+  unit = "V/s"
+  [[packet.field]]
+  name = "sum_ok"
+  type = "u16"
+  expr = "rate + 5"
+  unit = "Hz"
+  [[packet.field]]
+  name = "data"
+  offset_bits = 40
+  type = "u8[16]"
+  length = "n"
+"#));
+        assert_eq!(got, [], "{got:?}");
+
+        let bad = |fields: &str| codes(&pkt(fields));
+        // A unit outside the vocabulary warns.
+        let got = bad(r#"  [[packet.field]]
+  name = "q"
+  offset_bits = 0
+  type = "f32"
+  unit = "quat"
+"#);
+        assert!(
+            got.iter()
+                .any(|(c, sev, _)| *c == "FZ021" && *sev == Severity::Warning),
+            "{got:?}"
+        );
+        // A `length` count with a physical unit warns.
+        let got = bad(r#"  [[packet.field]]
+  name = "n"
+  offset_bits = 0
+  type = "u8"
+  unit = "s"
+  [[packet.field]]
+  name = "data"
+  offset_bits = 8
+  type = "u8[16]"
+  length = "n"
+"#);
+        assert!(got.iter().any(|(c, _, _)| *c == "FZ021"), "{got:?}");
+        // `+` on mismatched operand dimensions warns.
+        let got = bad(r#"  [[packet.field]]
+  name = "rate"
+  offset_bits = 0
+  type = "u16"
+  unit = "Hz"
+  [[packet.field]]
+  name = "volts"
+  offset_bits = 16
+  type = "u16"
+  unit = "V"
+  [[packet.field]]
+  name = "x"
+  type = "u16"
+  expr = "rate + volts"
+"#);
+        assert!(got.iter().any(|(c, _, _)| *c == "FZ021"), "{got:?}");
+        // A declared unit that disagrees with the expression warns.
+        let got = bad(r#"  [[packet.field]]
+  name = "rate"
+  offset_bits = 0
+  type = "u16"
+  unit = "Hz"
+  [[packet.field]]
+  name = "x"
+  type = "u16"
+  expr = "rate * 2"
+  unit = "V"
+"#);
+        assert!(got.iter().any(|(c, _, _)| *c == "FZ021"), "{got:?}");
     }
 
     #[test]
