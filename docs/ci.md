@@ -135,9 +135,11 @@ blessed 100 event(s) -> captures/hk.hex.golden.jsonl
 
 `--seed` makes a run reproducible; without it every run differs. Named
 arguments select specific packets or commands — with none, `sim` emits
-every telemetry packet once. `--frames` packs the telemetry into TM or AOS
-transfer frames when `[mission].tm_frame`/`aos_frame` and `spacecraft_id`
-are set.
+every telemetry packet once (or every command on a command-only
+dictionary). `--frames` packs the telemetry into TM or AOS transfer
+frames when `[mission].tm_frame`/`aos_frame` is set, and telecommand
+packets into TC frames when `[mission].tc_frame` is set;
+`spacecraft_id` is required either way.
 
 ## Related
 

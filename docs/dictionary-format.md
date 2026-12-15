@@ -65,7 +65,10 @@ implementation ships in `flightzen-core` (`sig`).
 | `time_code` | inline table | | Onboard time code, see below. Needed by `pus_tm_v2` |
 | `spacecraft_id` | integer 0–1023 | | TM/TC frame SCID |
 | `tm_frame` | inline table | | `{ length, ocf, fecf, asm }`: TM frame (CCSDS 132.0-B) length in octets (without ASM), OCF present, FECF present, ASM before each frame |
-| `aos_frame` | inline table | | `{ length, insert_zone, fhec, ocf, fecf, asm }`: AOS frame (CCSDS 732.0-B) — `insert_zone` octets and the 2-octet header error control (`fhec`) are skipped opaquely. M_PDU packet service only. Mutually exclusive with `tm_frame` |
+| `aos_frame` | inline table | | `{ length, insert_zone, fhec, ocf, fecf, asm }`: AOS frame (CCSDS 732.0-B) — `insert_zone` octets and the 2-octet header error control (`fhec`) are skipped opaquely. M_PDU packet service only |
+| `tc_frame` | inline table | | `{ length, fecf, asm, seg_hdr }`: TC telecommand frame (CCSDS 232.0-B). `length` is the mission-phase *maximum* (1–1024) — each frame declares its own length — and `seg_hdr` adds the 1-octet segment header (sequence flags + MAP ID) that MAP multiplexing and packet spanning need |
+
+Only one of `tm_frame`, `aos_frame` and `tc_frame` may be declared — a mission has one physical channel layout.
 | `description` | string | | Free text |
 
 Time codes (CCSDS 301.0-B), with the epoch always given in TAI:
