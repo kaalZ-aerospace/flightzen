@@ -209,7 +209,16 @@ fn read_bytes(path: &str) -> Result<Vec<u8>, Fail> {
 
 fn load_dict(path: &str) -> Result<Dictionary, Fail> {
     let text = read_text(path)?;
-    dict::from_str(&text).map_err(|e| input_err(format!("{path}: {e}")))
+    compose_dict(&text, path)
+}
+
+/// Parses `text` and resolves its `import` list relative to `path`'s
+/// directory — the merged dictionary every command works on.
+fn compose_dict(text: &str, path: &str) -> Result<Dictionary, Fail> {
+    dict::compose(text, path, &mut |p| {
+        std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))
+    })
+    .map_err(|e| input_err(format!("{path}: {e}")))
 }
 
 /// One formatted finding for a dictionary load failure, in a CI output
@@ -252,7 +261,9 @@ fn cmd_lint(mut a: Args) -> CliResult {
     let mut issues = Vec::new();
     for path in &paths {
         let text = read_text(path)?;
-        let d = match dict::from_str(&text) {
+        let d = match dict::compose(&text, path, &mut |p| {
+            std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))
+        }) {
             Ok(d) => d,
             Err(e) => {
                 match load_issue(&format, path, &e) {
@@ -909,7 +920,9 @@ fn cmd_diff(mut a: Args) -> CliResult {
         return Err(usage_err("diff needs <OLD> and <NEW> dictionaries"));
     };
     let old_text = read_text(old_path)?;
-    let old = match dict::from_str(&old_text) {
+    let old = match dict::compose(&old_text, old_path, &mut |p| {
+        std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))
+    }) {
         Ok(d) => d,
         Err(e) => {
             if let Some(issue) = load_issue(&format, old_path, &e) {
@@ -923,7 +936,9 @@ fn cmd_diff(mut a: Args) -> CliResult {
         }
     };
     let new_text = read_text(new_path)?;
-    let new = match dict::from_str(&new_text) {
+    let new = match dict::compose(&new_text, new_path, &mut |p| {
+        std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))
+    }) {
         Ok(d) => d,
         Err(e) => {
             if let Some(issue) = load_issue(&format, new_path, &e) {
