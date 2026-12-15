@@ -41,7 +41,7 @@ One self-contained header: `<stdint.h>`, `<stddef.h>` and `<string.h>` only, no 
 | Conditional members | For `if` the struct gains `uint8_t <f>_present` — set it before `encode()` to include or omit the member; a wire-last member's absence returns fewer octets |
 | Derived members | For `expr` the struct gains `<f>_present` too (a zero divisor or absent operand clears it) plus a `<t>_<f>_eval` helper that recomputes the member in saturating `int64_t` — `encode()` writes nothing for it |
 
-Compile with `-ffp-contract=off` (GCC, Clang) for engineering values bit-identical to FlightZen; otherwise the compiler may fuse multiply-adds and change the last bit. The test suite builds the header with `-std=c99 -Wall -Wextra -Werror -pedantic`.
+Compile with `-ffp-contract=off` (GCC, Clang) for engineering values bit-identical to FlightZen; otherwise the compiler may fuse multiply-adds and change the last bit. The emitted code stays inside a documented C99 subset — no allocation, no `goto`, no unions, no function pointers, no recursion, no mutable globals, bounded loops only — checked in CI with a strict warning set (`tests/c_subset.rs`). See [MISRA-friendly C](misra.md) for the subset, the flags and what is not claimed.
 
 ## Python (`--target python`)
 
@@ -89,3 +89,4 @@ Reading the output back with `flightzen import` gives the same dictionary: secon
 - [Using FlightZen in CI](ci.md)
 - [Importing existing definitions](importing.md)
 - [XTCE coverage boundary](xtce-coverage.md)
+- [MISRA-friendly C](misra.md)

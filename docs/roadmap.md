@@ -65,8 +65,12 @@ Ordered by dependency; each item must keep the harness green.
   `IncludeCondition` emission, silent `used_as_base` self-cycles, dead
   skip-notes for unbound dynamic members, silent malformed `FlightZen:*`
   ancillaries, and unsized unsupported members failing without a reason.
-- **MISRA-friendly C**: "not qualified" guardrails — a documented C subset
-  plus CI checks, without claiming certification.
+- ~~**MISRA-friendly C**: "not qualified" guardrails — a documented C subset
+  plus CI checks, without claiming certification.~~ *shipped* —
+  `docs/misra.md` states the subset, the guardrail warning set, the
+  deliberate exclusions and the caller obligations; `tests/c_subset.rs`
+  enforces it (banned-construct scan + strict compile on every corpus
+  dictionary + a doc-drift test).
 - **Signed dictionaries**: provenance for dictionaries shipped to ground
   systems.
 

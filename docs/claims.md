@@ -132,10 +132,16 @@ both sides use them.
 ## Flight qualification
 
 FlightZen — including generated C — is **not** qualified flight software and
-not a qualified mission-operations tool. No claim of MISRA compliance, WCET
-bounds or flight heritage may be made until the corresponding evidence exists
-in this repository. Approved phrasing: *"designed to run onboard eventually;
-treat it as unqualified today."*
+not a qualified mission-operations tool. The generated header does stay
+inside a documented, machine-checked C99 subset (`docs/misra.md`: no
+allocation, `goto`, unions, function pointers, recursion or mutable
+globals; bounded loops; defined saturation instead of signed overflow),
+and that may be claimed — as a *subset with stated checks*, never as
+MISRA compliance. No claim of MISRA certification, WCET bounds or flight
+heritage may be made until the corresponding evidence exists in this
+repository. Approved phrasing: *"the generated C follows a documented,
+CI-checked safety subset — it is not MISRA-certified, and FlightZen is
+not a qualified tool; treat it as unqualified."*
 
 ## Heritage and testing numbers
 
