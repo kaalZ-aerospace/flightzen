@@ -212,8 +212,13 @@ Three findings ride it, all warnings:
   dimensions the expression computes (`expr = "rate * volts"` with
   `unit = "Hz"` warns that `Hz*V` is not `Hz`).
 
-`decode` and `gen` still treat `unit` as a label — the analysis lives
-entirely in `lint`, so warnings never change a decoded value.
+`decode` still treats `unit` as a label — the analysis lives entirely
+in `lint`, so warnings never change a decoded value. Generated code
+goes further: `unit` becomes a distinct *type* on the engineering
+surface (a C struct / Python `float` subclass per literal unit string —
+see [codegen](codegen.md)), so a `mV` value can't be passed where a `V`
+is expected. An unknown unit still gets a type; it just isn't
+dimensioned.
 
 ## `[[command]]` (telecommands)
 

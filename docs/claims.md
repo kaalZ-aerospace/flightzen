@@ -126,26 +126,28 @@ any 32 random bytes as hex to the key file.
 
 ## Units
 
-**Today.** `unit` is a label on decode surfaces, but `lint` checks it
-dimensionally (FZ021, warning-level): units parse against a closed
-SI-anchored vocabulary, a `length` count carrying a physical unit warns,
-and a derived member's declared `unit` must match the dimensions its
-`expr` computes (`+`/`-` operands must share dimensions). Scale is
-ignored — `mV` and `V` are the same dimensions — so the check catches
-unit *kind* errors, not conversion errors, and it never changes a
-decoded value.
+**Claim.** Units are machine-checked types on generated interfaces, not
+comments: `gen` emits a distinct C struct and Python `float` subclass per
+declared `unit` (keyed on the literal string — `mV` and `V` differ), and
+`lint` checks dimensions over a closed SI-anchored vocabulary (FZ021,
+warning-level).
 
-**Boundary.** Approved phrasing: *"dimensional lint over a closed unit
-vocabulary — `expr = "rate * volts"` declared `Hz` warns."* Do not claim
-unit *typing*: the vocabulary is advisory (unknown units warn, they do
-not error), and values carry the declared label unchecked.
+**Evidence.** `tests/codegen.rs::units_are_types_in_generated_code`
+asserts the emitted types and that `mV`/`V` are not interchangeable; the
+parity corpus and KZ-SIM-1 decode bit-identically through them;
+`tests/c_subset.rs` compiles every parity header under the strict flag
+set.
 
-**When unit typing ships,** the approved phrasing is: *"units as
-machine-checked types, not comments — the class of failure Mars Climate
-Orbiter made famous, made structurally impossible between FlightZen-generated
-interfaces."* Never claim FlightZen "would have caught MCO": that was an
-inter-system process failure, and typed units only protect interfaces where
-both sides use them.
+**Boundary.** Approved phrasing: *"units as machine-checked types, not
+comments — the class of failure Mars Climate Orbiter made famous, made
+structurally impossible between FlightZen-generated interfaces."* Three
+limits, all deliberate. The typed surface is the *decode* direction —
+`encode` takes raw integers, which are dimensionless by definition.
+Static checkers and `isinstance` distinguish the Python classes, but a
+`float` subclass is still a `float` at runtime — the C struct is the
+strong form. And never claim FlightZen "would have caught MCO": that was
+an inter-system process failure, and typed units only protect interfaces
+where both sides use them.
 
 ## Flight qualification
 
