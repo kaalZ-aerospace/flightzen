@@ -440,6 +440,61 @@ fn xtce_include_conditions() {
 }
 
 #[test]
+fn xtce_derived_members() {
+    let d = dict::from_str(
+        "[mission]\nname = \"x\"\nversion = \"1.0.0\"\n\n\
+         [[packet]]\nname = \"P\"\napid = 1\n\n\
+         \u{20} [[packet.field]]\n\u{20} name = \"mode\"\n\u{20} offset_bits = 0\n\u{20} type = \"u8\"\n\n\
+         \u{20} [[packet.field]]\n\u{20} name = \"rate\"\n\u{20} offset_bits = 8\n\u{20} type = \"u16\"\n\n\
+         \u{20} [[packet.field]]\n\u{20} name = \"volume\"\n\u{20} type = \"u32\"\n\u{20} expr = \"rate * 2 + mode\"\n\n\
+         \u{20} [[packet.field]]\n\u{20} name = \"gain\"\n\u{20} offset_bits = 24\n\u{20} type = \"u8\"\n\u{20} if = \"volume > 100\"\n\n\
+         \u{20} [[packet.field]]\n\u{20} name = \"adj\"\n\u{20} type = \"i16\"\n\u{20} expr = \"rate - mode\"\n\u{20} if = \"mode != 0\"\n\n\
+         \u{20} [[packet.field]]\n\u{20} name = \"checksum\"\n\u{20} offset_bits = 32\n\u{20} type = \"u16\"\n",
+    )
+    .unwrap();
+    for x in [gen_xtce::generate(&d), gen_xtce::generate_v13(&d)] {
+        // A derived member is a Parameter carrying `FlightZen:expr`; it
+        // never appears as a container entry (it has no wire span).
+        assert!(
+            x.contains("<xtce:Parameter name=\"volume\" parameterTypeRef=\"volume_T\"><xtce:AncillaryDataSet><xtce:AncillaryData name=\"FlightZen:expr\">rate * 2 + mode</xtce:AncillaryData></xtce:AncillaryDataSet></xtce:Parameter>"),
+            "{x}"
+        );
+        assert!(
+            x.contains("<xtce:AncillaryData name=\"FlightZen:if\">mode != 0</xtce:AncillaryData><xtce:AncillaryData name=\"FlightZen:expr\">rate - mode</xtce:AncillaryData>"),
+            "{x}"
+        );
+        assert!(!x.contains("parameterRef=\"volume\""), "{x}");
+        assert!(!x.contains("parameterRef=\"adj\""), "{x}");
+        // The container's `FlightZen:derived` lines restore declaration
+        // positions (`index⇥name`, newline-separated).
+        assert!(
+            x.contains("<xtce:AncillaryData name=\"FlightZen:derived\">2\tvolume&#10;4\tadj</xtce:AncillaryData>"),
+            "{x}"
+        );
+        // Round-trip: expr (and `if`) restored at the same positions.
+        let back = xtce::import(&x, xtce::XtceOptions::default()).unwrap();
+        let b = &back.dictionary;
+        assert_eq!(lint::error_count(&lint::lint(b)), 0, "{:?}", back.notes);
+        let f = |n: &str| b.packets[0].fields.iter().find(|f| f.name == n).unwrap();
+        assert_eq!(
+            f("volume").expr.as_ref().unwrap().to_string(),
+            "rate * 2 + mode"
+        );
+        let adj = f("adj");
+        assert_eq!(adj.expr.as_ref().unwrap().to_string(), "rate - mode");
+        assert_eq!(adj.if_.as_ref().unwrap().to_string(), "mode != 0");
+        assert_eq!(
+            b.packets[0]
+                .fields
+                .iter()
+                .map(|f| f.name.as_str())
+                .collect::<Vec<_>>(),
+            ["mode", "rate", "volume", "gain", "adj", "checksum"]
+        );
+    }
+}
+
+#[test]
 fn generators_handle_odd_names_and_empty_dictionaries() {
     let empty = dict::from_str("[mission]\nname = \"x\"\nversion = \"0.1.0\"\n").unwrap();
     for out in [

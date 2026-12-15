@@ -1,0 +1,68 @@
+# Parity case: derived parameters.
+#
+# `expr = "<expr>"` computes an integer member from earlier members' raws
+# — it carries no wire span and never needs `offset_bits`. Arithmetic is
+# saturating i64, division truncates toward zero, and a member is absent
+# when a divisor is zero or an operand is absent. Every surface — Rust,
+# generated C, generated Python, XTCE round-trip — must decode these
+# captures to the same values.
+
+[mission]
+name = "DRV"
+version = "1.0.0"
+endianness = "big"
+description = "Derived-member parity case (synthetic)"
+
+[[calibration]]
+name = "scale2"
+kind = "poly"
+coeffs = [0.0, 2.0]
+description = "Engineering value is twice the raw"
+
+[[packet]]
+name = "SENSOR"
+apid = 0x060
+secondary_header = "none"
+  [[packet.field]]
+  name = "mode"
+  offset_bits = 0
+  type = "u8"
+  [[packet.field]]
+  name = "rate"
+  offset_bits = 8
+  type = "u16"
+  # Always-present derived: mul + add.
+  [[packet.field]]
+  name = "volume"
+  type = "u32"
+  expr = "rate * 2 + mode"
+  calibration = "scale2"
+  unit = "cm3"
+  # Interior conditional gated on a *derived* source — always-present, so
+  # the source is a legal condition source (FZ019).
+  [[packet.field]]
+  name = "gain"
+  offset_bits = 24
+  type = "u8"
+  if = "volume > 100"
+  # Saturating: rate² clamps into the u8 domain.
+  [[packet.field]]
+  name = "sat"
+  type = "u8"
+  expr = "rate * rate"
+  # Division: absent when `mode` is zero (zero divisor), present with a
+  # zero result when `rate` is zero.
+  [[packet.field]]
+  name = "ratio"
+  type = "i16"
+  expr = "rate / mode"
+  # Conditional derived: absent via `if` when `mode` is zero.
+  [[packet.field]]
+  name = "adj"
+  type = "i16"
+  expr = "rate - mode"
+  if = "mode != 0"
+  [[packet.field]]
+  name = "checksum"
+  offset_bits = 32
+  type = "u16"

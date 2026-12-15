@@ -83,6 +83,7 @@ fn sanitise(d: &mut Dictionary) {
         p.length_bytes = Some(
             p.fields
                 .iter()
+                .filter(|f| f.expr.is_none())
                 .map(|f| f.offset_bits + f.ty.bits())
                 .max()
                 .unwrap_or(0)
@@ -95,7 +96,7 @@ fn sanitise(d: &mut Dictionary) {
                 id,
                 p.fields
                     .iter()
-                    .filter(|f| f.if_.is_none())
+                    .filter(|f| f.if_.is_none() && f.expr.is_none())
                     .map(|f| (&f.name, f.ty)),
             )
         });
@@ -179,6 +180,7 @@ trait Member {
     fn offset(&self) -> u32;
     fn set_offset(&mut self, v: u32);
     fn ty(&self) -> DataType;
+    fn ty_mut(&mut self) -> &mut DataType;
     fn endianness(&self) -> Option<Endianness>;
     fn set_endianness(&mut self, v: Option<Endianness>);
     fn calibration_mut(&mut self) -> &mut Option<CalibrationRef>;
@@ -190,6 +192,10 @@ trait Member {
     fn length_mut(&mut self) -> &mut Option<LenSource>;
     fn cond(&self) -> Option<&Cond>;
     fn cond_mut(&mut self) -> &mut Option<Cond>;
+    /// Derived expression — `Field` only; arguments always report `None`.
+    fn expr(&self) -> Option<&Expr>;
+    /// `Some` slot for `Field`, `None` for `Argument` (no derived args).
+    fn expr_mut(&mut self) -> Option<&mut Option<Expr>>;
 }
 
 impl Member for Field {
@@ -207,6 +213,9 @@ impl Member for Field {
     }
     fn ty(&self) -> DataType {
         self.ty
+    }
+    fn ty_mut(&mut self) -> &mut DataType {
+        &mut self.ty
     }
     fn endianness(&self) -> Option<Endianness> {
         self.endianness
@@ -238,6 +247,12 @@ impl Member for Field {
     fn cond_mut(&mut self) -> &mut Option<Cond> {
         &mut self.if_
     }
+    fn expr(&self) -> Option<&Expr> {
+        self.expr.as_ref()
+    }
+    fn expr_mut(&mut self) -> Option<&mut Option<Expr>> {
+        Some(&mut self.expr)
+    }
 }
 
 impl Member for Argument {
@@ -255,6 +270,9 @@ impl Member for Argument {
     }
     fn ty(&self) -> DataType {
         self.ty
+    }
+    fn ty_mut(&mut self) -> &mut DataType {
+        &mut self.ty
     }
     fn endianness(&self) -> Option<Endianness> {
         self.endianness
@@ -286,6 +304,12 @@ impl Member for Argument {
     fn cond_mut(&mut self) -> &mut Option<Cond> {
         &mut self.if_
     }
+    fn expr(&self) -> Option<&Expr> {
+        None
+    }
+    fn expr_mut(&mut self) -> Option<&mut Option<Expr>> {
+        None
+    }
 }
 
 /// Sequential, non-overlapping layout; little-endian only on whole-octet
@@ -302,30 +326,40 @@ fn sanitise_members<T: Member>(
         m.drop_extras();
         renames.push((m.name().to_string(), format!("f{i}_{}", m.name())));
         m.rename(format!("f{i}_{}", m.name()));
-        let ty = m.ty();
-        if ty.is_text() {
-            // Strings take no calibration, enum or endianness (FZ017).
-            *m.calibration_mut() = None;
-            m.enumeration_mut().clear();
+        // A derived member carries no wire layout: no offset, no byte
+        // order. Its type must be integer (FZ020); calibration, enum and
+        // unit remain value-space attributes like any other member's.
+        if m.expr().is_some() {
             m.set_endianness(None);
+            if !matches!(m.ty(), DataType::Uint(_) | DataType::Int(_)) {
+                *m.ty_mut() = DataType::Uint(16);
+            }
+        } else {
+            let ty = m.ty();
+            if ty.is_text() {
+                // Strings take no calibration, enum or endianness (FZ017).
+                *m.calibration_mut() = None;
+                m.enumeration_mut().clear();
+                m.set_endianness(None);
+            }
+            let bits = ty.bits();
+            let mut endian = m.endianness().unwrap_or(mission_endian);
+            // Endianness works per element for arrays.
+            let ebits = ty.elem_dtype().bits();
+            if ebits <= 8 || ty.is_text() {
+                endian = Endianness::Big;
+                m.set_endianness(None);
+            } else if endian == Endianness::Little && ebits % 8 != 0 {
+                // Little-endian requires whole octets; force big instead.
+                endian = Endianness::Big;
+                m.set_endianness(Some(Endianness::Big));
+            }
+            if endian == Endianness::Little || ty.is_text() {
+                cursor = cursor.div_ceil(8) * 8;
+            }
+            m.set_offset(cursor);
+            cursor += bits;
         }
-        let bits = ty.bits();
-        let mut endian = m.endianness().unwrap_or(mission_endian);
-        // Endianness works per element for arrays.
-        let ebits = ty.elem_dtype().bits();
-        if ebits <= 8 || ty.is_text() {
-            endian = Endianness::Big;
-            m.set_endianness(None);
-        } else if endian == Endianness::Little && ebits % 8 != 0 {
-            // Little-endian requires whole octets; force big instead.
-            endian = Endianness::Big;
-            m.set_endianness(Some(Endianness::Big));
-        }
-        if endian == Endianness::Little || ty.is_text() {
-            cursor = cursor.div_ceil(8) * 8;
-        }
-        m.set_offset(cursor);
-        cursor += bits;
         match m.calibration_mut() {
             Some(r @ CalibrationRef::Named(_)) => {
                 if let CalibrationRef::Named(n) = r {
@@ -339,6 +373,7 @@ fn sanitise_members<T: Member>(
             Some(CalibrationRef::Inline(c)) => fix_calibration(c),
             _ => {}
         }
+        let ty = m.ty();
         fix_enum(m.enumeration_mut(), ty);
         // XTCE keeps a unit only as element text: blank is absent and outer
         // whitespace is trimmed on the way back.
@@ -348,7 +383,8 @@ fn sanitise_members<T: Member>(
             None => {}
         }
     }
-    // Length and condition sources name an earlier member: chase the renames.
+    // Length, condition and expression sources name an earlier member:
+    // chase the renames.
     for m in members.iter_mut() {
         if let Some(LenSource::Member(n)) = m.length_mut() {
             if let Some((_, new)) = renames.iter().find(|(old, _)| old == n) {
@@ -359,6 +395,13 @@ fn sanitise_members<T: Member>(
             if let Some((_, new)) = renames.iter().find(|(old, _)| old == &c.member) {
                 c.member = new.clone();
             }
+        }
+        if let Some(Some(e)) = m.expr_mut() {
+            e.members_mut(|n| {
+                if let Some((_, new)) = renames.iter().find(|(old, _)| old == n) {
+                    *n = new.clone();
+                }
+            });
         }
     }
 }
@@ -446,29 +489,22 @@ fn rand_text(next: &mut impl FnMut() -> u64, octets: u16) -> Raw {
 
 /// Writes random raw values into each member's position — the `id` member
 /// always carries the expected value — and returns `(name, ty, raw)` per
-/// decoded value (one entry per array element too).
-/// Raw value an earlier member carries on the wire, for `length`/`if`
-/// source reads — mirrors what the decoder evaluates.
-fn member_raw<T: Member>(
-    buf: &[u8],
-    members: &[T],
-    upto: usize,
-    name: &str,
-    mission_endian: Endianness,
-) -> Option<i128> {
-    members[..upto]
-        .iter()
-        .find(|s| s.name() == name)
-        .and_then(|s| {
-            bits::read(
-                buf,
-                s.offset() as u64,
-                s.ty(),
-                s.endianness().unwrap_or(mission_endian),
-            )
-            .ok()
-        })
-        .and_then(|r| r.as_i128())
+/// decoded value (one entry per array element too). `drawn` mirrors the
+/// decoder: the scalar raw each earlier member produced, whether it came
+/// from the wire or from a derived expression — `length`, `if` and `expr`
+/// sources all read through it.
+/// Saturate an `i64` expression result into the member's integer type —
+/// mirrors `decode::sat_raw`.
+fn sat_raw(v: i64, ty: DataType) -> Raw {
+    match ty {
+        DataType::Uint(64) => Raw::Uint(v.max(0) as u64),
+        DataType::Uint(n) => Raw::Uint(v.clamp(0, ((1u64 << n) - 1) as i64) as u64),
+        DataType::Int(n) => {
+            let half = 1i64 << (n - 1);
+            Raw::Int(v.clamp(-half, half - 1))
+        }
+        _ => unreachable!("lint restricts expr members to integers"),
+    }
 }
 
 fn fill_members<T: Member>(
@@ -480,31 +516,43 @@ fn fill_members<T: Member>(
 ) -> Vec<(String, DataType, Raw)> {
     let max_end = members
         .iter()
+        .filter(|m| m.expr().is_none())
         .map(|m| m.offset() + m.ty().bits())
         .max()
         .unwrap_or(0);
+    let mut drawn = std::collections::BTreeMap::new();
     let mut out = Vec::new();
-    for (mi, m) in members.iter().enumerate() {
+    for m in members.iter() {
         let ty = m.ty();
         let endian = m.endianness().unwrap_or(mission_endian);
         // A conditional member whose source fails is absent: an interior
         // member keeps its (untouched) span; the wire-last member's span
         // falls off the end of the image.
         if let Some(c) = m.cond() {
-            if !member_raw(buf, members, mi, &c.member, mission_endian).is_some_and(|v| c.test(v)) {
-                if m.offset() + ty.bits() == max_end {
+            if !drawn.get(&c.member).is_some_and(|&v| c.test(v)) {
+                if m.expr().is_none() && m.offset() + ty.bits() == max_end {
                     buf.truncate(m.offset().div_ceil(8) as usize);
                 }
                 continue;
             }
         }
+        // A derived member evaluates over earlier members' raws and emits
+        // a value without touching the wire; failure means absent.
+        if let Some(e) = m.expr() {
+            if let Some(v) = e.eval(&mut |n| drawn.get(n).and_then(|&v| i64::try_from(v).ok())) {
+                let r = sat_raw(v, ty);
+                drawn.insert(m.name().to_string(), r.as_i128().unwrap());
+                out.push((m.name().to_string(), ty, r));
+            }
+            continue;
+        }
         // A `Member`-sourced variable member decodes the count its source
         // member carries — read back what was written and clamp like the
         // decoder does. `RestOfPacket` always sees the whole cap span here.
         let runtime = match m.length() {
-            Some(LenSource::Member(name)) => member_raw(buf, members, mi, name, mission_endian)
-                .filter(|&n| n >= 0)
-                .map(|n| n as u64),
+            Some(LenSource::Member(name)) => {
+                drawn.get(name).filter(|&&n| n >= 0).map(|&n| n as u64)
+            }
             _ => None,
         };
         match ty {
@@ -546,6 +594,9 @@ fn fill_members<T: Member>(
                     }
                 }
                 bits::write(buf, m.offset() as u64, ty, endian, r.clone()).unwrap();
+                if let Some(v) = r.as_i128() {
+                    drawn.insert(m.name().to_string(), v);
+                }
                 out.push((m.name().to_string(), ty, r));
             }
         }

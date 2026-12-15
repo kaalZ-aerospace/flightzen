@@ -83,11 +83,20 @@ const CASES: &[(&str, Case)] = &[
             golden: include_str!("../../../fixtures/parity/cond/golden.jsonl"),
         },
     ),
+    (
+        "derived",
+        Case {
+            dict: include_str!("../../../fixtures/parity/derived/dict.flightzen"),
+            capture: include_str!("../../../fixtures/parity/derived/capture.hex"),
+            golden: include_str!("../../../fixtures/parity/derived/golden.jsonl"),
+        },
+    ),
 ];
 
 /// One decoded event as the generated-code drivers see it.
-/// `(member name, type, length source, conditional, calibrated,
-/// enumerated)` in dictionary order.
+/// `(member name, type, length source, maybe-absent, calibrated,
+/// enumerated)` in dictionary order — "maybe-absent" covers both `if` and
+/// `expr` members, which generated code exposes behind a presence gate.
 type MemberRow<'d> = (&'d str, DataType, Option<&'d LenSource>, bool, bool, bool);
 
 struct Route<'d> {
@@ -126,7 +135,7 @@ fn routed<'d>(d: &'d Dictionary, bytes: &[u8]) -> Vec<Route<'d>> {
                             f.name.as_str(),
                             f.ty,
                             f.length.as_ref(),
-                            f.if_.is_some(),
+                            f.if_.is_some() || f.expr.is_some(),
                             f.calibration.is_some(),
                             !f.enumeration.is_empty(),
                         )

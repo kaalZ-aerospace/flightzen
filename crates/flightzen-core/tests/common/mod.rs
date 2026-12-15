@@ -157,6 +157,7 @@ pub fn field() -> impl Strategy<Value = Field> {
                 endianness,
                 length: None,
                 if_: None,
+                expr: None,
                 calibration,
                 unit,
                 limits,
@@ -230,6 +231,40 @@ fn apply_cond<T: CondMember>(members: &mut [T], mode: u8, op_idx: u8, value: i64
     }
 }
 
+/// `expr` injection for generated fields — packets only (arguments are
+/// never derived). Member 0 becomes the u8 operand source; the mode picks
+/// the expression shape, covering add/mul/div, a derived-from-derived
+/// chain and the absent path.
+fn apply_expr(fields: &mut [Field], mode: u8, cval: i64) {
+    if mode == 0 || fields.len() < 2 {
+        return;
+    }
+    fields[0].ty = DataType::Uint(8);
+    let src = fields[0].name.clone();
+    let parse = |s: String| Expr::parse(&s).unwrap();
+    fn derive(f: &mut Field, e: Expr) {
+        f.ty = DataType::Uint(12);
+        f.offset_bits = 0;
+        f.endianness = None;
+        f.length = None;
+        f.expr = Some(e);
+    }
+    match mode {
+        1 => derive(fields.last_mut().unwrap(), parse(format!("{src} + {cval}"))),
+        2 => derive(fields.last_mut().unwrap(), parse(format!("{src} / {src}"))),
+        _ => {
+            // Chain: member 1 derives `src * src` (saturates into u12);
+            // the last member derives from member 1, so an absent operand
+            // (member 1 is often conditional) propagates.
+            let mid = fields[1].name.clone();
+            derive(&mut fields[1], parse(format!("{src} * {src}")));
+            if fields.len() >= 3 {
+                derive(fields.last_mut().unwrap(), parse(format!("{mid} - {src}")));
+            }
+        }
+    }
+}
+
 fn id_match() -> impl Strategy<Value = Option<IdMatch>> {
     proptest::option::of(
         (name(), 0u64..=i64::MAX as u64).prop_map(|(field, value)| IdMatch { field, value }),
@@ -258,7 +293,7 @@ pub fn packet() -> impl Strategy<Value = Packet> {
         proptest::option::of(text()),
         proptest::collection::vec(field(), 0..4),
         id_match(),
-        (0u8..=2, 0u8..4, 0u8..6, -2i64..4),
+        (0u8..=2, 0u8..4, 0u8..6, -2i64..4, 0u8..=3),
     )
         .prop_map(
             |(
@@ -273,7 +308,7 @@ pub fn packet() -> impl Strategy<Value = Packet> {
                 description,
                 mut fields,
                 id,
-                (varlen, cond, cop, cval),
+                (varlen, cond, cop, cval, expr),
             )| {
                 if varlen == 1 && fields.len() >= 2 {
                     let source = fields[0].name.clone();
@@ -288,6 +323,7 @@ pub fn packet() -> impl Strategy<Value = Packet> {
                     }
                 }
                 apply_cond(&mut fields, cond, cop, cval);
+                apply_expr(&mut fields, expr, cval);
                 Packet {
                     name,
                     apid,
