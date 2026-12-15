@@ -165,7 +165,7 @@ proptest! {
             f.extend_from_slice(&c.to_be_bytes());
             let frame = TmFrame::parse(&f, &cfg).unwrap();
             prop_assert!(frame.crc_ok());
-            ex.push(&frame, &mut ev);
+            ex.push(&frame.view(), &mut ev);
         }
         let got: Vec<Vec<u8>> = ev.into_iter().filter_map(|e| match e {
             VcEvent::Packet(p) if PrimaryHeader::parse(&p).unwrap().apid != 0x7FF => Some(p),
@@ -182,7 +182,7 @@ proptest! {
         for (_, r) in PacketIter::new(&bytes) { let _ = r; }
         let d = kz();
         let _ = Decoder::new(d).decode_packets(&bytes);
-        let cfg = d.mission.tm_frame.unwrap();
+        let cfg = d.mission.frame.unwrap();
         let _ = Decoder::new(d).decode_frames(&bytes, &cfg);
         for mode in [Mode::Auto, Mode::Packets, Mode::Frames] {
             let _ = explain(&bytes, Some(d), mode).to_text();
@@ -192,7 +192,12 @@ proptest! {
             for (ocf, fecf, asm) in [(false, false, false), (true, true, true), (false, true, false)] {
                 let cfg = TmFrameConfig { length: len, ocf, fecf, asm };
                 let _ = TmFrame::parse(&bytes, &cfg);
-                let _ = Decoder::new(d).decode_frames(&bytes, &cfg);
+                let _ = Decoder::new(d).decode_frames(&bytes, &FrameConfig::Tm(cfg));
+                for (insert_zone, fhec) in [(0u8, false), (7, true)] {
+                    let acfg = AosFrameConfig { length: len, insert_zone, fhec, ocf, fecf, asm };
+                    let _ = flightzen_core::aos::AosFrame::parse(&bytes, &acfg);
+                    let _ = Decoder::new(d).decode_frames(&bytes, &FrameConfig::Aos(acfg));
+                }
             }
         }
     }
@@ -210,7 +215,7 @@ proptest! {
             }
             b.truncate(cut.index(b.len() + 1));
             let ev = if frames {
-                Decoder::new(d).decode_frames(&b, &d.mission.tm_frame.unwrap())
+                Decoder::new(d).decode_frames(&b, &d.mission.frame.unwrap())
             } else {
                 Decoder::new(d).decode_packets(&b)
             };

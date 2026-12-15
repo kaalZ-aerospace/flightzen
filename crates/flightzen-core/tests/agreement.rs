@@ -39,8 +39,12 @@ use std::collections::BTreeSet;
 /// dedicated lint tests cover — what this harness exercises is wire semantics
 /// (offsets, types, endianness, calibrations, enums, ids, headers, crc).
 fn sanitise(d: &mut Dictionary) {
-    if let Some(f) = &mut d.mission.tm_frame {
-        f.length = f.length.max(16);
+    match &mut d.mission.frame {
+        Some(FrameConfig::Tm(f)) => f.length = f.length.max(16),
+        Some(FrameConfig::Aos(a)) => {
+            a.length = a.length.max(flightzen_core::aos::overhead(a) as u16 + 1)
+        }
+        None => {}
     }
     // A PUS time field is an integer parameter like any other: past 8 octets
     // it exceeds the 64-bit integer domain the model (and XTCE re-import)
@@ -885,7 +889,7 @@ proptest! {
         // Keys outside the XTCE 1.2 boundary are stripped before comparing;
         // they are documented as dropped (docs/claims.md).
         let mut x = d.clone();
-        x.mission.tm_frame = None;
+        x.mission.frame = None;
         x.mission.spacecraft_id = None;
         for p in &mut x.packets {
             p.length_bytes = None;

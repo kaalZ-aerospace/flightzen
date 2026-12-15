@@ -454,16 +454,34 @@ pub fn dictionary() -> impl Strategy<Value = Dictionary> {
             }
         )),
     ];
-    let frame = proptest::option::of(
+    let frame = proptest::option::of(prop_oneof![
         (7u16..=2048, any::<bool>(), any::<bool>(), any::<bool>()).prop_map(
-            |(length, ocf, fecf, asm)| TmFrameConfig {
+            |(length, ocf, fecf, asm)| FrameConfig::Tm(TmFrameConfig {
                 length,
                 ocf,
                 fecf,
                 asm,
-            },
+            }),
         ),
-    );
+        (
+            9u16..=2048,
+            0u8..=8,
+            any::<bool>(),
+            any::<bool>(),
+            any::<bool>(),
+            any::<bool>()
+        )
+            .prop_map(
+                |(length, insert_zone, fhec, ocf, fecf, asm)| FrameConfig::Aos(AosFrameConfig {
+                    length,
+                    insert_zone,
+                    fhec,
+                    ocf,
+                    fecf,
+                    asm,
+                }),
+            ),
+    ]);
     (
         name(),
         (0u64..1000, 0u64..1000, 0u64..1000),
@@ -493,7 +511,7 @@ pub fn dictionary() -> impl Strategy<Value = Dictionary> {
                 little,
                 time_code,
                 spacecraft_id,
-                tm_frame,
+                frame,
                 description,
                 calibrations,
                 packets,
@@ -510,7 +528,7 @@ pub fn dictionary() -> impl Strategy<Value = Dictionary> {
                     },
                     time_code,
                     spacecraft_id,
-                    tm_frame,
+                    frame,
                     description,
                 },
                 calibrations,

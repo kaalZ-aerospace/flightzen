@@ -87,7 +87,7 @@ fn nominal_packets() {
 #[test]
 fn nominal_frames_match_packets() {
     let d = dictionary();
-    let cfg = d.mission.tm_frame.unwrap();
+    let cfg = d.mission.frame.unwrap();
     let bytes = hex::decode(&fixture("frames/nominal.hex")).unwrap();
     let events = Decoder::new(&d).decode_frames(&bytes, &cfg);
     assert!(
@@ -125,7 +125,7 @@ fn fault_packets() {
 #[test]
 fn fault_frames() {
     let d = dictionary();
-    let cfg = d.mission.tm_frame.unwrap();
+    let cfg = d.mission.frame.unwrap();
     let bytes = hex::decode(&fixture("frames/faults.hex")).unwrap();
     let events = Decoder::new(&d).decode_frames(&bytes, &cfg);
     for r in rows("frames/faults.expected.tsv") {

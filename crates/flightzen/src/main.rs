@@ -6,7 +6,7 @@ use flightzen_core::decode::{Decoder, Event};
 use flightzen_core::lint;
 use flightzen_core::{
     book, cheader, codegen, dict, diff, eds, explain, fprime, hex, icd, json, report, sig, sim, tm,
-    verify, xtce, Dictionary, Endianness, TimeCode, Version,
+    verify, xtce, Dictionary, Endianness, FrameConfig, TimeCode, Version,
 };
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
@@ -50,7 +50,7 @@ Usage:
 
 Input for decode and verify is hex text by default (whitespace and #
 comments ignored); use --binary for raw bytes. --frames reads ASM/TM
-frames as laid out in [mission].tm_frame.
+frames as laid out in [mission].tm_frame or aos_frame.
 
 gen writes code from the dictionary: a C99 header, a Python 3 module (stdlib
 only) or an XTCE 1.2 document. It refuses a dictionary with lint errors.
@@ -81,7 +81,7 @@ when no NAME is given, or the named packets and commands. Values are
 seeded (--seed makes runs reproducible), honour enums, id matches,
 defaults and limit/range bands. Output is hex text — `sim | decode`
 pipelines directly — or raw bytes with --binary. --frames packs the
-telemetry into TM frames per [mission].tm_frame.
+telemetry into TM or AOS frames per [mission].tm_frame or aos_frame.
 
 Exit codes: 0 ok, 1 findings (lint errors, breaking or under-versioned diff,
 anomalies with --fail-on-anomaly, fmt --check differences, verify
@@ -411,9 +411,9 @@ fn decode_events<'d>(
     let mut dec = Decoder::new(d);
     dec.keep_idle = keep_idle;
     let events = if frames {
-        let cfg = d.mission.tm_frame.ok_or_else(|| {
+        let cfg = d.mission.frame.ok_or_else(|| {
             input_err(format!(
-                "{dict_path}: --frames needs [mission].tm_frame in the dictionary"
+                "{dict_path}: --frames needs [mission].tm_frame or aos_frame in the dictionary"
             ))
         })?;
         dec.decode_frames(&bytes, &cfg)
@@ -560,9 +560,7 @@ fn cmd_sim(mut a: Args) -> CliResult {
     let vcid = match &vcid_arg {
         Some(s) => s
             .parse::<u8>()
-            .ok()
-            .filter(|v| *v < 8)
-            .ok_or_else(|| usage_err(format!("--vcid `{s}` must be 0..=7")))?,
+            .map_err(|_| usage_err(format!("--vcid `{s}` is not an octet")))?,
         None => 0,
     };
     if vcid_arg.is_some() && !frames {
@@ -599,11 +597,18 @@ fn cmd_sim(mut a: Args) -> CliResult {
                 "--frames carries telemetry; commands cannot be framed",
             ));
         }
-        let cfg = d.mission.tm_frame.ok_or_else(|| {
+        let cfg = d.mission.frame.ok_or_else(|| {
             input_err(format!(
-                "{dict_path}: --frames needs [mission].tm_frame in the dictionary"
+                "{dict_path}: --frames needs [mission].tm_frame or aos_frame in the dictionary"
             ))
         })?;
+        let max_vc = match &cfg {
+            FrameConfig::Tm(_) => 7,
+            FrameConfig::Aos(_) => 63,
+        };
+        if vcid > max_vc {
+            return Err(usage_err(format!("--vcid {vcid} exceeds 0..={max_vc}")));
+        }
         let _ = d.mission.spacecraft_id.ok_or_else(|| {
             input_err(format!(
                 "{dict_path}: --frames needs [mission].spacecraft_id in the dictionary"
@@ -653,7 +658,7 @@ fn cmd_sim(mut a: Args) -> CliResult {
         // One hex line per frame; chunk length covers the optional ASM.
         Some(cfg) => {
             let stream = sim::frames(&cfg, d.mission.spacecraft_id.unwrap_or(0), vcid, &packets);
-            let flen = cfg.length as usize + if cfg.asm { tm::ASM.len() } else { 0 };
+            let flen = cfg.length() as usize + if cfg.asm() { tm::ASM.len() } else { 0 };
             for f in stream.chunks(flen) {
                 let _ = writeln!(s, "{}", hex::encode(f));
             }
