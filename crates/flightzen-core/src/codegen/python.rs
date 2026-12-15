@@ -214,6 +214,27 @@ def _table(points, raw: float) -> float:
         v = d.mission.version,
     );
 
+    // Saturating int64 helpers for `expr` members — same order and same
+    // saturation as FlightZen's decoder on every surface.
+    if defs(d)
+        .iter()
+        .any(|def| def.items.iter().any(|it| it.expr.is_some()))
+    {
+        let _ = write!(
+            o,
+            "
+def _fzsat(v: int) -> int:
+    return -(1 << 63) if v < -(1 << 63) else (1 << 63) - 1 if v > (1 << 63) - 1 else v
+
+
+def _fzdiv(a: int, b: int) -> int:
+    q = abs(a) // abs(b)
+    return -q if (a < 0) != (b < 0) else q
+
+"
+        );
+    }
+
     let mut classes = BTreeSet::new();
     let mut tm = Vec::new();
     let mut tc = Vec::new();
@@ -454,8 +475,8 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>) {
             },
             _ => zero,
         };
-        // Conditional members decode to None when absent.
-        let (ty, init) = if it.cond.is_some() {
+        // Conditional and derived members decode to None when absent.
+        let (ty, init) = if it.cond.is_some() || it.expr.is_some() {
             (format!("Optional[{ty}]"), "None".into())
         } else {
             (ty.to_string(), init)
@@ -511,6 +532,81 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>) {
                 let _ = writeln!(o, "        {c}");
             }
             let count_expr = it.length.as_ref().map(|_| format!("_n{i}"));
+            if let Some(e) = it.expr {
+                // A derived member reads nothing — a nested function keeps
+                // the absent paths (condition, operand, zero divisor) local.
+                let _ = writeln!(o, "        def _e{i}() -> Optional[int]:");
+                if let Some(c) = &it.cond {
+                    let j = def
+                        .items
+                        .iter()
+                        .position(|x| x.name == c.member)
+                        .unwrap_or(0);
+                    let _ = writeln!(
+                        o,
+                        "            if not (_v{j} {} {}): return None",
+                        c.op.as_str(),
+                        c.value
+                    );
+                }
+                let mut seen = BTreeSet::new();
+                for n in e.members() {
+                    if !seen.insert(n) {
+                        continue;
+                    }
+                    let j = def.items.iter().position(|x| x.name == n).unwrap_or(0);
+                    let op = &def.items[j];
+                    if op.cond.is_some() || op.expr.is_some() {
+                        let _ = writeln!(o, "            if _v{j} is None: return None");
+                    }
+                }
+                // Post-order; leaves are `_v{j}` or literals, Bin nodes are
+                // `_t{k}` temps.
+                let mut temps = 0usize;
+                fn node(e: &Expr, def: &Def<'_>, o: &mut String, temps: &mut usize) -> String {
+                    match e {
+                        Expr::Lit(v) => v.to_string(),
+                        Expr::Member(n) => format!(
+                            "_v{}",
+                            def.items
+                                .iter()
+                                .position(|x| x.name == n.as_str())
+                                .unwrap_or(0)
+                        ),
+                        Expr::Bin(op, a, b) => {
+                            let sa = node(a, def, o, temps);
+                            let sb = node(b, def, o, temps);
+                            let k = *temps;
+                            *temps += 1;
+                            match op {
+                                ArithOp::Div => {
+                                    let _ = writeln!(
+                                        o,
+                                        "            if ({sb}) == 0: return None\n            _t{k} = _fzsat(_fzdiv({sa}, {sb}))"
+                                    );
+                                }
+                                _ => {
+                                    let _ = writeln!(
+                                        o,
+                                        "            _t{k} = _fzsat(({sa}) {} ({sb}))",
+                                        op.as_str()
+                                    );
+                                }
+                            }
+                            format!("_t{k}")
+                        }
+                    }
+                }
+                let root = node(e, def, o, &mut temps);
+                let (lo, hi) = it.ty.raw_range();
+                let _ = writeln!(
+                    o,
+                    "            return min({hi}, max({lo}, {root}))\n        _v{i} = _e{i}()",
+                    hi = hi.min(i64::MAX as f64) as i64,
+                    lo = lo as i64
+                );
+                continue;
+            }
             let mut d = member_decode(it, count_expr.as_deref());
             if let Some(c) = &it.cond {
                 let j = def
@@ -566,6 +662,7 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>) {
     let max_end = def
         .items
         .iter()
+        .filter(|it| it.expr.is_none())
         .map(|it| it.offset_bits as u64 + it.ty.bits() as u64)
         .max()
         .unwrap_or(0);
@@ -599,6 +696,9 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>) {
         tail_need.unwrap_or_else(|| "self.DATA_BYTES".into())
     );
     for (i, (it, f)) in def.items.iter().zip(&names).enumerate() {
+        if it.expr.is_some() {
+            continue; // derived members carry no wire span
+        }
         let count = it.length.as_ref().map(|_| format!("_n{i}"));
         let body = member_encode(it, f, count.as_deref());
         if it.cond.is_some() {
@@ -630,7 +730,7 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>) {
             (None, false) if it.ty.count().is_some() => format!("[None] * len(self.{f})"),
             (None, false) => "None".into(),
         };
-        if it.cond.is_some() && !it.ty.is_text() {
+        if (it.cond.is_some() || it.expr.is_some()) && !it.ty.is_text() {
             v = format!("(None if self.{f} is None else {v})");
         }
         eng_lines.push(format!("            {}: {v},", lit(f)));

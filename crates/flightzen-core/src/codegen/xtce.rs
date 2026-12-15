@@ -195,6 +195,15 @@ fn item_ancillary(xtce_name: &str, it: &Item<'_>, cap: Option<u16>) -> Option<St
             esc(&c.to_string())
         );
     }
+    // XTCE has no derived-parameter concept — the expression rides as
+    // ancillary data on the parameter, and the container carries no entry.
+    if let Some(e) = it.expr {
+        let _ = write!(
+            s,
+            "<xtce:AncillaryData name=\"FlightZen:expr\">{}</xtce:AncillaryData>",
+            esc(&e.to_string())
+        );
+    }
     // A native `DynamicValue` array bound carries no maximum, so the cap
     // needs its own ancillary for the round-trip back to `u8[N]`-style types.
     if let Some(c) = cap {
@@ -372,6 +381,7 @@ fn type_elems(
                 endianness: it.endianness,
                 length: None,
                 cond: None,
+                expr: None,
                 tail: false,
                 calibration: it.calibration,
                 calibration_name: it.calibration_name,
@@ -699,8 +709,28 @@ fn gen(d: &Dictionary, v13: bool) -> String {
                 esc(desc)
             );
         }
+        // Derived members have no entry, so the container records their
+        // declaration positions for the importer to splice back.
+        let derived: Vec<String> = p
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| it.expr.is_some())
+            .map(|(i, _)| format!("{i}\t{}", pnames[&(di, i)]))
+            .collect();
+        if !derived.is_empty() {
+            let _ = writeln!(
+                o,
+                "        <xtce:AncillaryDataSet><xtce:AncillaryData name=\"FlightZen:derived\">{}</xtce:AncillaryData></xtce:AncillaryDataSet>",
+                esc(&derived.join("\n"))
+            );
+        }
         o.push_str("        <xtce:EntryList>\n");
-        let mut order: Vec<usize> = (0..p.items.len()).collect();
+        // Derived members produce no entry — their value is computed, not
+        // on the wire (`FlightZen:expr` ancillary records how).
+        let mut order: Vec<usize> = (0..p.items.len())
+            .filter(|&i| p.items[i].expr.is_none())
+            .collect();
         order.sort_by_key(|&i| (p.items[i].offset_bits, i));
         let wire_last = order.last().copied().unwrap_or(usize::MAX);
         let mut cursor = 0u32;

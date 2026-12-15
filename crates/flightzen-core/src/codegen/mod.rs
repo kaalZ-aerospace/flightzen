@@ -31,7 +31,11 @@ pub(crate) struct Item<'d> {
     pub length: Option<&'d LenSource>,
     /// Presence condition (`if = "src op v"`), referencing an earlier item.
     pub cond: Option<&'d Cond>,
-    /// Last declared member: a variable tail may end before its cap.
+    /// Derived expression (`expr = "a * 2"`): the item has no wire span —
+    /// the decoders compute it from earlier items' raws.
+    pub expr: Option<&'d Expr>,
+    /// Last member *on the wire* (derived items carry no span): a variable
+    /// tail may end before its cap.
     pub tail: bool,
     pub calibration: Option<&'d Calibration>,
     pub calibration_name: Option<&'d str>,
@@ -61,6 +65,7 @@ impl Def<'_> {
     pub fn data_bytes(&self) -> u32 {
         self.items
             .iter()
+            .filter(|i| i.expr.is_none())
             .map(|i| i.offset_bits as u64 + i.ty.bits() as u64)
             .max()
             .unwrap_or(0)
@@ -73,6 +78,7 @@ impl Def<'_> {
     pub fn min_data_bytes(&self) -> u32 {
         self.items
             .iter()
+            .filter(|i| i.expr.is_none())
             .map(|i| {
                 if i.tail && (i.length.is_some() || i.cond.is_some()) {
                     i.offset_bits as u64
@@ -105,28 +111,31 @@ pub(crate) fn defs(d: &Dictionary) -> Vec<Def<'_>> {
             secondary_header: p.secondary_header,
             id: p.id.as_ref(),
             description: p.description.as_deref(),
-            items: p
-                .fields
-                .iter()
-                .enumerate()
-                .map(|(i, f)| Item {
-                    name: &f.name,
-                    offset_bits: f.offset_bits,
-                    ty: f.ty,
-                    endianness: f.endianness.unwrap_or(d.mission.endianness),
-                    length: f.length.as_ref(),
-                    cond: f.if_.as_ref(),
-                    tail: i + 1 == p.fields.len(),
-                    calibration: f.calibration.as_ref().and_then(|c| d.resolve(c)),
-                    calibration_name: cal_name(&f.calibration),
-                    unit: f.unit.as_deref(),
-                    enumeration: &f.enumeration,
-                    limits: f.limits,
-                    range: None,
-                    default: None,
-                    description: f.description.as_deref(),
-                })
-                .collect(),
+            items: {
+                let last_wire = p.fields.iter().rposition(|f| f.expr.is_none());
+                p.fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| Item {
+                        name: &f.name,
+                        offset_bits: f.offset_bits,
+                        ty: f.ty,
+                        endianness: f.endianness.unwrap_or(d.mission.endianness),
+                        length: f.length.as_ref(),
+                        cond: f.if_.as_ref(),
+                        expr: f.expr.as_ref(),
+                        tail: Some(i) == last_wire,
+                        calibration: f.calibration.as_ref().and_then(|c| d.resolve(c)),
+                        calibration_name: cal_name(&f.calibration),
+                        unit: f.unit.as_deref(),
+                        enumeration: &f.enumeration,
+                        limits: f.limits,
+                        range: None,
+                        default: None,
+                        description: f.description.as_deref(),
+                    })
+                    .collect()
+            },
         });
     }
     for c in &d.commands {
@@ -150,6 +159,7 @@ pub(crate) fn defs(d: &Dictionary) -> Vec<Def<'_>> {
                     endianness: a.endianness.unwrap_or(d.mission.endianness),
                     length: a.length.as_ref(),
                     cond: a.if_.as_ref(),
+                    expr: None,
                     tail: i + 1 == c.args.len(),
                     calibration: a.calibration.as_ref().and_then(|c| d.resolve(c)),
                     calibration_name: cal_name(&a.calibration),

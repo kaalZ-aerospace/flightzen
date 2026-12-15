@@ -112,6 +112,40 @@ static inline double {p}_table(const double (*pt)[2], size_t n, double raw) {{
 "
     );
 
+    // Saturating int64 helpers for derived members — only emitted when a
+    // dictionary has one.
+    if defs(d)
+        .iter()
+        .any(|def| def.items.iter().any(|it| it.expr.is_some()))
+    {
+        let _ = writeln!(
+            o,
+            "/* Saturating int64 arithmetic for `expr` members — the same order\n * and the same saturation as FlightZen's decoder on every platform. */\n\
+             static inline int64_t {p}_sat_add(int64_t a, int64_t b) {{\n\
+             \x20   if (b > 0 && a > INT64_MAX - b) return INT64_MAX;\n\
+             \x20   if (b < 0 && a < INT64_MIN - b) return INT64_MIN;\n\
+             \x20   return a + b;\n\
+             }}\n\
+             static inline int64_t {p}_sat_sub(int64_t a, int64_t b) {{\n\
+             \x20   if (b < 0 && a > INT64_MAX + b) return INT64_MAX;\n\
+             \x20   if (b > 0 && a < INT64_MIN + b) return INT64_MIN;\n\
+             \x20   return a - b;\n\
+             }}\n\
+             static inline int64_t {p}_sat_mul(int64_t a, int64_t b) {{\n\
+             \x20   if (a > 0) {{ if (b > 0) {{ if (a > INT64_MAX / b) return INT64_MAX; }} else {{ if (b < INT64_MIN / a) return INT64_MIN; }} }}\n\
+             \x20   else {{ if (b > 0) {{ if (a < INT64_MIN / b) return INT64_MIN; }} else if (a != 0 && b < INT64_MAX / a) return INT64_MAX; }}\n\
+             \x20   return a * b;\n\
+             }}\n\
+             static inline int64_t {p}_sat_div(int64_t a, int64_t b) {{\n\
+             \x20   if (a == INT64_MIN && b == -1) return INT64_MAX;\n\
+             \x20   return a / b;\n\
+             }}\n\
+             static inline int64_t {p}_clamp_i64(int64_t v, int64_t lo, int64_t hi) {{\n\
+             \x20   return v < lo ? lo : v > hi ? hi : v;\n\
+             }}\n"
+        );
+    }
+
     // Named calibrations.
     let mut cal_ids = BTreeSet::new();
     let mut cal_fn: Vec<(String, String)> = Vec::new();
@@ -309,6 +343,106 @@ fn it_idx(def: &Def<'_>, it: &super::Item<'_>) -> usize {
         .unwrap_or(0)
 }
 
+/// Emits `static inline int {t}_{f}_eval(const {t}_t *s, int64_t *res)` for
+/// a derived member: returns 1 and writes the i64 result when the member
+/// is present (its `if` holds, every operand is present, no zero divisor),
+/// 0 otherwise. Works on `out` in decode and on `in` in encode — operand
+/// reads recurse through other members' `_eval` or `_present` exactly as
+/// the FlightZen decoder's semantics define.
+fn emit_eval(
+    o: &mut String,
+    p: &str,
+    t: &str,
+    def: &Def<'_>,
+    names: &[String],
+    it: &super::Item<'_>,
+    f: &str,
+) {
+    let Some(e) = it.expr else { return };
+    let mut body = String::new();
+    let mut temps = 0usize;
+    // Post-order emission; returns the temp holding the node's value.
+    fn node(
+        e: &Expr,
+        p: &str,
+        t: &str,
+        def: &Def<'_>,
+        names: &[String],
+        body: &mut String,
+        temps: &mut usize,
+    ) -> usize {
+        let k = *temps;
+        *temps += 1;
+        match e {
+            Expr::Lit(v) => {
+                let _ = writeln!(body, "    e{k} = INT64_C({v});");
+            }
+            Expr::Member(n) => {
+                let j = def
+                    .items
+                    .iter()
+                    .position(|x| x.name == n.as_str())
+                    .unwrap_or(0);
+                let op = &def.items[j];
+                if op.expr.is_some() {
+                    let _ = writeln!(body, "    if (!{t}_{}_eval(s, &e{k})) return 0;", names[j]);
+                } else {
+                    if op.cond.is_some() {
+                        let _ = writeln!(body, "    if (!s->{}_present) return 0;", names[j]);
+                    }
+                    let _ = writeln!(body, "    e{k} = (int64_t)s->{};", names[j]);
+                }
+            }
+            Expr::Bin(op, a, b) => {
+                let la = node(a, p, t, def, names, body, temps);
+                let rb = node(b, p, t, def, names, body, temps);
+                match op {
+                    ArithOp::Div => {
+                        let _ = writeln!(
+                            body,
+                            "    if (e{rb} == 0) return 0;\n    e{k} = {p}_sat_div(e{la}, e{rb});"
+                        );
+                    }
+                    _ => {
+                        let _ = writeln!(
+                            body,
+                            "    e{k} = {p}_sat_{}(e{la}, e{rb});",
+                            match op {
+                                ArithOp::Add => "add",
+                                ArithOp::Sub => "sub",
+                                ArithOp::Mul => "mul",
+                                ArithOp::Div => unreachable!(),
+                            }
+                        );
+                    }
+                }
+            }
+        }
+        k
+    }
+    let root = node(e, p, t, def, names, &mut body, &mut temps);
+    let decl = (0..temps)
+        .map(|k| format!("int64_t e{k} = 0; "))
+        .collect::<String>();
+    let cond = match &it.cond {
+        Some(c) => format!(
+            "    if (!({})) return 0;\n",
+            cond_expr(def, names, "s->", c)
+        ),
+        None => String::new(),
+    };
+    // A constant-only expression never touches the struct.
+    let use_s = if e.members().is_empty() && it.cond.is_none() {
+        "    (void)s;\n"
+    } else {
+        ""
+    };
+    let _ = writeln!(
+        o,
+        "static inline int {t}_{f}_eval(const {t}_t *s, int64_t *res) {{\n    {decl}\n{cond}{use_s}{body}    *res = e{root};\n    return 1;\n}}\n"
+    );
+}
+
 fn write_def(
     o: &mut String,
     p: &str,
@@ -413,11 +547,8 @@ fn write_def(
                 let _ = writeln!(o, "    {} {f};{c}", c_type(it.ty));
             }
         }
-        if it.cond.is_some() {
-            let _ = writeln!(
-                o,
-                "    uint8_t {f}_present; /* {f} was present on the wire */"
-            );
+        if it.cond.is_some() || it.expr.is_some() {
+            let _ = writeln!(o, "    uint8_t {f}_present; /* {f} was present */");
         }
         if let Some(n) = &count_names[i] {
             let _ = writeln!(o, "    uint32_t {n}; /* decoded octet count for {f} */");
@@ -427,6 +558,13 @@ fn write_def(
         o.push_str("    uint8_t unused_; /* no fields */\n");
     }
     let _ = writeln!(o, "}} {t}_t;\n");
+
+    // Derived members evaluate their expression on the partially filled
+    // struct — `s->` reads operands already decoded (or set by the caller
+    // on encode).
+    for (it, f) in def.items.iter().zip(&names) {
+        emit_eval(o, p, &t, def, &names, it, f);
+    }
 
     let _ = writeln!(
         o,
@@ -441,6 +579,21 @@ fn write_def(
         o.push_str("    (void)data;\n    memset(out, 0, sizeof *out);\n");
     }
     for (it, f) in def.items.iter().zip(&names) {
+        if it.expr.is_some() {
+            // A derived member reads nothing; `_eval` checks its own
+            // condition, operand presence and divisors.
+            let (lo, hi) = match it.ty {
+                DataType::Uint(n) => (0, max_unsigned(n).min(i64::MAX as u64) as i64),
+                DataType::Int(n) => (-(1i64 << (n - 1)), (1i64 << (n - 1)) - 1),
+                _ => (0, 0),
+            };
+            let _ = writeln!(
+                o,
+                "    {{ int64_t _v = 0;\n    out->{f}_present = (uint8_t){t}_{f}_eval(out, &_v);\n    out->{f} = out->{f}_present ? ({}){p}_clamp_i64(_v, INT64_C({lo}), INT64_C({hi})) : 0; }}",
+                c_type(it.ty)
+            );
+            continue;
+        }
         decode_count(o, def, &names, it, f);
         let mut body = String::new();
         match it.ty {
@@ -530,6 +683,7 @@ fn write_def(
     let max_end = def
         .items
         .iter()
+        .filter(|it| it.expr.is_none())
         .map(|it| it.offset_bits as u64 + it.ty.bits() as u64)
         .max()
         .unwrap_or(0);
@@ -563,6 +717,9 @@ fn write_def(
         o.push_str("    (void)in;\n");
     }
     for (it, f) in def.items.iter().zip(&names) {
+        if it.expr.is_some() {
+            continue; // derived members carry no wire span
+        }
         let mut body = String::new();
         match it.ty {
             DataType::Array(elem, n) => {
