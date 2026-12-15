@@ -172,10 +172,10 @@ fn enum_ancillary(enumeration: &[EnumEntry]) -> String {
 
 /// The data-type body (encoding, calibrator, units) shared by parameter and
 /// argument types. Returns (XTCE kind, inner XML, extra attributes).
-fn type_xml(it: &Item<'_>) -> (&'static str, String, String) {
+fn type_xml(it: &Item<'_>, ty: DataType) -> (&'static str, String, String) {
     let mut inner = String::new();
     // AncillaryDataSet must precede UnitSet and the encoding in the schema.
-    if !it.enumeration.is_empty() && (it.calibration.is_some() || it.ty.is_float()) {
+    if !it.enumeration.is_empty() && (it.calibration.is_some() || ty.is_float()) {
         inner.push_str(&enum_ancillary(it.enumeration));
     }
     if let Some(u) = it.unit {
@@ -215,15 +215,22 @@ fn type_xml(it: &Item<'_>) -> (&'static str, String, String) {
             format!("<xtce:DefaultCalibrator><xtce:SplineCalibrator order=\"1\">{pts}</xtce:SplineCalibrator></xtce:DefaultCalibrator>")
         }
     });
-    let bits = it.ty.bits();
+    let bits = ty.bits();
+    if let DataType::Text(_) = ty {
+        let _ = write!(
+            inner,
+            "<xtce:StringDataEncoding encoding=\"UTF-8\" terminationChar=\"00\"><xtce:SizeInBits><xtce:Fixed><xtce:FixedValue>{bits}</xtce:FixedValue></xtce:Fixed></xtce:SizeInBits></xtce:StringDataEncoding>"
+        );
+        return ("String", inner, String::new());
+    }
     let int_enc = |signed: bool, cal: &str| {
         format!(
             "<xtce:IntegerDataEncoding sizeInBits=\"{bits}\" encoding=\"{}\"{order}>{cal}</xtce:IntegerDataEncoding>",
             if signed { "twosComplement" } else { "unsigned" }
         )
     };
-    let signed = matches!(it.ty, DataType::Int(_));
-    match it.ty {
+    let signed = matches!(ty, DataType::Int(_));
+    match ty {
         DataType::F32 | DataType::F64 => {
             let _ = write!(
                 inner,
@@ -268,6 +275,51 @@ fn type_xml(it: &Item<'_>) -> (&'static str, String, String) {
             }
         },
     }
+}
+
+/// The `<xtce:*Type>` element(s) for one item — two for an array (the scalar
+/// element type `{n}_E`, which carries calibrators/alarms/units per element,
+/// then the `{n}_T` array type referencing it), one otherwise. `k` is
+/// `Parameter` or `Argument`; `extra` is alarm/valid-range XML appended to
+/// the value-carrying type.
+fn type_elems(n: &str, it: &Item<'_>, k: &str, extra: &str) -> String {
+    let mut o = String::new();
+    match it.ty {
+        DataType::Array(elem, cnt) => {
+            let eit = Item {
+                name: it.name,
+                offset_bits: it.offset_bits,
+                ty: elem.dtype(),
+                endianness: it.endianness,
+                calibration: it.calibration,
+                calibration_name: it.calibration_name,
+                unit: it.unit,
+                enumeration: it.enumeration,
+                limits: it.limits,
+                range: it.range,
+                default: it.default,
+                description: it.description,
+            };
+            let (ek, ei, ea) = type_xml(&eit, elem.dtype());
+            let _ = writeln!(
+                o,
+                "      <xtce:{ek}{k}Type name=\"{n}_E\"{ea}>{ei}{extra}</xtce:{ek}{k}Type>"
+            );
+            let _ = writeln!(
+                o,
+                "      <xtce:Array{k}Type name=\"{n}_T\" numberOfDimensions=\"1\" arrayTypeRef=\"{n}_E\"><xtce:DimensionList><xtce:Dimension><xtce:StartingIndex><xtce:FixedValue>0</xtce:FixedValue></xtce:StartingIndex><xtce:EndingIndex><xtce:FixedValue>{}</xtce:FixedValue></xtce:EndingIndex></xtce:Dimension></xtce:DimensionList></xtce:Array{k}Type>",
+                cnt - 1
+            );
+        }
+        _ => {
+            let (kind, inner, attrs) = type_xml(it, it.ty);
+            let _ = writeln!(
+                o,
+                "      <xtce:{kind}{k}Type name=\"{n}_T\"{attrs}>{inner}{extra}</xtce:{kind}{k}Type>"
+            );
+        }
+    }
+    o
 }
 
 fn alarm_xml(l: &Limits) -> String {
@@ -387,13 +439,8 @@ pub fn generate(d: &Dictionary) -> String {
     for (di, p) in tm.iter().enumerate() {
         for (ii, it) in p.items.iter().enumerate() {
             let n = &pnames[&(di, ii)];
-            let (kind, inner, attrs) = type_xml(it);
             let alarm = it.limits.as_ref().map(alarm_xml).unwrap_or_default();
-            let _ = writeln!(
-                o,
-                "      <xtce:{kind}ParameterType name=\"{}_T\"{attrs}>{inner}{alarm}</xtce:{kind}ParameterType>",
-                esc(n)
-            );
+            o.push_str(&type_elems(&esc(n), it, "Parameter", &alarm));
         }
     }
     o.push_str("    </xtce:ParameterTypeSet>\n    <xtce:ParameterSet>\n");
@@ -482,16 +529,18 @@ pub fn generate(d: &Dictionary) -> String {
         for i in order {
             let it = &p.items[i];
             let n = esc(&pnames[&(di, i)]);
+            let entry = if it.ty.count().is_some() {
+                "ArrayParameterRefEntry"
+            } else {
+                "ParameterRefEntry"
+            };
             let gap = i64::from(it.offset_bits) - i64::from(cursor);
             if gap == 0 {
-                let _ = writeln!(
-                    o,
-                    "          <xtce:ParameterRefEntry parameterRef=\"{n}\"/>"
-                );
+                let _ = writeln!(o, "          <xtce:{entry} parameterRef=\"{n}\"/>");
             } else {
                 let _ = writeln!(
                     o,
-                    "          <xtce:ParameterRefEntry parameterRef=\"{n}\"><xtce:LocationInContainerInBits referenceLocation=\"previousEntry\"><xtce:FixedValue>{gap}</xtce:FixedValue></xtce:LocationInContainerInBits></xtce:ParameterRefEntry>"
+                    "          <xtce:{entry} parameterRef=\"{n}\"><xtce:LocationInContainerInBits referenceLocation=\"previousEntry\"><xtce:FixedValue>{gap}</xtce:FixedValue></xtce:LocationInContainerInBits></xtce:{entry}>"
                 );
             }
             cursor = it.offset_bits + it.ty.bits();
@@ -542,16 +591,11 @@ pub fn generate(d: &Dictionary) -> String {
         for (di, c) in tc.iter().enumerate() {
             for (ii, it) in c.items.iter().enumerate() {
                 let n = &anames[&(di, ii)];
-                let (kind, inner, attrs) = type_xml(it);
                 let range = it
                     .range
                     .map(|[a, b]| format!("<xtce:ValidRangeSet><xtce:ValidRange minInclusive=\"{}\" maxInclusive=\"{}\"/></xtce:ValidRangeSet>", num(a), num(b)))
                     .unwrap_or_default();
-                let _ = writeln!(
-                    o,
-                    "      <xtce:{kind}ArgumentType name=\"{}_T\"{attrs}>{inner}{range}</xtce:{kind}ArgumentType>",
-                    esc(n)
-                );
+                o.push_str(&type_elems(&esc(n), it, "Argument", &range));
             }
         }
         o.push_str("    </xtce:ArgumentTypeSet>\n    <xtce:MetaCommandSet>\n");
@@ -675,16 +719,18 @@ pub fn generate(d: &Dictionary) -> String {
             for i in order {
                 let it = &c.items[i];
                 let n = esc(&lnames[i]);
+                let entry = if it.ty.count().is_some() {
+                    "ArrayArgumentRefEntry"
+                } else {
+                    "ArgumentRefEntry"
+                };
                 let gap = i64::from(it.offset_bits) - i64::from(cursor);
                 if gap == 0 {
-                    let _ = writeln!(
-                        o,
-                        "            <xtce:ArgumentRefEntry argumentRef=\"{n}\"/>"
-                    );
+                    let _ = writeln!(o, "            <xtce:{entry} argumentRef=\"{n}\"/>");
                 } else {
                     let _ = writeln!(
                         o,
-                        "            <xtce:ArgumentRefEntry argumentRef=\"{n}\"><xtce:LocationInContainerInBits referenceLocation=\"previousEntry\"><xtce:FixedValue>{gap}</xtce:FixedValue></xtce:LocationInContainerInBits></xtce:ArgumentRefEntry>"
+                        "            <xtce:{entry} argumentRef=\"{n}\"><xtce:LocationInContainerInBits referenceLocation=\"previousEntry\"><xtce:FixedValue>{gap}</xtce:FixedValue></xtce:LocationInContainerInBits></xtce:{entry}>"
                     );
                 }
                 cursor = it.offset_bits + it.ty.bits();

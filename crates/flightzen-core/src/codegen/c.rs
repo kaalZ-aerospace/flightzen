@@ -1,6 +1,6 @@
 //! C99 header generation. See the [module docs](super).
 
-use super::{comment, defs, ident, num, Def, Item};
+use super::{comment, defs, ident, num, Def};
 use crate::model::*;
 use alloc::collections::BTreeSet;
 use alloc::format;
@@ -15,6 +15,8 @@ const C_KEYWORDS: &[&str] = &[
     "union", "unsigned", "void", "volatile", "while", "bool", "true", "false",
 ];
 
+/// C type for a scalar element (`it.ty` for scalars, `elem_dtype()` for
+/// arrays); strings are `char` buffers declared by the caller.
 fn c_type(ty: DataType) -> &'static str {
     match ty {
         DataType::Uint(n) if n <= 8 => "uint8_t",
@@ -26,7 +28,7 @@ fn c_type(ty: DataType) -> &'static str {
         DataType::Int(n) if n <= 32 => "int32_t",
         DataType::Int(_) => "int64_t",
         DataType::F32 => "float",
-        DataType::F64 => "double",
+        _ => "double",
     }
 }
 
@@ -163,34 +165,37 @@ fn cal_body(o: &mut String, p: &str, f: &str, c: &Calibration) {
     }
 }
 
-fn read_expr(p: &str, it: &Item<'_>) -> String {
-    let bits = it.ty.bits();
-    let mut v = format!("{p}_get(data, {}u, {bits}u)", it.offset_bits);
-    if it.endianness == Endianness::Little && bits > 8 {
+/// Reads one scalar `ty` at bit `offset` (an array element's offset for
+/// arrays) from `data`.
+fn read_expr(p: &str, endian: Endianness, ty: DataType, offset: u64) -> String {
+    let bits = ty.bits();
+    let mut v = format!("{p}_get(data, {offset}u, {bits}u)");
+    if endian == Endianness::Little && bits > 8 {
         v = format!("{p}_swap({v}, {}u)", bits / 8);
     }
-    match it.ty {
-        DataType::Uint(_) => format!("({}){v}", c_type(it.ty)),
-        DataType::Int(n) => format!("({}){p}_sext({v}, {n}u)", c_type(it.ty)),
+    match ty {
+        DataType::Uint(_) => format!("({}){v}", c_type(ty)),
+        DataType::Int(n) => format!("({}){p}_sext({v}, {n}u)", c_type(ty)),
         DataType::F32 => format!("{p}_f32({v})"),
-        DataType::F64 => format!("{p}_f64({v})"),
+        _ => format!("{p}_f64({v})"),
     }
 }
 
-fn write_expr(p: &str, it: &Item<'_>, field: &str) -> String {
-    let bits = it.ty.bits();
-    let mut v = match it.ty {
-        DataType::Uint(_) | DataType::Int(_) => format!("(uint64_t)in->{field}"),
-        DataType::F32 => format!("{p}_f32_bits(in->{field})"),
-        DataType::F64 => format!("{p}_f64_bits(in->{field})"),
+/// Writes one scalar `ty` value `v` at bit `offset` into `data`.
+fn write_expr(p: &str, endian: Endianness, ty: DataType, offset: u64, v: &str) -> String {
+    let bits = ty.bits();
+    let mut v = match ty {
+        DataType::Uint(_) | DataType::Int(_) => format!("(uint64_t){v}"),
+        DataType::F32 => format!("{p}_f32_bits({v})"),
+        _ => format!("{p}_f64_bits({v})"),
     };
     if bits < 64 {
         v = format!("({v} & 0x{:X}u)", (1u64 << bits) - 1);
     }
-    if it.endianness == Endianness::Little && bits > 8 {
+    if endian == Endianness::Little && bits > 8 {
         v = format!("{p}_swap({v}, {}u)", bits / 8);
     }
-    format!("    {p}_put(data, {}u, {bits}u, {v});\n", it.offset_bits)
+    format!("    {p}_put(data, {offset}u, {bits}u, {v});\n")
 }
 
 fn write_def(
@@ -273,7 +278,18 @@ fn write_def(
         } else {
             format!(" /* {} */", notes.join(" "))
         };
-        let _ = writeln!(o, "    {} {f};{c}", c_type(it.ty));
+        match it.ty {
+            DataType::Array(_, n) => {
+                let _ = writeln!(o, "    {} {f}[{n}];{c}", c_type(it.ty.elem_dtype()));
+            }
+            // One extra octet so a full-length wire text still NUL-terminates.
+            DataType::Text(octets) => {
+                let _ = writeln!(o, "    char {f}[{}];{c}", octets as u32 + 1);
+            }
+            _ => {
+                let _ = writeln!(o, "    {} {f};{c}", c_type(it.ty));
+            }
+        }
     }
     if def.items.is_empty() {
         o.push_str("    uint8_t unused_; /* no fields */\n");
@@ -295,7 +311,38 @@ fn write_def(
         o.push_str("    (void)data;\n    memset(out, 0, sizeof *out);\n");
     }
     for (it, f) in def.items.iter().zip(&names) {
-        let _ = writeln!(o, "    out->{f} = {};", read_expr(p, it));
+        match it.ty {
+            DataType::Array(elem, n) => {
+                let ebits = elem.dtype().bits() as u64;
+                for i in 0..n {
+                    let _ = writeln!(
+                        o,
+                        "    out->{f}[{i}] = {};",
+                        read_expr(
+                            p,
+                            it.endianness,
+                            elem.dtype(),
+                            it.offset_bits as u64 + i as u64 * ebits
+                        )
+                    );
+                }
+            }
+            DataType::Text(octets) => {
+                let byte0 = it.offset_bits as u64 / 8;
+                let _ = writeln!(
+                    o,
+                    "    memset(out->{f}, 0, {});\n    for (uint32_t i = 0; i < {octets}u; i++) {{ out->{f}[i] = (char)data[{byte0}u + i]; if (!out->{f}[i]) break; }}",
+                    octets as u32 + 1
+                );
+            }
+            _ => {
+                let _ = writeln!(
+                    o,
+                    "    out->{f} = {};",
+                    read_expr(p, it.endianness, it.ty, it.offset_bits as u64)
+                );
+            }
+        }
     }
     o.push_str("    return 0;\n}\n\n");
 
@@ -309,7 +356,34 @@ fn write_def(
         o.push_str("    (void)in;\n");
     }
     for (it, f) in def.items.iter().zip(&names) {
-        o.push_str(&write_expr(p, it, f));
+        match it.ty {
+            DataType::Array(elem, n) => {
+                let ebits = elem.dtype().bits() as u64;
+                for i in 0..n {
+                    o.push_str(&write_expr(
+                        p,
+                        it.endianness,
+                        elem.dtype(),
+                        it.offset_bits as u64 + i as u64 * ebits,
+                        &format!("in->{f}[{i}]"),
+                    ));
+                }
+            }
+            DataType::Text(octets) => {
+                let byte0 = it.offset_bits as u64 / 8;
+                let _ = writeln!(
+                    o,
+                    "    for (uint32_t i = 0; i < {octets}u && in->{f}[i]; i++) data[{byte0}u + i] = (uint8_t)in->{f}[i];"
+                );
+            }
+            _ => o.push_str(&write_expr(
+                p,
+                it.endianness,
+                it.ty,
+                it.offset_bits as u64,
+                &format!("in->{f}"),
+            )),
+        }
     }
     let _ = writeln!(o, "    return (int){m}_DATA_BYTES;\n}}\n");
 
@@ -318,7 +392,7 @@ fn write_def(
         o.push_str("    memset(c, 0, sizeof *c);\n");
         for (it, f) in def.items.iter().zip(&names) {
             match (it.default, it.calibration) {
-                (Some(v), None) => {
+                (Some(v), None) if it.ty.count().is_none() && !it.ty.is_text() => {
                     let _ = writeln!(o, "    c->{f} = ({}){};", c_type(it.ty), num(v));
                 }
                 (Some(_), Some(_)) => {
@@ -331,6 +405,9 @@ fn write_def(
     }
 
     for (it, f) in def.items.iter().zip(&names) {
+        if it.ty.is_text() {
+            continue;
+        }
         let Some(cal) = it.calibration else { continue };
         let named = it
             .calibration_name
@@ -344,9 +421,19 @@ fn write_def(
                 f2
             }
         };
-        let _ = writeln!(
-            o,
-            "static inline double {t}_{f}_eng(const {t}_t *v) {{ return {func}((double)v->{f}); }}\n"
-        );
+        match it.ty.count() {
+            Some(_) => {
+                let _ = writeln!(
+                    o,
+                    "static inline double {t}_{f}_eng(const {t}_t *v, size_t i) {{ return {func}((double)v->{f}[i]); }}\n"
+                );
+            }
+            None => {
+                let _ = writeln!(
+                    o,
+                    "static inline double {t}_{f}_eng(const {t}_t *v) {{ return {func}((double)v->{f}); }}\n"
+                );
+            }
+        }
     }
 }

@@ -139,7 +139,7 @@ engineering values are identical. Standard library only (Python 3.8+).
 from __future__ import annotations
 
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, Optional, Union
 
 MISSION = {mission}
@@ -240,39 +240,94 @@ def _table(points, raw: float) -> float:
     o
 }
 
-fn decode_expr(it: &Item<'_>) -> String {
-    let bits = it.ty.bits();
-    let mut v = format!("_get(data, {}, {bits})", it.offset_bits);
+/// Reads one scalar `ty` whose offset is `off` — a Python expression, so
+/// array elements pass `off + _i*ebits` inside a comprehension.
+fn decode_expr(it: &Item<'_>, ty: DataType, off: &str) -> String {
+    let bits = ty.bits();
+    let mut v = format!("_get(data, {off}, {bits})");
     if it.endianness == Endianness::Little && bits > 8 {
         v = format!("_swap({v}, {})", bits / 8);
     }
-    match it.ty {
-        DataType::Uint(_) => v,
+    match ty {
         DataType::Int(n) => format!("_sext({v}, {n})"),
         DataType::F32 => format!("_f32({v})"),
         DataType::F64 => format!("_f64({v})"),
+        _ => v,
     }
 }
 
-fn encode_line(it: &Item<'_>, f: &str) -> String {
-    let bits = it.ty.bits();
-    let mut v = match it.ty {
-        DataType::Uint(_) | DataType::Int(_) => format!("int(self.{f})"),
-        DataType::F32 => format!("_f32_bits(self.{f})"),
-        DataType::F64 => format!("_f64_bits(self.{f})"),
-    };
-    if it.endianness == Endianness::Little && bits > 8 {
-        v = format!(
-            "_swap({v} & 0x{:X}, {})",
-            if bits < 64 {
-                (1u64 << bits) - 1
-            } else {
-                u64::MAX
-            },
-            bits / 8
-        );
+/// One member's decode expression (list for arrays, str for text).
+fn member_decode(it: &Item<'_>) -> String {
+    match it.ty {
+        DataType::Array(elem, n) => {
+            let ebits = elem.dtype().bits();
+            format!(
+                "[{e} for _i in range({n})]",
+                e = decode_expr(
+                    it,
+                    elem.dtype(),
+                    &format!("{} + _i * {ebits}", it.offset_bits)
+                )
+            )
+        }
+        DataType::Text(octets) => {
+            let b0 = it.offset_bits / 8;
+            format!(
+                "data[{b0}:{b0} + {octets}].split(b\"\\x00\")[0].decode(\"utf-8\", \"replace\")"
+            )
+        }
+        _ => decode_expr(it, it.ty, &format!("{}", it.offset_bits)),
     }
-    format!("        _put(buf, {}, {bits}, {v})\n", it.offset_bits)
+}
+
+/// One member's encode statements (indent 8).
+fn member_encode(it: &Item<'_>, f: &str) -> String {
+    let put = |ind: &str, ty: DataType, off: &str, v: &str| {
+        let bits = ty.bits();
+        let mut v = match ty {
+            DataType::F32 => format!("_f32_bits({v})"),
+            DataType::F64 => format!("_f64_bits({v})"),
+            _ => format!("int({v})"),
+        };
+        if it.endianness == Endianness::Little && bits > 8 {
+            v = format!(
+                "_swap({v} & 0x{:X}, {})",
+                if bits < 64 {
+                    (1u64 << bits) - 1
+                } else {
+                    u64::MAX
+                },
+                bits / 8
+            );
+        }
+        format!("{ind}_put(buf, {off}, {bits}, {v})\n")
+    };
+    match it.ty {
+        DataType::Array(elem, n) => {
+            let ebits = elem.dtype().bits();
+            format!(
+                "        for _i in range({n}):\n{}",
+                put(
+                    "            ",
+                    elem.dtype(),
+                    &format!("{} + _i * {ebits}", it.offset_bits),
+                    &format!("self.{f}[_i]")
+                )
+            )
+        }
+        DataType::Text(octets) => {
+            let b0 = it.offset_bits / 8;
+            format!(
+                "        for _i, _c in enumerate(self.{f}.encode(\"utf-8\", \"replace\")[:{octets}]):\n            buf[{b0} + _i] = _c\n"
+            )
+        }
+        _ => put(
+            "        ",
+            it.ty,
+            &format!("{}", it.offset_bits),
+            &format!("self.{f}"),
+        ),
+    }
 }
 
 fn write_class(o: &mut String, cls: &str, def: &Def<'_>) {
@@ -359,11 +414,20 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>) {
 
     for (it, f) in def.items.iter().zip(&names) {
         let (ty, zero) = match it.ty {
+            DataType::Array(elem, n) => {
+                let z = if elem.dtype().is_float() { "0.0" } else { "0" };
+                // Dataclasses reject mutable defaults; a factory owns it.
+                (
+                    "list",
+                    format!("field(default_factory=lambda: [{z}] * {n})"),
+                )
+            }
+            DataType::Text(_) => ("str", lit("")),
             DataType::F32 | DataType::F64 => ("float", "0.0".into()),
             _ => ("int", "0".into()),
         };
         let init = match (def.command, it.default, it.calibration) {
-            (true, Some(v), None) => match it.ty {
+            (true, Some(v), None) if it.ty.count().is_none() && !it.ty.is_text() => match it.ty {
                 DataType::F32 | DataType::F64 => num(v),
                 _ => format!("{}", v as i64),
             },
@@ -396,14 +460,14 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>) {
     } else {
         o.push_str("        return cls(\n");
         for (it, f) in def.items.iter().zip(&names) {
-            let _ = writeln!(o, "            {f}={},", decode_expr(it));
+            let _ = writeln!(o, "            {f}={},", member_decode(it));
         }
         o.push_str("        )\n");
     }
 
     o.push_str("\n    def encode(self) -> bytes:\n        buf = bytearray(self.DATA_BYTES)\n");
     for (it, f) in def.items.iter().zip(&names) {
-        o.push_str(&encode_line(it, f));
+        o.push_str(&member_encode(it, f));
     }
     o.push_str("        return bytes(buf)\n");
 
@@ -413,15 +477,29 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>) {
     let mut eng_lines = Vec::new();
     for (it, f) in def.items.iter().zip(&names) {
         let v = match (it.calibration, it.enumeration.is_empty()) {
+            _ if it.ty.is_text() => "None".into(),
+            (Some(c), _) if it.ty.count().is_some() => {
+                format!("[{} for _x in self.{f}]", cal_expr(c).replace("raw", "_x"))
+            }
             (Some(c), _) => format!("(lambda raw: {})(float(self.{f}))", cal_expr(c)),
+            (None, true) if it.ty.count().is_some() => {
+                format!("[float(_x) for _x in self.{f}]")
+            }
             (None, true) => format!("float(self.{f})"),
+            (None, false) if it.ty.count().is_some() => format!("[None] * len(self.{f})"),
             (None, false) => "None".into(),
         };
         eng_lines.push(format!("            {}: {v},", lit(f)));
     }
     let _ = writeln!(o, "        return {{\n{}\n        }}", eng_lines.join("\n"));
 
-    o.push_str(
-        "\n    def states(self) -> Dict[str, Union[str, None]]:\n        \"\"\"Labels of enumerated fields (None for a value without one).\"\"\"\n        return {k: self.STATES[k].get(int(getattr(self, k))) for k in self.STATES}\n",
-    );
+    if def.items.iter().any(|it| it.ty.count().is_some()) {
+        o.push_str(
+            "\n    def states(self) -> Dict[str, Union[str, list, None]]:\n        \"\"\"Labels of enumerated fields (per element for arrays).\"\"\"\n        out = {}\n        for k in self.STATES:\n            v = getattr(self, k)\n            if isinstance(v, list):\n                out[k] = [self.STATES[k].get(int(x)) for x in v]\n            else:\n                out[k] = self.STATES[k].get(int(v))\n        return out\n",
+        );
+    } else {
+        o.push_str(
+            "\n    def states(self) -> Dict[str, Union[str, None]]:\n        \"\"\"Labels of enumerated fields (None for a value without one).\"\"\"\n        return {k: self.STATES[k].get(int(getattr(self, k))) for k in self.STATES}\n",
+        );
+    }
 }
