@@ -533,13 +533,13 @@ fn include_cond(arg: bool, src: &str, cond: &Cond) -> String {
     };
     if arg {
         format!(
-            "<xtce:IncludeCondition><xtce:Comparison{op} value=\"{}\">{}</xtce:Comparison></xtce:IncludeCondition>",
+            "<xtce:IncludeCondition><xtce:MatchCriteria><xtce:Comparison{op} value=\"{}\">{}</xtce:Comparison></xtce:MatchCriteria></xtce:IncludeCondition>",
             cond.value,
             inst_ref(true, src)
         )
     } else {
         format!(
-            "<xtce:IncludeCondition><xtce:Comparison parameterRef=\"{}\"{op} value=\"{}\" useCalibratedValue=\"false\"/></xtce:IncludeCondition>",
+            "<xtce:IncludeCondition><xtce:MatchCriteria><xtce:Comparison parameterRef=\"{}\"{op} value=\"{}\" useCalibratedValue=\"false\"/></xtce:MatchCriteria></xtce:IncludeCondition>",
             esc(src),
             cond.value
         )

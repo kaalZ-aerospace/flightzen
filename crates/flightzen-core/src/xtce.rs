@@ -215,40 +215,54 @@ fn dyn_value(d: &Element, slope: f64, intercept: f64) -> Option<Dyn> {
     })
 }
 
-/// The `FlightZen:if` ancillary payload on a parameter or argument.
-fn fz_cond(e: &Element) -> Option<Cond> {
+/// The text of one `FlightZen:*` ancillary on a parameter or argument.
+fn fz_payload<'a>(e: &'a Element, name: &str) -> Option<&'a str> {
     let s = e
         .child("AncillaryDataSet")?
         .children_named("AncillaryData")
-        .find(|a| a.attr("name") == Some("FlightZen:if"))?
+        .find(|a| a.attr("name") == Some(name))?
         .text
-        .trim()
-        .to_string();
-    Cond::parse(&s)
+        .trim();
+    (!s.is_empty()).then_some(s)
 }
 
-/// The `FlightZen:expr` ancillary payload on a parameter or argument.
-fn fz_expr(e: &Element) -> Option<Expr> {
-    let s = e
-        .child("AncillaryDataSet")?
-        .children_named("AncillaryData")
-        .find(|a| a.attr("name") == Some("FlightZen:expr"))?
-        .text
-        .trim()
-        .to_string();
-    Expr::parse(&s)
+/// The `FlightZen:if` ancillary payload on a parameter or argument —
+/// noted and dropped when it does not parse, never silently ignored.
+fn fz_cond(e: &Element, cx: &mut Ctx, what: &str) -> Option<Cond> {
+    let s = fz_payload(e, "FlightZen:if")?;
+    match Cond::parse(s) {
+        Some(c) => Some(c),
+        None => {
+            cx.note(format!("{what}: malformed `FlightZen:if` `{s}` dropped"));
+            None
+        }
+    }
 }
 
-/// The `FlightZen:cap` ancillary payload on a parameter or argument.
-fn fz_cap(e: &Element) -> Option<u16> {
-    e.child("AncillaryDataSet")?
-        .children_named("AncillaryData")
-        .find(|a| a.attr("name") == Some("FlightZen:cap"))?
-        .text
-        .trim()
-        .parse()
-        .ok()
-        .filter(|&c| c > 0)
+/// The `FlightZen:expr` ancillary payload on a parameter or argument —
+/// noted and dropped when it does not parse.
+fn fz_expr(e: &Element, cx: &mut Ctx, what: &str) -> Option<Expr> {
+    let s = fz_payload(e, "FlightZen:expr")?;
+    match Expr::parse(s) {
+        Some(x) => Some(x),
+        None => {
+            cx.note(format!("{what}: malformed `FlightZen:expr` `{s}` dropped"));
+            None
+        }
+    }
+}
+
+/// The `FlightZen:cap` ancillary payload on a parameter or argument —
+/// noted and dropped when it is not a positive integer.
+fn fz_cap(e: &Element, cx: &mut Ctx, what: &str) -> Option<u16> {
+    let s = fz_payload(e, "FlightZen:cap")?;
+    match s.parse::<u16>().ok().filter(|&c| c > 0) {
+        Some(c) => Some(c),
+        None => {
+            cx.note(format!("{what}: malformed `FlightZen:cap` `{s}` dropped"));
+            None
+        }
+    }
 }
 
 /// One laid-out entry of a container chain.
@@ -272,7 +286,16 @@ fn include_cond(e: &Element, what: &str) -> Result<Option<Cond>, XtceError> {
     let Some(inc) = e.child("IncludeCondition") else {
         return Ok(None);
     };
-    let Some(cmp) = inc.child("Comparison") else {
+    // The criteria sit in `MatchCriteria` per the schema; a bare
+    // `Comparison` is accepted too — earlier FlightZen exports wrote it.
+    let cmp = inc.child("Comparison").or_else(|| {
+        inc.child("MatchCriteria").and_then(|m| {
+            (m.children.len() == 1)
+                .then(|| m.child("Comparison"))
+                .flatten()
+        })
+    });
+    let Some(cmp) = cmp else {
         return Err(err(
             e.line,
             format!("{what}: only a single `Comparison` include condition is supported"),
@@ -676,6 +699,9 @@ fn parse_type(t: &Element, cx: &mut Ctx) -> Ty {
                     .and_then(num)
                     .filter(|b| *b > 0.0 && is_int(*b) && (*b as u64).is_multiple_of(8));
                 match (cap, v.child("DynamicValue"), v.child("LeadingSize")) {
+                    (_, _, Some(_)) => Err(format!(
+                        "{what}: strings with a leading size tag are unsupported"
+                    )),
                     (Some(b), Some(dv), None) => match dyn_value(dv, 8.0, 0.0) {
                         Some(Dyn::Count(r)) if b / 8.0 <= u16::MAX as f64 => {
                             ty.dyn_src = Some(r);
@@ -691,9 +717,6 @@ fn parse_type(t: &Element, cx: &mut Ctx) -> Ty {
                     )),
                     (None, _, _) => Err(format!(
                         "{what}: variable string needs a fixed maxSizeInBits"
-                    )),
-                    (_, _, Some(_)) => Err(format!(
-                        "{what}: strings with a leading size tag are unsupported"
                     )),
                 }
             } else {
@@ -752,7 +775,29 @@ fn parse_type(t: &Element, cx: &mut Ctx) -> Ty {
             ty.bits = Some(raw.bits());
             ty.raw = Some(raw);
         }
-        Err(why) => ty.unsupported = Some(why),
+        Err(why) => {
+            ty.unsupported = Some(why);
+            // A declared bit size places the member even when its kind is
+            // unsupported — the span is kept, the member is skipped with
+            // a note rather than the whole container failing.
+            if ty.bits.is_none() {
+                ty.bits = t
+                    .children
+                    .iter()
+                    .find(|c| c.name.ends_with("DataEncoding"))
+                    .and_then(|e| {
+                        e.attr("sizeInBits")
+                            .and_then(num)
+                            .or_else(|| {
+                                e.path(&["SizeInBits", "Fixed", "FixedValue"])
+                                    .or_else(|| e.path(&["SizeInBits", "FixedValue"]))
+                                    .and_then(|v| num(&v.text))
+                            })
+                            .filter(|b| is_int(*b) && *b > 0.0 && *b <= u32::MAX as f64)
+                    })
+                    .map(|b| b as u32);
+            }
+        }
     }
     if kind == "Enumerated" {
         if let Some(list) = t.child("EnumerationList") {
@@ -887,9 +932,9 @@ fn collect<'a>(ss: &'a Element, d: &mut Defs<'a>, cx: &mut Ctx) {
                     initial: p.attr("initialValue").and_then(num),
                     fz_name: fz_name(p),
                     length: fz_length(p),
-                    cap: fz_cap(p),
-                    fz_cond: fz_cond(p),
-                    fz_expr: fz_expr(p),
+                    cap: fz_cap(p, cx, &format!("parameter `{n}`")),
+                    fz_cond: fz_cond(p, cx, &format!("parameter `{n}`")),
+                    fz_expr: fz_expr(p, cx, &format!("parameter `{n}`")),
                 };
                 insert_unique(&mut d.params, n, item, "parameter", cx);
             }
@@ -1054,12 +1099,19 @@ fn layout_entries(
                         format!("parameter `{p}`: type `{}` not found", item.ty),
                     )
                 })?;
-                let bits = fixed_bits(ty, item, d).ok_or_else(|| {
-                    err(
-                        e.line,
-                        format!("{what}: parameter `{p}` has no fixed size, so later fields cannot be placed"),
-                    )
-                })?;
+                let bits = match fixed_bits(ty, item, d) {
+                    Some(b) => b,
+                    // A dynamic array with no declared bound cannot be
+                    // sized — placed at zero bits so a following entry
+                    // still errors, and field build reports it skipped.
+                    None if ty.array_dyn.is_some() => 0,
+                    None => {
+                        let why = ty.unsupported.clone().unwrap_or_else(|| {
+                            format!("parameter `{p}` has no fixed size, so later fields cannot be placed")
+                        });
+                        return Err(err(e.line, format!("{what}: {why}")));
+                    }
+                };
                 let start = locate(e, *cursor, origin, &what)?;
                 out.push(Placed {
                     name: p.to_string(),
@@ -1137,6 +1189,18 @@ fn import_packets(
     let mut packets = Vec::new();
     for (name, c) in &d.containers {
         if c.attr("abstract") == Some("true") || d.used_as_base.iter().any(|b| b == name) {
+            // A container is also "used as base" when it bases on itself —
+            // which is a cycle, not a base.
+            if c.child("BaseContainer")
+                .and_then(|b| b.attr("containerRef"))
+                .map(short)
+                == Some(name.as_str())
+            {
+                return Err(err(
+                    c.line,
+                    format!("container `{name}`: inheritance loops or is too deep"),
+                ));
+            }
             continue;
         }
         let (chain, restrictions) = container_chain(c, d)?;
@@ -1396,6 +1460,17 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
     let mut commands = Vec::new();
     for (name, c) in &d.commands {
         if c.attr("abstract") == Some("true") || used_as_base.iter().any(|b| b == name) {
+            // A meta-command basing on itself is a cycle, not a base.
+            if c.child("BaseMetaCommand")
+                .and_then(|b| b.attr("metaCommandRef"))
+                .map(short)
+                == Some(name.as_str())
+            {
+                return Err(err(
+                    c.line,
+                    format!("meta-command `{name}`: inheritance loops or is too deep"),
+                ));
+            }
             continue;
         }
         // Chain root-first; assignments from every level.
@@ -1446,8 +1521,8 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
                                 initial: a.attr("initialValue").and_then(num),
                                 fz_name: fz_name(a),
                                 length: fz_length(a),
-                                cap: fz_cap(a),
-                                fz_cond: fz_cond(a),
+                                cap: fz_cap(a, cx, &format!("argument `{n}`")),
+                                fz_cond: fz_cond(a, cx, &format!("argument `{n}`")),
                                 fz_expr: None,
                             },
                             a.line,
@@ -1474,6 +1549,7 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
         let mut placed: Vec<Placed> = Vec::new();
         let mut cursor = 0u32;
         let mut base_end = 0u32;
+        let mut after_dynamic = false;
         for (i, m) in chain.iter().enumerate() {
             let Some(list) = m.path(&["CommandContainer", "EntryList"]) else {
                 continue;
@@ -1482,6 +1558,12 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
                 let what = format!("command `{name}`");
                 match e.name.as_str() {
                     "ArgumentRefEntry" | "ArrayArgumentRefEntry" => {
+                        if after_dynamic {
+                            return Err(err(
+                                e.line,
+                                format!("{what}: entries after a dynamically-sized or conditional member cannot be placed"),
+                            ));
+                        }
                         let a = e.attr("argumentRef").map(short).unwrap_or("");
                         let (item, _) = args_decl.get(a).ok_or_else(|| {
                             err(e.line, format!("{what}: argument `{a}` not declared"))
@@ -1496,17 +1578,31 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
                                     format!("argument `{a}`: type `{}` not found", item.ty),
                                 )
                             })?;
-                        let bits = fixed_bits(ty, item, d).ok_or_else(|| {
-                            err(e.line, format!("{what}: argument `{a}` has no fixed size"))
-                        })?;
+                        let bits = match fixed_bits(ty, item, d) {
+                            Some(b) => b,
+                            // As on the TM side: an unbound dynamic array
+                            // gets zero bits so field build reports it
+                            // skipped instead of guessing a span.
+                            None if ty.array_dyn.is_some() => 0,
+                            None => {
+                                let why = ty
+                                    .unsupported
+                                    .clone()
+                                    .unwrap_or_else(|| format!("argument `{a}` has no fixed size"));
+                                return Err(err(e.line, format!("{what}: {why}")));
+                            }
+                        };
                         let start = locate(e, cursor, 0, &what)?;
+                        let cond = include_cond(e, &what)?;
                         placed.push(Placed {
                             name: a.to_string(),
                             start,
                             bits,
                             fixed: assigned.get(a).copied(),
-                            cond: include_cond(e, &what)?,
+                            cond: cond.clone(),
                         });
+                        after_dynamic =
+                            ty.array_dyn.is_some() || ty.dyn_src.is_some() || cond.is_some();
                         cursor = start.saturating_add(bits);
                     }
                     "FixedValueEntry" => {

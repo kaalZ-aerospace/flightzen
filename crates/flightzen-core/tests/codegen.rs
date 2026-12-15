@@ -422,7 +422,7 @@ fn xtce_include_conditions() {
         );
         // The wire-last member is XTCE's IncludeCondition: absent, its span
         // is not in the container.
-        assert!(x.contains("<xtce:ArrayParameterRefEntry parameterRef=\"tail\"><xtce:IncludeCondition><xtce:Comparison parameterRef=\"mode\" comparisonOperator=\"!=\" value=\"0\" useCalibratedValue=\"false\"/></xtce:IncludeCondition></xtce:ArrayParameterRefEntry>"), "{x}");
+        assert!(x.contains("<xtce:ArrayParameterRefEntry parameterRef=\"tail\"><xtce:IncludeCondition><xtce:MatchCriteria><xtce:Comparison parameterRef=\"mode\" comparisonOperator=\"!=\" value=\"0\" useCalibratedValue=\"false\"/></xtce:MatchCriteria></xtce:IncludeCondition></xtce:ArrayParameterRefEntry>"), "{x}");
         // Command-side conditions compare an ArgumentInstanceRef child.
         assert!(x.contains("<xtce:Comparison comparisonOperator=\"&gt;=\" value=\"1\"><xtce:ArgumentInstanceRef argumentRef=\"bank\" useCalibratedValue=\"false\"/></xtce:Comparison>"), "{x}");
         // Round-trip: `if` restored on all three members.
