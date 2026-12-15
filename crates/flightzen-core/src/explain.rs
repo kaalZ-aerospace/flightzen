@@ -12,7 +12,7 @@ use crate::decode::{Anomaly, Decoder, Definition};
 use crate::model::*;
 use crate::spp::{PrimaryHeader, PusTcHeader, PusTmHeader, SpacePacket, PRIMARY_HEADER_LEN};
 use crate::time;
-use crate::tm::{self, FrameHeader, PacketExtractor, TmFrame, VcEvent};
+use crate::tm::{self, FrameHeader, PacketExtractor, TmFrame, VcEvent, VcFrameView};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -646,44 +646,115 @@ impl<'d> Ctx<'d> {
         }
     }
 
-    fn frames(&mut self, bytes: &[u8], cfg: &TmFrameConfig) {
+    fn frames(&mut self, bytes: &[u8], cfg: &FrameConfig) {
+        match cfg {
+            FrameConfig::Tm(c) => self.tm_frames(bytes, c),
+            FrameConfig::Aos(c) => self.aos_frames(bytes, c),
+        }
+    }
+
+    /// The ASM-scan loop skeleton shared by the frame explainers: finds the
+    /// marker, reports skipped octets, and emits the ASM section. Returns the
+    /// frame's offset in `bytes`.
+    fn asm_at(&mut self, bytes: &[u8], pos: usize, index: usize) -> Option<usize> {
+        match tm::find_asm(bytes, pos) {
+            Some(a) => {
+                if a != pos {
+                    self.out.problems.push(format!(
+                        "octet {pos}: skipped {} octets before the ASM",
+                        a - pos
+                    ));
+                }
+                self.out.sections.push(Section {
+                    title: format!("frame {index} — attached sync marker"),
+                    base_octet: Some(a),
+                    rows: Vec::from([row(
+                        0,
+                        32,
+                        u32::from_be_bytes(tm::ASM) as u64,
+                        "ASM",
+                        "0x1ACFFC1D (CCSDS 131.0-B)".into(),
+                    )]),
+                });
+                Some(a + 4)
+            }
+            None => {
+                self.out
+                    .problems
+                    .push(format!("octet {pos}: no attached sync marker found"));
+                None
+            }
+        }
+    }
+
+    /// Feeds the extractor and narrates its events (packets decoded, gaps,
+    /// discards). `vcid`/`ok` describe the frame just parsed.
+    fn extract(
+        &mut self,
+        ex: &mut PacketExtractor,
+        ev: &mut Vec<VcEvent>,
+        npk: &mut usize,
+        view: &VcFrameView<'_>,
+        ok: bool,
+        index: usize,
+    ) {
+        if !ok {
+            self.out.problems.push(format!(
+                "frame {index}: CRC_FAIL, not used for packet extraction"
+            ));
+            return;
+        }
+        ex.push(view, ev);
+        for e in ev.drain(..) {
+            match e {
+                VcEvent::Packet(b) => {
+                    if let Ok((p, _)) = SpacePacket::parse(&b) {
+                        if p.header.is_idle() {
+                            continue;
+                        }
+                        let label = format!(
+                            "packet {npk} (completed in frame {index}, VC {})",
+                            view.vcid
+                        );
+                        self.packet(&p, None, &label);
+                        *npk += 1;
+                    }
+                }
+                VcEvent::FrameGap {
+                    vcid,
+                    expected,
+                    received,
+                } => self.out.problems.push(format!(
+                    "frame {index}: {}",
+                    anomaly_text(&Anomaly::VcFrameGap {
+                        vcid,
+                        expected,
+                        received,
+                    })
+                )),
+                VcEvent::Discarded { vcid, octets } => self.out.problems.push(format!(
+                    "frame {index}: {}",
+                    anomaly_text(&Anomaly::VcDiscarded { vcid, octets })
+                )),
+            }
+        }
+    }
+
+    fn tm_frames(&mut self, bytes: &[u8], cfg: &TmFrameConfig) {
         let mut ex = PacketExtractor::new();
         let mut ev = Vec::new();
         let mut pos = 0usize;
         let mut index = 0usize;
         let mut npk = 0usize;
         while pos < bytes.len() {
-            let mut at = pos;
-            if cfg.asm {
-                match tm::find_asm(bytes, pos) {
-                    Some(a) => {
-                        if a != pos {
-                            self.out.problems.push(format!(
-                                "octet {pos}: skipped {} octets before the ASM",
-                                a - pos
-                            ));
-                        }
-                        self.out.sections.push(Section {
-                            title: format!("frame {index} — attached sync marker"),
-                            base_octet: Some(a),
-                            rows: Vec::from([row(
-                                0,
-                                32,
-                                u32::from_be_bytes(tm::ASM) as u64,
-                                "ASM",
-                                "0x1ACFFC1D (CCSDS 131.0-B)".into(),
-                            )]),
-                        });
-                        at = a + 4;
-                    }
-                    None => {
-                        self.out
-                            .problems
-                            .push(format!("octet {pos}: no attached sync marker found"));
-                        break;
-                    }
+            let at = if cfg.asm {
+                match self.asm_at(bytes, pos, index) {
+                    Some(a) => a,
+                    None => break,
                 }
-            }
+            } else {
+                pos
+            };
             let frame = match TmFrame::parse(&bytes[at..], cfg) {
                 Ok(f) => f,
                 Err(e) => {
@@ -821,50 +892,193 @@ impl<'d> Ctx<'d> {
                 base_octet: Some(at),
                 rows,
             });
-            if frame.crc_ok() {
-                ex.push(&frame, &mut ev);
-                for e in ev.drain(..) {
-                    match e {
-                        VcEvent::Packet(b) => {
-                            if let Ok((p, _)) = SpacePacket::parse(&b) {
-                                if p.header.is_idle() {
-                                    continue;
-                                }
-                                let label = format!(
-                                    "packet {npk} (completed in frame {index}, VC {})",
-                                    h.vcid
-                                );
-                                self.packet(&p, None, &label);
-                                npk += 1;
-                            }
-                        }
-                        VcEvent::FrameGap { .. } | VcEvent::Discarded { .. } => {
-                            let a = match e {
-                                VcEvent::FrameGap {
-                                    vcid,
-                                    expected,
-                                    received,
-                                } => Anomaly::VcFrameGap {
-                                    vcid,
-                                    expected,
-                                    received,
-                                },
-                                VcEvent::Discarded { vcid, octets } => {
-                                    Anomaly::VcDiscarded { vcid, octets }
-                                }
-                                VcEvent::Packet(_) => unreachable!(),
-                            };
-                            self.out
-                                .problems
-                                .push(format!("frame {index}: {}", anomaly_text(&a)));
-                        }
-                    }
+            self.extract(
+                &mut ex,
+                &mut ev,
+                &mut npk,
+                &frame.view(),
+                frame.crc_ok(),
+                index,
+            );
+            index += 1;
+            pos = at + cfg.length as usize;
+        }
+    }
+
+    fn aos_frames(&mut self, bytes: &[u8], cfg: &AosFrameConfig) {
+        let mut ex = PacketExtractor::new();
+        let mut ev = Vec::new();
+        let mut pos = 0usize;
+        let mut index = 0usize;
+        let mut npk = 0usize;
+        while pos < bytes.len() {
+            let at = if cfg.asm {
+                match self.asm_at(bytes, pos, index) {
+                    Some(a) => a,
+                    None => break,
                 }
             } else {
-                self.out.problems.push(format!(
-                    "frame {index}: CRC_FAIL, not used for packet extraction"
-                ));
+                pos
+            };
+            let frame = match crate::aos::AosFrame::parse(&bytes[at..], cfg) {
+                Ok(f) => f,
+                Err(e) => {
+                    self.out
+                        .problems
+                        .push(format!("frame {index} @ octet {at}: {e}"));
+                    break;
+                }
+            };
+            let h: crate::aos::AosHeader = frame.header;
+            let fhp = match frame.first_header_pointer {
+                None => "0x7FF: no packet starts in this frame".into(),
+                Some(n) => format!("first packet starts at packet-zone octet {n}"),
+            };
+            let scid_note = match self.dict.and_then(|d| d.mission.spacecraft_id) {
+                Some(id) if id == h.spacecraft_id => " (matches dictionary)".to_string(),
+                Some(id) => format!(" (dictionary says {id})"),
+                None => String::new(),
+            };
+            let mut rows = Vec::from([
+                row(0, 2, h.version as u64, "version", "1 (AOS)".into()),
+                row(
+                    2,
+                    8,
+                    (h.spacecraft_id & 0xFF) as u64,
+                    "spacecraft id",
+                    format!(
+                        "effective 0x{:03X} = {}{scid_note}",
+                        h.spacecraft_id, h.spacecraft_id
+                    ),
+                ),
+                row(
+                    10,
+                    6,
+                    h.vcid as u64,
+                    "virtual channel",
+                    if h.vcid == crate::aos::IDLE_VCID {
+                        "63 — only idle data".into()
+                    } else {
+                        format!("{}", h.vcid)
+                    },
+                ),
+                row(
+                    16,
+                    24,
+                    h.vc_frame_count as u64,
+                    "virtual channel frame count",
+                    format!("{}", h.vc_frame_count),
+                ),
+                row(
+                    40,
+                    1,
+                    h.replay_flag as u64,
+                    "replay flag",
+                    format!("{}", h.replay_flag as u8),
+                ),
+                row(
+                    41,
+                    1,
+                    h.vc_count_cycle_use as u64,
+                    "count cycle use flag",
+                    format!("{}", h.vc_count_cycle_use as u8),
+                ),
+                row(
+                    42,
+                    2,
+                    (h.spacecraft_id >> 8) as u64,
+                    "SCID extension",
+                    "high bits of spacecraft id".into(),
+                ),
+                row(
+                    44,
+                    4,
+                    h.vc_count_cycle as u64,
+                    "VC frame count cycle",
+                    format!("{}", h.vc_count_cycle),
+                ),
+            ]);
+            let mut off = crate::aos::HEADER_LEN as u64;
+            if cfg.fhec {
+                rows.push(Row {
+                    bit: off * 8,
+                    width: 16,
+                    bits: bytes_hex(&bytes[at + off as usize..at + off as usize + 2]),
+                    name: "frame header error control".into(),
+                    value: "not checked".into(),
+                    problem: None,
+                });
+                off += 2;
             }
+            if cfg.insert_zone > 0 {
+                rows.push(Row {
+                    bit: off * 8,
+                    width: cfg.insert_zone as u32 * 8,
+                    bits: bytes_hex(
+                        &bytes[at + off as usize..at + off as usize + cfg.insert_zone as usize],
+                    ),
+                    name: "insert zone".into(),
+                    value: format!("{} octets", cfg.insert_zone),
+                    problem: None,
+                });
+                off += cfg.insert_zone as u64;
+            }
+            rows.push(row(
+                off * 8,
+                16,
+                u16::from_be_bytes([bytes[at + off as usize], bytes[at + off as usize + 1]]) as u64,
+                "M_PDU first header pointer",
+                fhp,
+            ));
+            off += 2;
+            let data_bits = (frame.data.len() * 8) as u32;
+            rows.push(Row {
+                bit: off * 8,
+                width: data_bits,
+                bits: bytes_hex(frame.data),
+                name: "M_PDU packet zone".into(),
+                value: format!("{} octets", frame.data.len()),
+                problem: None,
+            });
+            let mut tbit = off * 8 + data_bits as u64;
+            if let Some(ocf) = frame.ocf {
+                rows.push(row(
+                    tbit,
+                    32,
+                    ocf as u64,
+                    "operational control field",
+                    format!("0x{ocf:08X}"),
+                ));
+                tbit += 32;
+            }
+            if let Some((computed, received)) = frame.fecf {
+                let ok = computed == received;
+                rows.push(Row {
+                    bit: tbit,
+                    width: 16,
+                    bits: format!("0x{received:04x}"),
+                    name: "frame error control (CRC-16)".into(),
+                    value: if ok {
+                        "matches".into()
+                    } else {
+                        format!("computed 0x{computed:04x}")
+                    },
+                    problem: (!ok).then(|| "CRC_FAIL".into()),
+                });
+            }
+            self.out.sections.push(Section {
+                title: format!("frame {index} — AOS transfer frame ({} octets)", cfg.length),
+                base_octet: Some(at),
+                rows,
+            });
+            self.extract(
+                &mut ex,
+                &mut ev,
+                &mut npk,
+                &frame.view(),
+                frame.crc_ok(),
+                index,
+            );
             index += 1;
             pos = at + cfg.length as usize;
         }
@@ -875,19 +1089,19 @@ impl<'d> Ctx<'d> {
 /// break down their parameters.
 pub fn explain(bytes: &[u8], dict: Option<&Dictionary>, mode: Mode) -> Explanation {
     let mut cx = Ctx::new(dict);
-    let frame_cfg = dict.and_then(|d| d.mission.tm_frame);
+    let frame_cfg = dict.and_then(|d| d.mission.frame);
     let frames = match (mode, frame_cfg) {
         (Mode::Packets, _) | (Mode::Auto, None) => None,
         (Mode::Frames, Some(cfg)) => Some(cfg),
         (Mode::Frames, None) => {
             cx.out
                 .problems
-                .push("frames need [mission].tm_frame in the dictionary".into());
+                .push("frames need [mission].tm_frame or aos_frame in the dictionary".into());
             return cx.out;
         }
         (Mode::Auto, Some(cfg)) => {
-            let unit = cfg.length as usize + if cfg.asm { 4 } else { 0 };
-            let looks_framed = if cfg.asm {
+            let unit = cfg.length() as usize + if cfg.asm() { 4 } else { 0 };
+            let looks_framed = if cfg.asm() {
                 bytes.starts_with(&tm::ASM)
             } else {
                 !bytes.is_empty()

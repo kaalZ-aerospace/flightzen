@@ -327,6 +327,7 @@ const MISSION_KEYS: &[&str] = &[
     "time_code",
     "spacecraft_id",
     "tm_frame",
+    "aos_frame",
     "description",
 ];
 const TC_KEYS: &[&str] = &[
@@ -338,6 +339,7 @@ const TC_KEYS: &[&str] = &[
     "epoch",
 ];
 const FRAME_KEYS: &[&str] = &["length", "ocf", "fecf", "asm"];
+const AOS_FRAME_KEYS: &[&str] = &["length", "insert_zone", "fhec", "ocf", "fecf", "asm"];
 const PACKET_KEYS: &[&str] = &[
     "name",
     "apid",
@@ -459,17 +461,34 @@ fn mission(v: &Value) -> R<Mission> {
             })
         }
     };
-    let tm_frame = match o.get("tm_frame") {
-        None => None,
-        Some(v) => {
+    let frame = match (o.get("tm_frame"), o.get("aos_frame")) {
+        (Some(_), Some(_)) => {
+            return err(
+                &o.sub("aos_frame"),
+                "tm_frame and aos_frame are mutually exclusive — a mission has one link layout",
+            )
+        }
+        (Some(v), None) => {
             let f = Obj::new(v, o.sub("tm_frame"), FRAME_KEYS)?;
-            Some(TmFrameConfig {
+            Some(FrameConfig::Tm(TmFrameConfig {
                 length: f.req_int("length", 7, 2048)? as u16,
                 ocf: f.bool_("ocf")?.unwrap_or(false),
                 fecf: f.bool_("fecf")?.unwrap_or(false),
                 asm: f.bool_("asm")?.unwrap_or(false),
-            })
+            }))
         }
+        (None, Some(v)) => {
+            let f = Obj::new(v, o.sub("aos_frame"), AOS_FRAME_KEYS)?;
+            Some(FrameConfig::Aos(AosFrameConfig {
+                length: f.req_int("length", 9, 65535)? as u16,
+                insert_zone: f.int("insert_zone", 0, 255)?.unwrap_or(0) as u8,
+                fhec: f.bool_("fhec")?.unwrap_or(false),
+                ocf: f.bool_("ocf")?.unwrap_or(false),
+                fecf: f.bool_("fecf")?.unwrap_or(false),
+                asm: f.bool_("asm")?.unwrap_or(false),
+            }))
+        }
+        (None, None) => None,
     };
     Ok(Mission {
         name,
@@ -477,7 +496,7 @@ fn mission(v: &Value) -> R<Mission> {
         endianness,
         time_code,
         spacecraft_id: o.int("spacecraft_id", 0, 1023)?.map(|v| v as u16),
-        tm_frame,
+        frame,
         description: o.str_("description")?,
     })
 }
@@ -1032,14 +1051,22 @@ pub fn to_string(d: &Dictionary) -> String {
             ),
         ),
     }
-    if let Some(f) = &m.tm_frame {
-        w.kv(
+    match &m.frame {
+        Some(FrameConfig::Tm(f)) => w.kv(
             "tm_frame",
             format!(
                 "{{ length = {}, ocf = {}, fecf = {}, asm = {} }}",
                 f.length, f.ocf, f.fecf, f.asm
             ),
-        );
+        ),
+        Some(FrameConfig::Aos(f)) => w.kv(
+            "aos_frame",
+            format!(
+                "{{ length = {}, insert_zone = {}, fhec = {}, ocf = {}, fecf = {}, asm = {} }}",
+                f.length, f.insert_zone, f.fhec, f.ocf, f.fecf, f.asm
+            ),
+        ),
+        None => {}
     }
     w.opt_s("description", &m.description);
 

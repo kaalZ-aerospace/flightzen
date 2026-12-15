@@ -506,7 +506,7 @@ pub fn import_rows(rows: &[Vec<String>], mission: MissionInfo) -> Result<Importe
                 endianness: mission.endianness,
                 time_code: mission.time_code,
                 spacecraft_id: None,
-                tm_frame: None,
+                frame: None,
                 description: None,
             },
             calibrations: Vec::new(),

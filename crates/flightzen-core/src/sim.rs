@@ -26,8 +26,8 @@ use alloc::vec::Vec;
 use crate::bits::{self, Raw};
 use crate::crc::crc16_ccitt;
 use crate::model::{
-    Argument, Calibration, CmpOp, Command, Cond, DataType, Dictionary, EnumEntry, Field, LenSource,
-    Packet, Scalar, SecondaryHeader, TmFrameConfig,
+    AosFrameConfig, Argument, Calibration, CmpOp, Command, Cond, DataType, Dictionary, EnumEntry,
+    Field, FrameConfig, LenSource, Packet, Scalar, SecondaryHeader, TmFrameConfig,
 };
 use crate::spp::PrimaryHeader;
 use crate::time;
@@ -653,14 +653,23 @@ fn idle_packet(len: usize) -> Option<Vec<u8>> {
     Some(primary(false, false, 0x7FF, 0, vec![0u8; len - 6]))
 }
 
-/// Packs space packets into a TM frame stream per `cfg`.
+/// Packs space packets into a transfer frame stream per `cfg` — TM
+/// (CCSDS 132.0-B) or AOS (732.0-B) M_PDU service.
 ///
-/// The data field carries back-to-back packets with the first header
+/// The packet zone carries back-to-back packets with the first header
 /// pointer marking where the next packet starts; the tail of the stream
 /// is closed by an idle packet (or zeros) so no frame carries junk. Frame
 /// counters run from 0 on one virtual channel.
-pub fn frames(cfg: &TmFrameConfig, spacecraft_id: u16, vcid: u8, packets: &[Vec<u8>]) -> Vec<u8> {
-    let zone = cfg.length as usize - FRAME_HEADER_LEN - tm::trailer_len(cfg);
+pub fn frames(cfg: &FrameConfig, spacecraft_id: u16, vcid: u8, packets: &[Vec<u8>]) -> Vec<u8> {
+    match cfg {
+        FrameConfig::Tm(c) => tm_frames(c, spacecraft_id, vcid, packets),
+        FrameConfig::Aos(c) => aos_frames(c, spacecraft_id, vcid, packets),
+    }
+}
+
+/// Concatenates `packets`, records where each one starts, and pads the
+/// tail to a `zone` multiple with an idle packet (or zeros).
+fn packet_stream(zone: usize, packets: &[Vec<u8>]) -> (Vec<u8>, Vec<usize>) {
     let mut stream = Vec::new();
     let mut starts = Vec::new();
     for p in packets {
@@ -678,15 +687,25 @@ pub fn frames(cfg: &TmFrameConfig, spacecraft_id: u16, vcid: u8, packets: &[Vec<
             stream.resize(stream.len() + (zone - rem), 0);
         }
     }
+    (stream, starts)
+}
+
+/// First packet start inside the chunk at `at`, else none.
+fn first_pointer(starts: &[usize], at: usize, len: usize) -> u16 {
+    starts
+        .iter()
+        .copied()
+        .find(|&s| s >= at && s < at + len)
+        .map_or(FHP_NO_PACKET_START, |s| (s - at) as u16)
+}
+
+fn tm_frames(cfg: &TmFrameConfig, spacecraft_id: u16, vcid: u8, packets: &[Vec<u8>]) -> Vec<u8> {
+    let zone = cfg.length as usize - FRAME_HEADER_LEN - tm::trailer_len(cfg);
+    let (stream, starts) = packet_stream(zone, packets);
     let mut out = Vec::new();
     let mut at = 0;
     for (mc, chunk) in stream.chunks(zone).enumerate() {
-        // First packet start inside this chunk, or none.
-        let fhp = starts
-            .iter()
-            .copied()
-            .find(|&s| s >= at && s < at + chunk.len())
-            .map_or(FHP_NO_PACKET_START, |s| (s - at) as u16);
+        let fhp = first_pointer(&starts, at, chunk.len());
         let h = FrameHeader {
             version: 0,
             spacecraft_id,
@@ -713,6 +732,28 @@ pub fn frames(cfg: &TmFrameConfig, spacecraft_id: u16, vcid: u8, packets: &[Vec<
             frame.extend_from_slice(&c.to_be_bytes());
         }
         out.extend_from_slice(&frame);
+        at += chunk.len();
+    }
+    out
+}
+
+fn aos_frames(cfg: &AosFrameConfig, spacecraft_id: u16, vcid: u8, packets: &[Vec<u8>]) -> Vec<u8> {
+    let zone = cfg.length as usize - crate::aos::overhead(cfg);
+    let (stream, starts) = packet_stream(zone, packets);
+    let mut out = Vec::new();
+    let mut at = 0;
+    for (mc, chunk) in stream.chunks(zone).enumerate() {
+        let fhp = first_pointer(&starts, at, chunk.len());
+        let h = crate::aos::AosHeader {
+            version: 1,
+            spacecraft_id,
+            vcid,
+            vc_frame_count: mc as u32,
+            replay_flag: false,
+            vc_count_cycle_use: false,
+            vc_count_cycle: 0,
+        };
+        out.extend_from_slice(&crate::aos::encode_frame(cfg, &h, fhp, chunk));
         at += chunk.len();
     }
     out
@@ -844,14 +885,50 @@ subservice = 1
         let d = dict::from_str(DICT).unwrap();
         let mut sim = Sim::with_seed(&d, 5);
         let packets: Vec<Vec<u8>> = (0..6).map(|_| sim.packet(&d.packets[0]).unwrap()).collect();
-        let cfg = TmFrameConfig {
+        let cfg = FrameConfig::Tm(TmFrameConfig {
             length: 64,
             ocf: false,
             fecf: true,
             asm: true,
-        };
+        });
         let stream = frames(&cfg, 42, 0, &packets);
         assert!(stream.starts_with(&tm::ASM));
+        let mut dec = Decoder::new(&d);
+        let events = dec.decode_frames(&stream, &cfg);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, crate::decode::Event::Packet(_)))
+                .count(),
+            6
+        );
+        for e in &events {
+            let crate::decode::Event::Packet(p) = e else {
+                panic!("anomaly event: {e:?}")
+            };
+            assert!(p.anomalies.is_empty(), "{:?}", p.anomalies);
+        }
+    }
+
+    #[test]
+    fn aos_frames_carry_every_packet() {
+        let d = dict::from_str(DICT).unwrap();
+        let mut sim = Sim::with_seed(&d, 5);
+        let packets: Vec<Vec<u8>> = (0..6).map(|_| sim.packet(&d.packets[0]).unwrap()).collect();
+        let cfg = FrameConfig::Aos(AosFrameConfig {
+            length: 64,
+            insert_zone: 3,
+            fhec: true,
+            ocf: true,
+            fecf: true,
+            asm: true,
+        });
+        let stream = frames(&cfg, 0x2AB, 2, &packets);
+        assert!(stream.starts_with(&tm::ASM));
+        // SCID 0x2AB: GVCID low byte 0xAB, extension 0b10 in the signaling
+        // field — checked bit-exactly, not just round-tripped.
+        assert_eq!(stream[5] & 0x3F, 2); // VCID low bits in GVCID
+        assert_eq!(stream[9] & 0x30, 0x20); // SCID extension
         let mut dec = Decoder::new(&d);
         let events = dec.decode_frames(&stream, &cfg);
         assert_eq!(

@@ -740,7 +740,7 @@ pub fn import(text: &str, opts: FprimeOptions) -> Result<Imported, FprimeError> 
                 endianness: Endianness::Big,
                 time_code: None,
                 spacecraft_id: None,
-                tm_frame: None,
+                frame: None,
                 description,
             },
             calibrations: Vec::new(),

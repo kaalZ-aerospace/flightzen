@@ -235,8 +235,8 @@ fn mission(cx: &mut Cx<'_>) {
     if o.time_code != n.time_code {
         cx.push(Class::Breaking, p, "time_code changed".into());
     }
-    if o.tm_frame != n.tm_frame {
-        cx.push(Class::Breaking, p, "tm_frame layout changed".into());
+    if o.frame != n.frame {
+        cx.push(Class::Breaking, p, "frame layout changed".into());
     }
     if o.spacecraft_id != n.spacecraft_id {
         cx.push(

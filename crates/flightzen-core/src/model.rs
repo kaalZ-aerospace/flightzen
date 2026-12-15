@@ -91,8 +91,8 @@ pub struct Mission {
     pub time_code: Option<TimeCode>,
     /// Spacecraft identifier (TM/TC frame SCID), if known.
     pub spacecraft_id: Option<u16>,
-    /// TM transfer frame layout, if the dictionary describes the link layer.
-    pub tm_frame: Option<TmFrameConfig>,
+    /// Transfer frame layout, if the dictionary describes the link layer.
+    pub frame: Option<FrameConfig>,
     pub description: Option<String>,
 }
 
@@ -231,6 +231,61 @@ pub struct TmFrameConfig {
     pub fecf: bool,
     /// Each frame is preceded by the 0x1ACFFC1D attached sync marker.
     pub asm: bool,
+}
+
+/// AOS transfer frame layout (CCSDS 732.0-B).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AosFrameConfig {
+    /// Total frame length in octets, including header and trailer, excluding ASM.
+    pub length: u16,
+    /// Transfer Frame Insert Zone length in octets (0 when absent).
+    pub insert_zone: u8,
+    /// Frame Header Error Control (2 octets, B-4/B-5) present; carried
+    /// opaquely — FlightZen does not Reed-Solomon-correct the header.
+    pub fhec: bool,
+    /// Operational Control Field (4 octets) present.
+    pub ocf: bool,
+    /// Frame Error Control Field (CRC-16-CCITT, 2 octets) present.
+    pub fecf: bool,
+    /// Each frame is preceded by the 0x1ACFFC1D attached sync marker.
+    pub asm: bool,
+}
+
+/// Which space data link protocol frames the stream. A mission has one
+/// physical channel layout, so the dictionary keeps a single slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameConfig {
+    /// CCSDS 132.0-B TM frames (`[mission] tm_frame = {...}`).
+    Tm(TmFrameConfig),
+    /// CCSDS 732.0-B AOS frames, M_PDU packet service
+    /// (`[mission] aos_frame = {...}`).
+    Aos(AosFrameConfig),
+}
+
+impl FrameConfig {
+    /// Frame length in octets, excluding the attached sync marker.
+    pub fn length(&self) -> u16 {
+        match self {
+            Self::Tm(c) => c.length,
+            Self::Aos(c) => c.length,
+        }
+    }
+
+    /// True when each frame is preceded by the attached sync marker.
+    pub fn asm(&self) -> bool {
+        match self {
+            Self::Tm(c) => c.asm,
+            Self::Aos(c) => c.asm,
+        }
+    }
+
+    /// `tm_frame` / `aos_frame` — the dictionary key that declares it.
+    pub fn dict_key(&self) -> &'static str {
+        match self {
+            Self::Tm(_) => "tm_frame",
+            Self::Aos(_) => "aos_frame",
+        }
+    }
 }
 
 /// One telemetry packet definition.

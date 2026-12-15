@@ -4,7 +4,8 @@
 //!
 //! The grammar of spacecraft packets, with no runtime dependencies and no
 //! `std`: the `.flightzen` dictionary model, a TOML reader/writer for it, a
-//! bit codec, XTCE and EDS import, CCSDS Space Packet and TM Transfer Frame parsers, CRC-16-CCITT,
+//! bit codec, XTCE and EDS import, CCSDS Space Packet and TM/AOS transfer
+//! frame parsers, CRC-16-CCITT,
 //! CCSDS time codes, dictionary lint and packet decoding.
 //!
 //! Design invariants (see `CONTRIBUTING.md`):
@@ -25,6 +26,7 @@
 
 extern crate alloc;
 
+pub mod aos;
 pub mod bits;
 pub mod book;
 pub mod cheader;

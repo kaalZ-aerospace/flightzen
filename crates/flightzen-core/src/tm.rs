@@ -88,10 +88,27 @@ pub struct TmFrame<'a> {
     pub fecf: Option<(u16, u16)>,
 }
 
-impl TmFrame<'_> {
+impl<'a> TmFrame<'a> {
     /// True when there is no FECF or it matches.
     pub fn crc_ok(&self) -> bool {
         self.fecf.is_none_or(|(c, r)| c == r)
+    }
+
+    /// The normalized view the packet extractor consumes.
+    pub fn view(&self) -> VcFrameView<'a> {
+        let (idle, first_header_pointer) = match self.header.first_header_pointer {
+            FHP_IDLE => (true, None),
+            FHP_NO_PACKET_START => (false, None),
+            n => (false, Some(n)),
+        };
+        VcFrameView {
+            vcid: self.header.vcid,
+            vc_frame_count: self.header.vc_frame_count as u32,
+            count_wrap: 256,
+            first_header_pointer,
+            idle,
+            data: self.data,
+        }
     }
 }
 
@@ -208,22 +225,43 @@ pub enum VcEvent {
     /// The VC frame count jumped; partial data was dropped.
     FrameGap {
         vcid: u8,
-        expected: u8,
-        received: u8,
+        expected: u32,
+        received: u32,
     },
     /// Octets dropped while resynchronising on the first header pointer.
     Discarded { vcid: u8, octets: usize },
 }
 
+/// The per-frame facts the packet extractor needs, normalized across the
+/// data link protocols FlightZen reads (TM 132.0-B, AOS 732.0-B).
+#[derive(Debug, Clone, Copy)]
+pub struct VcFrameView<'a> {
+    pub vcid: u8,
+    /// Virtual channel frame count, protocol width (u8 TM, u24 AOS).
+    pub vc_frame_count: u32,
+    /// Modulus of the frame count — the value after the maximum.
+    pub count_wrap: u32,
+    /// Offset into `data` where the next packet starts; `None` when no
+    /// packet header begins in this frame.
+    pub first_header_pointer: Option<u16>,
+    /// The whole data field is idle fill (TM FHP_IDLE, AOS VCID 63).
+    pub idle: bool,
+    /// The frame's packet zone.
+    pub data: &'a [u8],
+}
+
 #[derive(Debug, Clone, Default)]
 struct VcState {
     buf: Vec<u8>,
-    last_count: Option<u8>,
+    last_count: Option<u32>,
+    count_wrap: u32,
     synced: bool,
 }
 
-/// Reassembles space packets from TM frames, one buffer per virtual channel,
-/// using the first header pointer to (re)synchronise.
+/// Reassembles space packets from transfer frames, one buffer per virtual
+/// channel, using the first header pointer to (re)synchronise. Protocol
+/// differences (pointer location, count width, idle signalling) are
+/// normalized into [`VcFrameView`] by the frame types.
 #[derive(Debug, Clone, Default)]
 pub struct PacketExtractor {
     vcs: BTreeMap<u8, VcState>,
@@ -235,12 +273,17 @@ impl PacketExtractor {
     }
 
     /// Feeds one frame (call only for frames whose FECF passed).
-    pub fn push(&mut self, frame: &TmFrame<'_>, out: &mut Vec<VcEvent>) {
-        let vcid = frame.header.vcid;
+    pub fn push(&mut self, frame: &VcFrameView<'_>, out: &mut Vec<VcEvent>) {
+        let vcid = frame.vcid;
         let st = self.vcs.entry(vcid).or_default();
-        let count = frame.header.vc_frame_count;
+        st.count_wrap = frame.count_wrap;
+        let count = frame.vc_frame_count;
         if let Some(last) = st.last_count {
-            let expected = last.wrapping_add(1);
+            let expected = if last + 1 >= st.count_wrap {
+                0
+            } else {
+                last + 1
+            };
             if expected != count {
                 out.push(VcEvent::FrameGap {
                     vcid,
@@ -259,18 +302,17 @@ impl PacketExtractor {
         }
         st.last_count = Some(count);
 
-        let fhp = frame.header.first_header_pointer;
         let data = frame.data;
-        if fhp == FHP_IDLE {
+        if frame.idle {
             return;
         }
-        if fhp == FHP_NO_PACKET_START {
+        let Some(fhp) = frame.first_header_pointer else {
             if st.synced {
                 st.buf.extend_from_slice(data);
                 drain(st, out);
             }
             return;
-        }
+        };
         let fhp = fhp as usize;
         if fhp > data.len() {
             // Corrupt pointer: drop everything and wait for the next one.
@@ -406,7 +448,7 @@ mod tests {
         let mut ex = PacketExtractor::new();
         let mut ev = Vec::new();
         for f in [&f1, &f2] {
-            ex.push(&TmFrame::parse(f, &CFG).unwrap(), &mut ev);
+            ex.push(&TmFrame::parse(f, &CFG).unwrap().view(), &mut ev);
         }
         assert_eq!(ev[0], VcEvent::Packet(a));
         assert_eq!(ev[1], VcEvent::Packet(b));
@@ -419,8 +461,8 @@ mod tests {
         let f3 = frame(2, 6, &[a[24..].to_vec(), pkt(0x12, 2)].concat());
         let mut ex = PacketExtractor::new();
         let mut ev = Vec::new();
-        ex.push(&TmFrame::parse(&f1, &CFG).unwrap(), &mut ev);
-        ex.push(&TmFrame::parse(&f3, &CFG).unwrap(), &mut ev);
+        ex.push(&TmFrame::parse(&f1, &CFG).unwrap().view(), &mut ev);
+        ex.push(&TmFrame::parse(&f3, &CFG).unwrap().view(), &mut ev);
         assert_eq!(
             ev[0],
             VcEvent::FrameGap {

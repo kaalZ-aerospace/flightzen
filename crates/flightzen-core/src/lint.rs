@@ -202,16 +202,20 @@ fn signature(cx: &mut Ctx<'_>) {
 }
 
 fn mission(cx: &mut Ctx<'_>) {
-    if let Some(f) = cx.d.mission.tm_frame {
-        let min = crate::tm::FRAME_HEADER_LEN + crate::tm::trailer_len(&f) + 1;
-        if (f.length as usize) < min {
+    if let Some(f) = &cx.d.mission.frame {
+        let (path, length, min) = match f {
+            FrameConfig::Tm(t) => (
+                "mission.tm_frame",
+                t.length,
+                crate::tm::FRAME_HEADER_LEN + crate::tm::trailer_len(t) + 1,
+            ),
+            FrameConfig::Aos(a) => ("mission.aos_frame", a.length, crate::aos::overhead(a) + 1),
+        };
+        if (length as usize) < min {
             cx.error(
                 "FZ014",
-                "mission.tm_frame",
-                format!(
-                    "frame length {} leaves no data field (minimum {min})",
-                    f.length
-                ),
+                path,
+                format!("frame length {length} leaves no data field (minimum {min})"),
             );
         }
     }

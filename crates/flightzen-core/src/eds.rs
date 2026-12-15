@@ -804,7 +804,7 @@ pub fn import(sources: &[Source<'_>], opts: EdsOptions) -> Result<Imported, EdsE
                 endianness: Endianness::Big,
                 time_code: opts.time_code,
                 spacecraft_id,
-                tm_frame: None,
+                frame: None,
                 description: None,
             },
             calibrations: Vec::new(),

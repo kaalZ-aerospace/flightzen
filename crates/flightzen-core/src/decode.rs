@@ -34,11 +34,11 @@ pub enum Anomaly {
     FieldOutOfBounds { field: usize },
     /// A malformed or truncated packet in the input stream.
     Malformed,
-    /// TM frame: virtual channel frame count jumped.
+    /// Transfer frame: virtual channel frame count jumped.
     VcFrameGap {
         vcid: u8,
-        expected: u8,
-        received: u8,
+        expected: u32,
+        received: u32,
     },
     /// TM frame: octets dropped while resynchronising.
     VcDiscarded { vcid: u8, octets: usize },
@@ -682,19 +682,19 @@ impl<'d> Decoder<'d> {
         events
     }
 
-    /// Decodes a buffer of fixed-length TM frames (optionally ASM-prefixed),
-    /// extracting packets per virtual channel. Frames failing FECF are
-    /// reported and not used for extraction.
-    pub fn decode_frames(&mut self, buf: &[u8], cfg: &TmFrameConfig) -> Vec<Event<'d>> {
+    /// Decodes a buffer of fixed-length transfer frames (optionally
+    /// ASM-prefixed), extracting packets per virtual channel. Frames failing
+    /// FECF are reported and not used for extraction.
+    pub fn decode_frames(&mut self, buf: &[u8], cfg: &FrameConfig) -> Vec<Event<'d>> {
         let mut events = Vec::new();
         let mut ex = PacketExtractor::new();
         let mut vc = Vec::new();
         let mut pos = 0usize;
         let mut index = 0usize;
-        let step = cfg.length as usize + if cfg.asm { 4 } else { 0 };
+        let step = cfg.length() as usize + if cfg.asm() { 4 } else { 0 };
         while pos < buf.len() {
             let mut at = pos;
-            if cfg.asm {
+            if cfg.asm() {
                 match crate::tm::find_asm(buf, pos) {
                     Some(a) => {
                         if a != pos {
@@ -714,9 +714,17 @@ impl<'d> Decoder<'d> {
                     }
                 }
             }
-            let frame = match TmFrame::parse(&buf[at..], cfg) {
-                Ok(f) => f,
-                Err(_) => {
+            let parsed = match cfg {
+                FrameConfig::Tm(c) => TmFrame::parse(&buf[at..], c)
+                    .map(|f| (f.view(), f.fecf))
+                    .ok(),
+                FrameConfig::Aos(c) => crate::aos::AosFrame::parse(&buf[at..], c)
+                    .map(|f| (f.view(), f.fecf))
+                    .ok(),
+            };
+            let (view, fecf) = match parsed {
+                Some(p) => p,
+                None => {
                     events.push(Event::Anomaly {
                         position: index,
                         anomaly: Anomaly::Malformed,
@@ -724,13 +732,13 @@ impl<'d> Decoder<'d> {
                     break;
                 }
             };
-            if let Some((computed, received)) = frame.fecf.filter(|(c, r)| c != r) {
+            if let Some((computed, received)) = fecf.filter(|(c, r)| c != r) {
                 events.push(Event::Anomaly {
                     position: index,
                     anomaly: Anomaly::CrcFail { computed, received },
                 });
             } else {
-                ex.push(&frame, &mut vc);
+                ex.push(&view, &mut vc);
                 for e in vc.drain(..) {
                     match e {
                         VcEvent::Packet(bytes) => {
@@ -761,8 +769,8 @@ impl<'d> Decoder<'d> {
                 }
             }
             index += 1;
-            pos = if cfg.asm {
-                at + cfg.length as usize
+            pos = if cfg.asm() {
+                at + cfg.length() as usize
             } else {
                 pos + step
             };

@@ -33,23 +33,38 @@ pub fn book(d: &Dictionary) -> String {
     if let Some(id) = m.spacecraft_id {
         row(&mut o, "Spacecraft id", &format!("0x{id:03X}"));
     }
-    if let Some(f) = &m.tm_frame {
-        let mut opts = Vec::new();
-        if f.asm {
-            opts.push("ASM");
+    if let Some(f) = &m.frame {
+        let (label, length, mut opts) = match f {
+            FrameConfig::Tm(t) => ("TM frame", t.length, Vec::new()),
+            FrameConfig::Aos(a) => {
+                let mut o = Vec::new();
+                if a.insert_zone > 0 {
+                    o.push(format!("insert zone {}B", a.insert_zone));
+                }
+                if a.fhec {
+                    o.push("FHEC".into());
+                }
+                ("AOS frame", a.length, o)
+            }
+        };
+        if f.asm() {
+            opts.push("ASM".into());
         }
-        if f.ocf {
-            opts.push("OCF");
+        let (ocf, fecf) = match f {
+            FrameConfig::Tm(t) => (t.ocf, t.fecf),
+            FrameConfig::Aos(a) => (a.ocf, a.fecf),
+        };
+        if ocf {
+            opts.push("OCF".into());
         }
-        if f.fecf {
-            opts.push("FECF");
+        if fecf {
+            opts.push("FECF".into());
         }
         row(
             &mut o,
-            "TM frame",
+            label,
             &format!(
-                "{} octets{}",
-                f.length,
+                "{length} octets{}",
                 if opts.is_empty() {
                     String::new()
                 } else {

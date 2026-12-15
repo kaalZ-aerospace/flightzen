@@ -1828,7 +1828,7 @@ pub fn import(text: &str, opts: XtceOptions) -> Result<Imported, XtceError> {
                 endianness: opts.endianness.unwrap_or(Endianness::Big),
                 time_code: opts.time_code,
                 spacecraft_id: None,
-                tm_frame: None,
+                frame: None,
                 description: description(&root),
             },
             calibrations: Vec::new(),

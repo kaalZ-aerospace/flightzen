@@ -1858,7 +1858,7 @@ pub fn import(files: &[Source<'_>], opts: CHeaderOptions) -> Result<Imported, CH
                 endianness: endian,
                 time_code: opts.time_code,
                 spacecraft_id: None,
-                tm_frame: None,
+                frame: None,
                 description: None,
             },
             calibrations: Vec::new(),
