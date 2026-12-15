@@ -1,0 +1,37 @@
+# Roadmap
+
+Phases ship in order; each keeps the full gate green (`cargo test --workspace --all-features`,
+`cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`).
+
+## Phase 0 — trust infrastructure (shipped)
+
+Everything risky lands on machinery that catches semantic drift.
+
+- `docs/claims.md`: the public claims policy — every claim has stated evidence.
+- `tests/agreement.rs`: the agreement harness — random lint-clean dictionaries driven
+  through lint → round-trip → diff → encode/decode → XTCE reimport → sim → book;
+  all surfaces must agree.
+- `flightzen verify` / `flightzen sim`: golden-decode CI gate + deterministic
+  synthetic traffic; the lint → sim → decode → verify loop needs no hardware.
+- `fixtures/parity/` + `tests/parity.rs`: the interop parity corpus — Rust, generated
+  C and generated Python decoders held to the same goldens.
+- `flightzen book`: the generated data book (deterministic Markdown ICD).
+- `editors/vscode/`: VS Code extension (grammar, diagnostics, formatter, book preview).
+
+## Phase 1a — model v1 candidates
+
+Ordered by dependency; each item must keep the harness green.
+
+1. **Fixed arrays and strings.** `type = "u8[16]"`-style fixed-size members and
+   `string[N]` text fields — decode, sim, book, codegen (C/Python), XTCE.
+2. **Sub-dictionary composition.** Shared dictionaries (common headers, platform
+   packets) included by mission dictionaries, linted as one merged document.
+3. **Variable-length fields — behind byte-bounds caps.** Length-prefixed or
+   packet-terminated fields; hard caps keep generated decoders static-allocatable.
+4. **XTCE 1.3 export.** On top of the shipped 1.2 export and its ancillary-data
+   conventions.
+
+## Later
+
+- Publishing (`cargo publish`, marketplace for the extension).
+- HTML data book, `fmt --migrate` (required by the model-v1 contract when it lands).
