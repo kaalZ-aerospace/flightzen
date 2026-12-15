@@ -5,6 +5,7 @@ use crate::model::*;
 use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
@@ -198,6 +199,80 @@ fn write_expr(p: &str, endian: Endianness, ty: DataType, offset: u64, v: &str) -
     format!("    {p}_put(data, {offset}u, {bits}u, {v});\n")
 }
 
+/// Octet cap of a variable member (lint restricts it to `u8[N]`/`string[N]`).
+fn var_cap(ty: DataType) -> u32 {
+    match ty {
+        DataType::Array(_, n) | DataType::Text(n) => n as u32,
+        _ => 0,
+    }
+}
+
+/// Emits `uint32_t <f>_n` while decoding: source value, cap, and the octets
+/// actually present are all bounds. `len` is the packet buffer length.
+fn decode_count(o: &mut String, def: &Def<'_>, names: &[String], it: &super::Item<'_>, f: &str) {
+    let cap = var_cap(it.ty);
+    let room = format!(
+        "(len > {}u ? len - {}u : 0u)",
+        it.offset_bits / 8,
+        it.offset_bits / 8
+    );
+    let raw = match it.length {
+        Some(LenSource::Member(n)) => {
+            let src = def
+                .items
+                .iter()
+                .zip(names)
+                .find(|(x, _)| x.name == n.as_str())
+                .map(|(_, f)| f.as_str())
+                .unwrap_or("0");
+            format!("(uint64_t)out->{src}")
+        }
+        Some(LenSource::RestOfPacket) => room.clone(),
+        None => return,
+    };
+    let _ = writeln!(
+        o,
+        "    uint64_t {f}_raw_n = {raw};\n    uint32_t {f}_n = {f}_raw_n > {room} ? (uint32_t)({room}) : (uint32_t){f}_raw_n;\n    if ({f}_n > {cap}u) {f}_n = {cap}u;"
+    );
+}
+
+/// Emits the encode-side count check and `uint32_t <f>_n`.
+fn encode_count(
+    o: &mut String,
+    def: &Def<'_>,
+    names: &[String],
+    count_names: &[Option<String>],
+    it: &super::Item<'_>,
+    f: &str,
+) {
+    let cap = var_cap(it.ty);
+    let raw = match it.length {
+        Some(LenSource::Member(n)) => {
+            let src = def
+                .items
+                .iter()
+                .zip(names)
+                .find(|(x, _)| x.name == n.as_str())
+                .map(|(_, f)| f.as_str())
+                .unwrap_or("0");
+            format!("(uint64_t)in->{src}")
+        }
+        Some(LenSource::RestOfPacket) => {
+            let i = def
+                .items
+                .iter()
+                .position(|x| core::ptr::eq(x, it))
+                .unwrap_or(0);
+            format!("(uint64_t)in->{}", count_names[i].as_deref().unwrap_or("0"))
+        }
+        None => return,
+    };
+    let _ = writeln!(
+        o,
+        "    uint64_t {f}_raw_n = {raw};\n    if ({f}_raw_n > {cap}u) return -1;\n    uint32_t {f}_n = (uint32_t){f}_raw_n;"
+    );
+}
+
 fn write_def(
     o: &mut String,
     p: &str,
@@ -243,7 +318,11 @@ fn write_def(
         def.secondary_header.as_str()
     );
     let bytes = def.data_bytes();
-    let _ = writeln!(o, "#define {m}_DATA_BYTES {bytes}u");
+    let min_bytes = def.min_data_bytes();
+    let _ = writeln!(
+        o,
+        "#define {m}_DATA_BYTES {bytes}u\n#define {m}_DATA_MIN_BYTES {min_bytes}u"
+    );
 
     let mut fids = BTreeSet::new();
     let names: Vec<String> = def
@@ -251,6 +330,14 @@ fn write_def(
         .iter()
         .map(|it| ident(it.name, C_KEYWORDS, &mut fids))
         .collect();
+    // Packet-rest arrays/strings need an explicit decoded octet count.
+    let mut count_names: Vec<Option<String>> = vec![None; def.items.len()];
+    for (i, it) in def.items.iter().enumerate() {
+        if matches!(it.length, Some(LenSource::RestOfPacket)) {
+            let n = ident(&format!("{}_len", names[i]), C_KEYWORDS, &mut fids);
+            count_names[i] = Some(n);
+        }
+    }
     for (it, f) in def.items.iter().zip(&names) {
         let mut labels = BTreeSet::new();
         for e in it.enumeration {
@@ -259,7 +346,7 @@ fn write_def(
         }
     }
     let _ = writeln!(o, "\ntypedef struct {{");
-    for (it, f) in def.items.iter().zip(&names) {
+    for (i, (it, f)) in def.items.iter().zip(&names).enumerate() {
         let mut notes = Vec::new();
         if it.name != f {
             notes.push(format!("`{}`", comment(it.name)));
@@ -290,6 +377,9 @@ fn write_def(
                 let _ = writeln!(o, "    {} {f};{c}", c_type(it.ty));
             }
         }
+        if let Some(n) = &count_names[i] {
+            let _ = writeln!(o, "    uint32_t {n}; /* decoded octet count for {f} */");
+        }
     }
     if def.items.is_empty() {
         o.push_str("    uint8_t unused_; /* no fields */\n");
@@ -298,40 +388,52 @@ fn write_def(
 
     let _ = writeln!(
         o,
-        "/* Returns 0, or -1 if `len` is shorter than {m}_DATA_BYTES. */\nstatic inline int {t}_decode(const uint8_t *data, size_t len, {t}_t *out) {{"
+        "/* Returns 0, or -1 if `len` is shorter than {m}_DATA_MIN_BYTES. */\nstatic inline int {t}_decode(const uint8_t *data, size_t len, {t}_t *out) {{"
     );
-    // A zero-length definition needs no check (and `len < 0u` trips -Wtype-limits).
-    let len_check = if def.data_bytes() == 0 {
-        "    (void)len;".to_string()
+    if min_bytes == 0 {
+        o.push_str("    (void)len;\n");
     } else {
-        format!("    if (len < {m}_DATA_BYTES) return -1;")
-    };
-    let _ = writeln!(o, "{len_check}");
+        let _ = writeln!(o, "    if (len < {m}_DATA_MIN_BYTES) return -1;");
+    }
     if def.items.is_empty() {
         o.push_str("    (void)data;\n    memset(out, 0, sizeof *out);\n");
     }
-    for (it, f) in def.items.iter().zip(&names) {
+    for (i, (it, f)) in def.items.iter().zip(&names).enumerate() {
+        decode_count(o, def, &names, it, f);
         match it.ty {
             DataType::Array(elem, n) => {
                 let ebits = elem.dtype().bits() as u64;
-                for i in 0..n {
+                if it.length.is_some() {
                     let _ = writeln!(
                         o,
-                        "    out->{f}[{i}] = {};",
-                        read_expr(
-                            p,
-                            it.endianness,
-                            elem.dtype(),
-                            it.offset_bits as u64 + i as u64 * ebits
-                        )
+                        "    memset(out->{f}, 0, sizeof out->{f});\n    for (uint32_t i = 0; i < {f}_n; i++) {{ out->{f}[i] = (uint8_t){p}_get(data, {}u + i * {ebits}u, {ebits}u); }}",
+                        it.offset_bits
                     );
+                } else {
+                    for i in 0..n {
+                        let _ = writeln!(
+                            o,
+                            "    out->{f}[{i}] = {};",
+                            read_expr(
+                                p,
+                                it.endianness,
+                                elem.dtype(),
+                                it.offset_bits as u64 + i as u64 * ebits
+                            )
+                        );
+                    }
                 }
             }
             DataType::Text(octets) => {
                 let byte0 = it.offset_bits as u64 / 8;
+                let limit = if it.length.is_some() {
+                    format!("{f}_n")
+                } else {
+                    octets.to_string()
+                };
                 let _ = writeln!(
                     o,
-                    "    memset(out->{f}, 0, {});\n    for (uint32_t i = 0; i < {octets}u; i++) {{ out->{f}[i] = (char)data[{byte0}u + i]; if (!out->{f}[i]) break; }}",
+                    "    memset(out->{f}, 0, {});\n    for (uint32_t i = 0; i < ({limit}); i++) {{ out->{f}[i] = (char)data[{byte0}u + i]; if (!out->{f}[i]) break; }}",
                     octets as u32 + 1
                 );
             }
@@ -343,15 +445,30 @@ fn write_def(
                 );
             }
         }
+        if let Some(n) = &count_names[i] {
+            let _ = writeln!(o, "    out->{n} = {f}_n;");
+        }
     }
     o.push_str("    return 0;\n}\n\n");
 
     let _ = writeln!(
         o,
-        "/* Writes {m}_DATA_BYTES octets; returns that count, or -1 if `len` is too short. */\nstatic inline int {t}_encode(const {t}_t *in, uint8_t *data, size_t len) {{"
+        "/* Writes the encoded data and returns its octet count, or -1 if `len` is too short or a runtime count exceeds its cap. */\nstatic inline int {t}_encode(const {t}_t *in, uint8_t *data, size_t len) {{"
     );
-    let _ = writeln!(o, "{len_check}");
-    let _ = writeln!(o, "    memset(data, 0, {m}_DATA_BYTES);");
+    for (it, f) in def.items.iter().zip(&names) {
+        encode_count(o, def, &names, &count_names, it, f);
+    }
+    let tail_need = def
+        .items
+        .iter()
+        .zip(&names)
+        .find(|(it, _)| it.tail && it.length.is_some())
+        .map(|(it, f)| format!("{}u + {f}_n", it.offset_bits / 8));
+    let _ = writeln!(
+        o,
+        "    size_t need = {};\n    if (len < need) return -1;\n    memset(data, 0, need);",
+        tail_need.unwrap_or_else(|| format!("{m}_DATA_BYTES"))
+    );
     if def.items.is_empty() {
         o.push_str("    (void)in;\n");
     }
@@ -359,21 +476,34 @@ fn write_def(
         match it.ty {
             DataType::Array(elem, n) => {
                 let ebits = elem.dtype().bits() as u64;
-                for i in 0..n {
-                    o.push_str(&write_expr(
-                        p,
-                        it.endianness,
-                        elem.dtype(),
-                        it.offset_bits as u64 + i as u64 * ebits,
-                        &format!("in->{f}[{i}]"),
-                    ));
+                if it.length.is_some() {
+                    let _ = writeln!(
+                        o,
+                        "    for (uint32_t i = 0; i < {f}_n; i++) {{ {p}_put(data, {}u + i * {ebits}u, {ebits}u, (uint64_t)in->{f}[i]); }}",
+                        it.offset_bits
+                    );
+                } else {
+                    for i in 0..n {
+                        o.push_str(&write_expr(
+                            p,
+                            it.endianness,
+                            elem.dtype(),
+                            it.offset_bits as u64 + i as u64 * ebits,
+                            &format!("in->{f}[{i}]"),
+                        ));
+                    }
                 }
             }
             DataType::Text(octets) => {
                 let byte0 = it.offset_bits as u64 / 8;
+                let limit = if it.length.is_some() {
+                    format!("{f}_n")
+                } else {
+                    octets.to_string()
+                };
                 let _ = writeln!(
                     o,
-                    "    for (uint32_t i = 0; i < {octets}u && in->{f}[i]; i++) data[{byte0}u + i] = (uint8_t)in->{f}[i];"
+                    "    for (uint32_t i = 0; i < ({limit}) && in->{f}[i]; i++) data[{byte0}u + i] = (uint8_t)in->{f}[i];"
                 );
             }
             _ => o.push_str(&write_expr(
@@ -385,7 +515,7 @@ fn write_def(
             )),
         }
     }
-    let _ = writeln!(o, "    return (int){m}_DATA_BYTES;\n}}\n");
+    let _ = writeln!(o, "    return (int)need;\n}}\n");
 
     if def.command {
         let _ = writeln!(o, "/* Sets arguments to their defaults (uncalibrated ones only). */\nstatic inline void {t}_init({t}_t *c) {{");

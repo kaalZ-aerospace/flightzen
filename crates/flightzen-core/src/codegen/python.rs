@@ -4,7 +4,8 @@ use super::{comment, defs, ident, num, Def, Item};
 use crate::model::*;
 use alloc::collections::BTreeSet;
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
@@ -256,11 +257,20 @@ fn decode_expr(it: &Item<'_>, ty: DataType, off: &str) -> String {
     }
 }
 
+/// Octet cap of a variable member (lint restricts it to `u8[N]`/`string[N]`).
+fn var_cap(ty: DataType) -> Option<u32> {
+    match ty {
+        DataType::Array(Scalar::Uint(8), n) | DataType::Text(n) => Some(n as u32),
+        _ => None,
+    }
+}
+
 /// One member's decode expression (list for arrays, str for text).
-fn member_decode(it: &Item<'_>) -> String {
+fn member_decode(it: &Item<'_>, count: Option<&str>) -> String {
     match it.ty {
         DataType::Array(elem, n) => {
             let ebits = elem.dtype().bits();
+            let n = count.map_or_else(|| n.to_string(), ToString::to_string);
             format!(
                 "[{e} for _i in range({n})]",
                 e = decode_expr(
@@ -272,6 +282,7 @@ fn member_decode(it: &Item<'_>) -> String {
         }
         DataType::Text(octets) => {
             let b0 = it.offset_bits / 8;
+            let octets = count.map_or_else(|| octets.to_string(), ToString::to_string);
             format!(
                 "data[{b0}:{b0} + {octets}].split(b\"\\x00\")[0].decode(\"utf-8\", \"replace\")"
             )
@@ -281,7 +292,7 @@ fn member_decode(it: &Item<'_>) -> String {
 }
 
 /// One member's encode statements (indent 8).
-fn member_encode(it: &Item<'_>, f: &str) -> String {
+fn member_encode(it: &Item<'_>, f: &str, count: Option<&str>) -> String {
     let put = |ind: &str, ty: DataType, off: &str, v: &str| {
         let bits = ty.bits();
         let mut v = match ty {
@@ -305,8 +316,9 @@ fn member_encode(it: &Item<'_>, f: &str) -> String {
     match it.ty {
         DataType::Array(elem, n) => {
             let ebits = elem.dtype().bits();
+            let n = count.map_or_else(|| n.to_string(), ToString::to_string);
             format!(
-                "        for _i in range({n}):\n{}",
+                "        if len(self.{f}) < {n}:\n            raise ValueError(\"{f} shorter than its declared length\")\n        for _i in range({n}):\n{}",
                 put(
                     "            ",
                     elem.dtype(),
@@ -317,6 +329,7 @@ fn member_encode(it: &Item<'_>, f: &str) -> String {
         }
         DataType::Text(octets) => {
             let b0 = it.offset_bits / 8;
+            let octets = count.map_or_else(|| octets.to_string(), ToString::to_string);
             format!(
                 "        for _i, _c in enumerate(self.{f}.encode(\"utf-8\", \"replace\")[:{octets}]):\n            buf[{b0} + _i] = _c\n"
             )
@@ -337,6 +350,13 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>) {
         .iter()
         .map(|it| ident(it.name, PY_KEYWORDS, &mut fids))
         .collect();
+    // Packet-rest arrays/strings need an explicit decoded octet count.
+    let mut count_names: Vec<Option<String>> = vec![None; def.items.len()];
+    for (i, it) in def.items.iter().enumerate() {
+        if matches!(it.length, Some(LenSource::RestOfPacket)) {
+            count_names[i] = Some(ident(&format!("{}_len", names[i]), PY_KEYWORDS, &mut fids));
+        }
+    }
     let _ = writeln!(o, "\n@dataclass\nclass {cls}:");
     let kind = if def.command {
         "Command"
@@ -374,6 +394,7 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>) {
         None => o.push_str("    ID_FIELD = None\n    ID_VALUE = None\n"),
     }
     let _ = writeln!(o, "    DATA_BYTES = {}", def.data_bytes());
+    let _ = writeln!(o, "    DATA_MIN_BYTES = {}", def.min_data_bytes());
     let mut states = Vec::new();
     let mut units = Vec::new();
     let mut limits = Vec::new();
@@ -412,7 +433,7 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>) {
         if fields.len() == 1 { "," } else { "" }
     );
 
-    for (it, f) in def.items.iter().zip(&names) {
+    for (i, (it, f)) in def.items.iter().zip(&names).enumerate() {
         let (ty, zero) = match it.ty {
             DataType::Array(elem, n) => {
                 let z = if elem.dtype().is_float() { "0.0" } else { "0" };
@@ -446,6 +467,9 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>) {
             format!("  # {}", c.join(" "))
         };
         let _ = writeln!(o, "    {f}: {ty} = {init}{c}");
+        if let Some(n) = &count_names[i] {
+            let _ = writeln!(o, "    {n}: int = 0  # decoded octet count for {f}");
+        }
     }
     if def.items.is_empty() {
         o.push_str("    pass\n");
@@ -453,21 +477,92 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>) {
 
     let _ = writeln!(
         o,
-        "\n    @classmethod\n    def decode(cls, data: bytes) -> \"{cls}\":\n        if len(data) < cls.DATA_BYTES:\n            raise ValueError(f\"{{cls.NAME}} needs {{cls.DATA_BYTES}} octets, got {{len(data)}}\")"
+        "\n    @classmethod\n    def decode(cls, data: bytes) -> \"{cls}\":\n        if len(data) < cls.DATA_MIN_BYTES:\n            raise ValueError(f\"{{cls.NAME}} needs at least {{cls.DATA_MIN_BYTES}} octets, got {{len(data)}}\")"
     );
     if def.items.is_empty() {
         o.push_str("        return cls()\n");
     } else {
+        for (i, (it, _f)) in def.items.iter().zip(&names).enumerate() {
+            let count = it.length.as_ref().map(|src| {
+                let room = format!("max(len(data) - {}, 0)", it.offset_bits / 8);
+                let raw = match src {
+                    LenSource::Member(name) => {
+                        let j = def
+                            .items
+                            .iter()
+                            .position(|x| x.name == name.as_str())
+                            .unwrap_or(0);
+                        format!("_v{j}")
+                    }
+                    LenSource::RestOfPacket => room.clone(),
+                };
+                format!(
+                    "_n{i} = min(int({raw}), {}, {room})",
+                    var_cap(it.ty).unwrap_or(0)
+                )
+            });
+            if let Some(c) = count {
+                let _ = writeln!(o, "        {c}");
+            }
+            let count_expr = it.length.as_ref().map(|_| format!("_n{i}"));
+            let _ = writeln!(
+                o,
+                "        _v{i} = {}",
+                member_decode(it, count_expr.as_deref())
+            );
+            if let Some(n) = &count_names[i] {
+                let _ = writeln!(o, "        _v{i}len = _n{i}  # {n}");
+            }
+        }
         o.push_str("        return cls(\n");
-        for (it, f) in def.items.iter().zip(&names) {
-            let _ = writeln!(o, "            {f}={},", member_decode(it));
+        for (i, f) in names.iter().enumerate() {
+            let _ = writeln!(o, "            {f}=_v{i},");
+            if let Some(n) = &count_names[i] {
+                let _ = writeln!(o, "            {n}=_v{i}len,");
+            }
         }
         o.push_str("        )\n");
     }
 
-    o.push_str("\n    def encode(self) -> bytes:\n        buf = bytearray(self.DATA_BYTES)\n");
-    for (it, f) in def.items.iter().zip(&names) {
-        o.push_str(&member_encode(it, f));
+    o.push_str("\n    def encode(self) -> bytes:\n");
+    for (i, (it, f)) in def.items.iter().zip(&names).enumerate() {
+        if let Some(src) = it.length {
+            let raw = match src {
+                LenSource::Member(name) => {
+                    let j = def
+                        .items
+                        .iter()
+                        .zip(&names)
+                        .find(|(x, _)| x.name == name.as_str())
+                        .map(|(_, f)| f.as_str())
+                        .unwrap_or("0");
+                    format!("self.{j}")
+                }
+                LenSource::RestOfPacket => {
+                    format!("self.{}", count_names[i].as_deref().unwrap_or("0"))
+                }
+            };
+            let _ = writeln!(
+                o,
+                "        _n{i} = int({raw})\n        if _n{i} < 0 or _n{i} > {}:\n            raise ValueError(\"{f} length exceeds its cap\")",
+                var_cap(it.ty).unwrap_or(0)
+            );
+        }
+    }
+    let tail_need = def
+        .items
+        .iter()
+        .enumerate()
+        .find(|(_, it)| it.tail && it.length.is_some())
+        .map(|(i, it)| format!("{} + _n{i}", it.offset_bits / 8));
+    let _ = writeln!(
+        o,
+        "        _need = {}\n        buf = bytearray(_need)",
+        tail_need.unwrap_or_else(|| "self.DATA_BYTES".into())
+    );
+    for (i, (it, f)) in def.items.iter().zip(&names).enumerate() {
+        let count = it.length.as_ref().map(|_| format!("_n{i}"));
+        o.push_str(&member_encode(it, f, count.as_deref()));
     }
     o.push_str("        return bytes(buf)\n");
 

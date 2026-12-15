@@ -28,6 +28,9 @@ pub(crate) struct Item<'d> {
     pub offset_bits: u32,
     pub ty: DataType,
     pub endianness: Endianness,
+    pub length: Option<&'d LenSource>,
+    /// Last declared member: a variable tail may end before its cap.
+    pub tail: bool,
     pub calibration: Option<&'d Calibration>,
     pub calibration_name: Option<&'d str>,
     pub unit: Option<&'d str>,
@@ -52,14 +55,31 @@ pub(crate) struct Def<'d> {
 }
 
 impl Def<'_> {
-    /// Application-data octets the items span.
+    /// Application-data octets the items can occupy at their declared caps.
     pub fn data_bytes(&self) -> u32 {
         self.items
             .iter()
-            .map(|i| i.offset_bits + i.ty.bits())
+            .map(|i| i.offset_bits as u64 + i.ty.bits() as u64)
             .max()
             .unwrap_or(0)
-            .div_ceil(8)
+            .div_ceil(8) as u32
+    }
+
+    /// Smallest legal application-data length: a last variable member may
+    /// carry zero octets even though its type declares the cap.
+    pub fn min_data_bytes(&self) -> u32 {
+        self.items
+            .iter()
+            .map(|i| {
+                if i.tail && i.length.is_some() {
+                    i.offset_bits as u64
+                } else {
+                    i.offset_bits as u64 + i.ty.bits() as u64
+                }
+            })
+            .max()
+            .unwrap_or(0)
+            .div_ceil(8) as u32
     }
 }
 
@@ -85,11 +105,14 @@ pub(crate) fn defs(d: &Dictionary) -> Vec<Def<'_>> {
             items: p
                 .fields
                 .iter()
-                .map(|f| Item {
+                .enumerate()
+                .map(|(i, f)| Item {
                     name: &f.name,
                     offset_bits: f.offset_bits,
                     ty: f.ty,
                     endianness: f.endianness.unwrap_or(d.mission.endianness),
+                    length: f.length.as_ref(),
+                    tail: i + 1 == p.fields.len(),
                     calibration: f.calibration.as_ref().and_then(|c| d.resolve(c)),
                     calibration_name: cal_name(&f.calibration),
                     unit: f.unit.as_deref(),
@@ -115,11 +138,14 @@ pub(crate) fn defs(d: &Dictionary) -> Vec<Def<'_>> {
             items: c
                 .args
                 .iter()
-                .map(|a| Item {
+                .enumerate()
+                .map(|(i, a)| Item {
                     name: &a.name,
                     offset_bits: a.offset_bits,
                     ty: a.ty,
                     endianness: a.endianness.unwrap_or(d.mission.endianness),
+                    length: a.length.as_ref(),
+                    tail: i + 1 == c.args.len(),
                     calibration: a.calibration.as_ref().and_then(|c| d.resolve(c)),
                     calibration_name: cal_name(&a.calibration),
                     unit: a.unit.as_deref(),

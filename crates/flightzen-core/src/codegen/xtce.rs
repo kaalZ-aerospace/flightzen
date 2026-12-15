@@ -154,6 +154,33 @@ const PUS_TC: &[Header] = &[
 /// `EnumerationList` to a calibrated or float type, so labels ride as
 /// ancillary data instead. The label is quoted so a line can never begin or
 /// end in whitespace: element text trimming must not eat the delimiters.
+/// Ancillary data preserving dictionary semantics XTCE cannot express on a
+/// fixed-cap entry: the original member name and its runtime length source.
+fn item_ancillary(xtce_name: &str, it: &Item<'_>) -> Option<String> {
+    let mut s = String::new();
+    if xtce_name != it.name {
+        let _ = write!(
+            s,
+            "<xtce:AncillaryData name=\"FlightZen:name\">{}</xtce:AncillaryData>",
+            esc(it.name)
+        );
+    }
+    match it.length {
+        Some(LenSource::Member(n)) => {
+            let _ = write!(
+                s,
+                "<xtce:AncillaryData name=\"FlightZen:length\">{}</xtce:AncillaryData>",
+                esc(n)
+            );
+        }
+        Some(LenSource::RestOfPacket) => {
+            s.push_str("<xtce:AncillaryData name=\"FlightZen:length\">packet</xtce:AncillaryData>");
+        }
+        None => {}
+    }
+    (!s.is_empty()).then(|| format!("<xtce:AncillaryDataSet>{s}</xtce:AncillaryDataSet>"))
+}
+
 fn enum_ancillary(enumeration: &[EnumEntry]) -> String {
     let mut s = String::from("<xtce:AncillaryDataSet><xtce:AncillaryData name=\"FlightZen:enum\">");
     for e in enumeration {
@@ -291,6 +318,8 @@ fn type_elems(n: &str, it: &Item<'_>, k: &str, extra: &str) -> String {
                 offset_bits: it.offset_bits,
                 ty: elem.dtype(),
                 endianness: it.endianness,
+                length: None,
+                tail: false,
                 calibration: it.calibration,
                 calibration_name: it.calibration_name,
                 unit: it.unit,
@@ -470,19 +499,21 @@ pub fn generate(d: &Dictionary) -> String {
                 .description
                 .map(|s| format!(" shortDescription=\"{}\"", esc(s)))
                 .unwrap_or_default();
-            // XTCE parameter names are global: a renamed field keeps its
-            // dictionary name in ancillary data so import can restore it.
-            if pnames[&(di, ii)] == it.name {
-                let _ = writeln!(
-                    o,
-                    "      <xtce:Parameter name=\"{n}\" parameterTypeRef=\"{n}_T\"{desc}/>"
-                );
-            } else {
-                let _ = writeln!(
-                    o,
-                    "      <xtce:Parameter name=\"{n}\" parameterTypeRef=\"{n}_T\"{desc}><xtce:AncillaryDataSet><xtce:AncillaryData name=\"FlightZen:name\">{}</xtce:AncillaryData></xtce:AncillaryDataSet></xtce:Parameter>",
-                    esc(it.name)
-                );
+            // XTCE parameter names are global; dictionary names and runtime
+            // length sources ride as ancillary data so import restores them.
+            match item_ancillary(&pnames[&(di, ii)], it) {
+                Some(a) => {
+                    let _ = writeln!(
+                        o,
+                        "      <xtce:Parameter name=\"{n}\" parameterTypeRef=\"{n}_T\"{desc}>{a}</xtce:Parameter>"
+                    );
+                }
+                None => {
+                    let _ = writeln!(
+                        o,
+                        "      <xtce:Parameter name=\"{n}\" parameterTypeRef=\"{n}_T\"{desc}/>"
+                    );
+                }
             }
         }
     }
@@ -693,17 +724,19 @@ pub fn generate(d: &Dictionary) -> String {
                     if let Some(desc) = it.description {
                         let _ = write!(attrs, " shortDescription=\"{}\"", esc(desc));
                     }
-                    if lnames[ii] == it.name {
-                        let _ = writeln!(
-                            o,
-                            "          <xtce:Argument name=\"{n}\" argumentTypeRef=\"{t}_T\"{attrs}/>"
-                        );
-                    } else {
-                        let _ = writeln!(
-                            o,
-                            "          <xtce:Argument name=\"{n}\" argumentTypeRef=\"{t}_T\"{attrs}><xtce:AncillaryDataSet><xtce:AncillaryData name=\"FlightZen:name\">{}</xtce:AncillaryData></xtce:AncillaryDataSet></xtce:Argument>",
-                            esc(it.name)
-                        );
+                    match item_ancillary(&lnames[ii], it) {
+                        Some(a) => {
+                            let _ = writeln!(
+                                o,
+                                "          <xtce:Argument name=\"{n}\" argumentTypeRef=\"{t}_T\"{attrs}>{a}</xtce:Argument>"
+                            );
+                        }
+                        None => {
+                            let _ = writeln!(
+                                o,
+                                "          <xtce:Argument name=\"{n}\" argumentTypeRef=\"{t}_T\"{attrs}/>"
+                            );
+                        }
                     }
                 }
                 o.push_str("        </xtce:ArgumentList>\n");
