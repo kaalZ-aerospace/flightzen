@@ -267,6 +267,16 @@ fn one_value<'d>(
     }
 }
 
+/// Whether a member's `if` condition holds over the values decoded so far.
+/// A source that was never decoded (out of bounds) reads as absent.
+fn cond_met(cond: &Cond, values: &[Value<'_>]) -> bool {
+    values
+        .iter()
+        .find(|v| v.name == cond.member.as_str() && v.index.is_none())
+        .and_then(|v| v.raw.as_i128())
+        .is_some_and(|v| cond.test(v))
+}
+
 /// Runtime octet/element count for a capped variable member.
 fn var_count(
     source: &LenSource,
@@ -490,6 +500,11 @@ impl<'d> Decoder<'d> {
         match def {
             Some(Definition::Telemetry(pk)) => {
                 for (i, f) in pk.fields.iter().enumerate() {
+                    // An absent conditional member decodes no values; its
+                    // wire span, when the packet includes it, is ignored.
+                    if f.if_.as_ref().is_some_and(|c| !cond_met(c, &out.values)) {
+                        continue;
+                    }
                     let vs = read_values(
                         dict,
                         user,
@@ -512,6 +527,9 @@ impl<'d> Decoder<'d> {
             }
             Some(Definition::Command(c)) => {
                 for (i, a) in c.args.iter().enumerate() {
+                    if a.if_.as_ref().is_some_and(|c| !cond_met(c, &out.values)) {
+                        continue;
+                    }
                     let vs = read_values(
                         dict,
                         user,
@@ -537,33 +555,55 @@ impl<'d> Decoder<'d> {
         // Without a declared length, fields running off the end already
         // produced FIELD_OUT_OF_BOUNDS; also flag the packet as too short.
         if length_bytes.is_none() {
+            // A variable or conditional member that is last on the wire may
+            // legitimately carry nothing — the packet may end at its offset.
+            let min_bits = |max_end: u64, off: u32, ty: DataType, shrinkable: bool| {
+                let end = off as u64 + ty.bits() as u64;
+                if shrinkable && end == max_end {
+                    off as u64
+                } else {
+                    end
+                }
+            };
             let need_bits = match def {
-                Some(Definition::Telemetry(pk)) => pk
-                    .fields
-                    .iter()
-                    .enumerate()
-                    .map(|(i, f)| {
-                        // A last variable member may legitimately be empty;
-                        // its declared cap is only the upper bound.
-                        if f.length.is_some() && i + 1 == pk.fields.len() {
-                            f.offset_bits as u64
-                        } else {
-                            f.offset_bits as u64 + f.ty.bits() as u64
-                        }
-                    })
-                    .max(),
-                Some(Definition::Command(c)) => c
-                    .args
-                    .iter()
-                    .enumerate()
-                    .map(|(i, a)| {
-                        if a.length.is_some() && i + 1 == c.args.len() {
-                            a.offset_bits as u64
-                        } else {
-                            a.offset_bits as u64 + a.ty.bits() as u64
-                        }
-                    })
-                    .max(),
+                Some(Definition::Telemetry(pk)) => {
+                    let max = pk
+                        .fields
+                        .iter()
+                        .map(|f| f.offset_bits as u64 + f.ty.bits() as u64)
+                        .max()
+                        .unwrap_or(0);
+                    pk.fields
+                        .iter()
+                        .map(|f| {
+                            min_bits(
+                                max,
+                                f.offset_bits,
+                                f.ty,
+                                f.length.is_some() || f.if_.is_some(),
+                            )
+                        })
+                        .max()
+                }
+                Some(Definition::Command(c)) => {
+                    let max = c
+                        .args
+                        .iter()
+                        .map(|a| a.offset_bits as u64 + a.ty.bits() as u64)
+                        .max()
+                        .unwrap_or(0);
+                    c.args
+                        .iter()
+                        .map(|a| {
+                            min_bits(
+                                max,
+                                a.offset_bits,
+                                a.ty,
+                                a.length.is_some() || a.if_.is_some(),
+                            )
+                        })
+                        .max()
+                }
                 None => None,
             }
             .unwrap_or(0);

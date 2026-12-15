@@ -233,6 +233,7 @@ fn ty_cell(
     ty: DataType,
     endianness: Option<Endianness>,
     length: Option<&LenSource>,
+    cond: Option<&Cond>,
 ) -> String {
     let base = match endianness {
         Some(e) if e != d.mission.endianness => {
@@ -243,9 +244,13 @@ fn ty_cell(
         }
         _ => format!("`{ty}`"),
     };
-    match length {
+    let base = match length {
         Some(LenSource::Member(n)) => format!("{base}, len `{n}`"),
         Some(LenSource::RestOfPacket) => format!("{base}, len packet"),
+        None => base,
+    };
+    match cond {
+        Some(c) => format!("{base}, if `{c}`"),
         None => base,
     }
 }
@@ -307,7 +312,7 @@ fn packet(o: &mut String, d: &Dictionary, p: &Packet) {
             "| `{}` | {} | {} | {} | {} | {} | {} | {} |",
             esc(&f.name),
             bits_cell(f.offset_bits, f.ty),
-            ty_cell(d, f.ty, f.endianness, f.length.as_ref()),
+            ty_cell(d, f.ty, f.endianness, f.length.as_ref(), f.if_.as_ref()),
             f.unit.as_deref().unwrap_or(""),
             cal_cell(&f.calibration),
             limits_cell(&f.limits),
@@ -346,7 +351,7 @@ fn command(o: &mut String, d: &Dictionary, c: &Command) {
             "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} |",
             esc(&a.name),
             bits_cell(a.offset_bits, a.ty),
-            ty_cell(d, a.ty, a.endianness, a.length.as_ref()),
+            ty_cell(d, a.ty, a.endianness, a.length.as_ref(), a.if_.as_ref()),
             a.unit.as_deref().unwrap_or(""),
             cal_cell(&a.calibration),
             a.default.map(|v| v.to_string()).unwrap_or_default(),

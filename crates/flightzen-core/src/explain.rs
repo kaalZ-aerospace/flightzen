@@ -264,8 +264,15 @@ impl<'d> Ctx<'d> {
 
         let Some(dict) = self.dict else { return };
         let time_code = dict.mission.time_code.as_ref();
-        /// `(member index, name, bit offset, type, length source)`.
-        type MemberRow<'a> = (usize, &'a str, u32, DataType, Option<&'a LenSource>);
+        /// `(member index, name, bit offset, type, length source, condition)`.
+        type MemberRow<'a> = (
+            usize,
+            &'a str,
+            u32,
+            DataType,
+            Option<&'a LenSource>,
+            Option<&'a Cond>,
+        );
         let (sh, crc, fields): (SecondaryHeader, bool, Vec<MemberRow<'_>>) = match def {
             Some(Definition::Telemetry(pk)) => (
                 pk.secondary_header,
@@ -273,7 +280,16 @@ impl<'d> Ctx<'d> {
                 pk.fields
                     .iter()
                     .enumerate()
-                    .map(|(i, f)| (i, f.name.as_str(), f.offset_bits, f.ty, f.length.as_ref()))
+                    .map(|(i, f)| {
+                        (
+                            i,
+                            f.name.as_str(),
+                            f.offset_bits,
+                            f.ty,
+                            f.length.as_ref(),
+                            f.if_.as_ref(),
+                        )
+                    })
                     .collect(),
             ),
             Some(Definition::Command(c)) => (
@@ -282,7 +298,16 @@ impl<'d> Ctx<'d> {
                 c.args
                     .iter()
                     .enumerate()
-                    .map(|(i, a)| (i, a.name.as_str(), a.offset_bits, a.ty, a.length.as_ref()))
+                    .map(|(i, a)| {
+                        (
+                            i,
+                            a.name.as_str(),
+                            a.offset_bits,
+                            a.ty,
+                            a.length.as_ref(),
+                            a.if_.as_ref(),
+                        )
+                    })
                     .collect(),
             ),
             None => (SecondaryHeader::None, false, Vec::new()),
@@ -421,7 +446,7 @@ impl<'d> Ctx<'d> {
             let mut order = fields.clone();
             order.sort_by_key(|f| f.2);
             let mut cursor: u64 = 0;
-            for (i, name, off, ty, length) in order {
+            for (i, name, off, ty, length, cond) in order {
                 let off = off as u64;
                 if off > cursor {
                     let gap = (off - cursor) as u32;
@@ -435,21 +460,37 @@ impl<'d> Ctx<'d> {
                     let oob = decoded.anomalies.iter().any(
                         |a| matches!(a, crate::decode::Anomaly::FieldOutOfBounds { field } if *field == i),
                     );
+                    // A conditional member with no values whose condition
+                    // does not hold is simply absent — not an error.
+                    let absent = cond.and_then(|c| {
+                        decoded
+                            .values
+                            .iter()
+                            .find(|v| v.name == c.member.as_str() && v.index.is_none())
+                            .and_then(|v| v.raw.as_i128())
+                            .filter(|&v| !c.test(v))
+                            .map(|_| c)
+                    });
+                    let (value, problem) = match (absent, oob, length) {
+                        (Some(c), _, _) => (format!("(not present — if {c})"), None),
+                        (None, false, Some(LenSource::Member(n))) => {
+                            (format!("(0 elements — len {n})"), None)
+                        }
+                        (None, false, Some(LenSource::RestOfPacket)) => {
+                            ("(0 octets — len packet)".into(), None)
+                        }
+                        (None, oob, _) => (
+                            String::new(),
+                            oob.then(|| "past the end of the packet".into()),
+                        ),
+                    };
                     rows.push(Row {
                         bit: off,
                         width: ty.bits(),
                         bits: String::new(),
                         name: name.into(),
-                        value: if oob || length.is_none() {
-                            String::new()
-                        } else {
-                            match length {
-                                Some(LenSource::Member(n)) => format!("(0 elements — len {n})"),
-                                _ => "(0 octets — len packet)".into(),
-                            }
-                        },
-                        problem: (oob || length.is_none())
-                            .then(|| "past the end of the packet".into()),
+                        value,
+                        problem,
                     });
                     continue;
                 }

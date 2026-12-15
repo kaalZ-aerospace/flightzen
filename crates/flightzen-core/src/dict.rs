@@ -357,6 +357,7 @@ const FIELD_KEYS: &[&str] = &[
     "type",
     "endianness",
     "length",
+    "if",
     "calibration",
     "unit",
     "limits",
@@ -381,6 +382,7 @@ const ARG_KEYS: &[&str] = &[
     "type",
     "endianness",
     "length",
+    "if",
     "calibration",
     "unit",
     "range",
@@ -513,6 +515,24 @@ fn len_source(v: Option<&Value>, path: &Obj<'_>) -> R<Option<LenSource>> {
     }))
 }
 
+/// Parses `if = "member op int"` into a [`Cond`].
+fn cond(v: Option<&Value>, path: &Obj<'_>) -> R<Option<Cond>> {
+    let Some(v) = v else { return Ok(None) };
+    let bad = |message: String| DictError {
+        line: None,
+        path: path.sub("if"),
+        message,
+    };
+    let s = v
+        .as_str()
+        .ok_or_else(|| bad("expected `member op int`, like \"mode == 2\"".into()))?;
+    Cond::parse(s).map(Some).ok_or_else(|| {
+        bad(format!(
+            "expected `member op int`, like \"mode == 2\"; found \"{s}\""
+        ))
+    })
+}
+
 fn field(v: &Value, path: String) -> R<Field> {
     let o = Obj::new(v, path, FIELD_KEYS)?;
     Ok(Field {
@@ -524,6 +544,7 @@ fn field(v: &Value, path: String) -> R<Field> {
             .map(|s| endianness(&s, &o.sub("endianness")))
             .transpose()?,
         length: len_source(o.get("length"), &o)?,
+        if_: cond(o.get("if"), &o)?,
         calibration: calibration_ref(o.get("calibration"), &o.sub("calibration"))?,
         unit: o.str_("unit")?,
         limits: limits(o.get("limits"), o.sub("limits"))?,
@@ -578,6 +599,7 @@ fn argument(v: &Value, path: String) -> R<Argument> {
             .map(|s| endianness(&s, &o.sub("endianness")))
             .transpose()?,
         length: len_source(o.get("length"), &o)?,
+        if_: cond(o.get("if"), &o)?,
         calibration: calibration_ref(o.get("calibration"), &o.sub("calibration"))?,
         unit: o.str_("unit")?,
         range: o
@@ -1005,6 +1027,9 @@ pub fn to_string(d: &Dictionary) -> String {
                 Some(LenSource::RestOfPacket) => w.s("length", "packet"),
                 None => {}
             }
+            if let Some(c) = &f.if_ {
+                w.s("if", &c.to_string());
+            }
             w.cal(&f.calibration);
             w.opt_s("unit", &f.unit);
             if let Some(l) = &f.limits {
@@ -1054,6 +1079,9 @@ pub fn to_string(d: &Dictionary) -> String {
                 Some(LenSource::Member(n)) => w.s("length", n),
                 Some(LenSource::RestOfPacket) => w.s("length", "packet"),
                 None => {}
+            }
+            if let Some(c) = &a.if_ {
+                w.s("if", &c.to_string());
             }
             w.cal(&a.calibration);
             w.opt_s("unit", &a.unit);
@@ -1355,6 +1383,66 @@ rate_hz = 1
         assert_eq!(from_str(&text).unwrap(), d);
         // Canonical form is a fixed point.
         assert_eq!(to_string(&from_str(&text).unwrap()), text);
+    }
+
+    #[test]
+    fn conditional_members_parse_and_write() {
+        let src = r#"
+[mission]
+name = "T"
+version = "0.1.0"
+
+[[packet]]
+name = "P"
+apid = 1
+  [[packet.field]]
+  name = "mode"
+  offset_bits = 0
+  type = "u2"
+  [[packet.field]]
+  name = "sci"
+  offset_bits = 8
+  type = "u16"
+  if = "mode == 2"
+
+[[command]]
+name = "C"
+apid = 2
+  [[command.arg]]
+  name = "bank"
+  offset_bits = 0
+  type = "u4"
+  [[command.arg]]
+  name = "data"
+  offset_bits = 8
+  type = "u8[8]"
+  if = "bank != 0"
+"#;
+        let d = from_str(src).unwrap();
+        let f = &d.packets[0].fields[1];
+        assert_eq!(
+            f.if_.as_ref().map(Cond::to_string).as_deref(),
+            Some("mode == 2")
+        );
+        let a = &d.commands[0].args[1];
+        assert_eq!(
+            a.if_.as_ref().map(Cond::to_string).as_deref(),
+            Some("bank != 0")
+        );
+        let text = to_string(&d);
+        assert!(text.contains("if = \"mode == 2\""), "{text}");
+        assert!(text.contains("if = \"bank != 0\""), "{text}");
+        assert_eq!(from_str(&text).unwrap(), d);
+        // Operator spacing is canonical on write.
+        let odd = from_str(&src.replace("mode == 2", "mode==2")).unwrap();
+        assert_eq!(odd, d);
+        // Rejected shapes.
+        for bad in ["if = \"mode\"", "if = \"== 2\"", "if = \"mode ~~ 2\""] {
+            assert!(
+                from_str(&src.replace("if = \"mode == 2\"", bad)).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

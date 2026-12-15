@@ -26,8 +26,8 @@ use alloc::vec::Vec;
 use crate::bits::{self, Raw};
 use crate::crc::crc16_ccitt;
 use crate::model::{
-    Argument, Calibration, Command, DataType, Dictionary, EnumEntry, Field, LenSource, Packet,
-    Scalar, SecondaryHeader, TmFrameConfig,
+    Argument, Calibration, CmpOp, Command, Cond, DataType, Dictionary, EnumEntry, Field, LenSource,
+    Packet, Scalar, SecondaryHeader, TmFrameConfig,
 };
 use crate::spp::PrimaryHeader;
 use crate::time;
@@ -111,6 +111,38 @@ fn var_cap(ty: DataType) -> Option<u16> {
         DataType::Array(Scalar::Uint(8), n) | DataType::Text(n) => Some(n),
         _ => None,
     }
+}
+
+/// A raw value of `ty` that satisfies `cond` — the range edge nearest the
+/// comparison point — or `None` when the domain can't satisfy it (lint
+/// already warns; the member just stays absent in traffic).
+fn satisfying(ty: DataType, cond: &Cond) -> Option<i128> {
+    let (lo, hi) = match ty {
+        DataType::Uint(n) => (
+            0i128,
+            if n == 64 {
+                u64::MAX as i128
+            } else {
+                (1i128 << n) - 1
+            },
+        ),
+        DataType::Int(n) => (-(1i128 << (n - 1)), (1i128 << (n - 1)) - 1),
+        _ => return None,
+    };
+    let v = cond.value as i128;
+    let pick = match cond.op {
+        CmpOp::Eq => v,
+        CmpOp::Ne => {
+            if lo != v {
+                lo
+            } else {
+                hi
+            }
+        }
+        CmpOp::Lt | CmpOp::Le => lo,
+        CmpOp::Gt | CmpOp::Ge => hi,
+    };
+    cond.op.test(pick, v).then_some(pick)
 }
 
 /// Member wire span: a last variable member only needs its runtime count;
@@ -204,6 +236,23 @@ impl<'d> Sim<'d> {
             } as u16;
             counts.insert(f.name.clone(), count);
         }
+        // Conditional members should show up in traffic: half the draws of
+        // a condition's source get biased to a satisfying raw value.
+        let mut cond_bias: BTreeMap<&str, u64> = BTreeMap::new();
+        for f in &p.fields {
+            if let Some(c) = &f.if_ {
+                if self.rng.below(2) == 0 {
+                    continue;
+                }
+                if let Some(src) = p.fields.iter().find(|s| s.name == c.member) {
+                    if let Some(v) = satisfying(src.ty, c) {
+                        cond_bias
+                            .entry(src.name.as_str())
+                            .or_insert(v as i64 as u64);
+                    }
+                }
+            }
+        }
         let user_len = p.length_bytes.unwrap_or_else(|| {
             span(p.fields.iter().enumerate().map(|(i, f)| {
                 (
@@ -217,16 +266,47 @@ impl<'d> Sim<'d> {
             }))
         });
         let mut user = vec![0u8; user_len as usize];
+        // Scalar member values already written — condition sources.
+        let mut drawn: BTreeMap<&str, i128> = BTreeMap::new();
+        let end = |f: &Field| f.offset_bits as u64 + f.ty.bits() as u64;
+        let max_end = p.fields.iter().map(&end).max().unwrap_or(0);
+        let mut shorten = None;
         for f in &p.fields {
-            let forced = len_values.get(&f.name).copied();
+            if let Some(c) = &f.if_ {
+                let present = drawn.get(c.member.as_str()).is_some_and(|&v| c.test(v));
+                if !present {
+                    // The span of an absent interior member stays (zeros);
+                    // an absent last member shrinks the packet.
+                    if end(f) == max_end {
+                        shorten = Some(f.offset_bits.div_ceil(8) as usize);
+                    }
+                    continue;
+                }
+            }
+            let forced = len_values
+                .get(&f.name)
+                .copied()
+                .or_else(|| cond_bias.get(f.name.as_str()).copied());
+            let scalar = f.ty.scalar().is_some();
             self.write_member(
                 &mut user,
                 f.offset_bits,
                 f.ty,
                 counts.get(&f.name).copied(),
                 f.endianness,
-                |s, ty| s.field_raw(f, p, ty, forced),
+                |s, ty| {
+                    let r = s.field_raw(f, p, ty, forced);
+                    if scalar {
+                        if let Some(v) = r.as_i128() {
+                            drawn.insert(f.name.as_str(), v);
+                        }
+                    }
+                    r
+                },
             )?;
+        }
+        if let Some(octets) = shorten {
+            user.truncate(octets);
         }
         data.extend_from_slice(&user);
         if p.crc {
@@ -290,6 +370,23 @@ impl<'d> Sim<'d> {
             } as u16;
             counts.insert(a.name.clone(), count);
         }
+        // Conditional members should show up in traffic: half the draws of
+        // a condition's source get biased to a satisfying raw value.
+        let mut cond_bias: BTreeMap<&str, u64> = BTreeMap::new();
+        for a in &c.args {
+            if let Some(co) = &a.if_ {
+                if self.rng.below(2) == 0 {
+                    continue;
+                }
+                if let Some(src) = c.args.iter().find(|s| s.name == co.member) {
+                    if let Some(v) = satisfying(src.ty, co) {
+                        cond_bias
+                            .entry(src.name.as_str())
+                            .or_insert(v as i64 as u64);
+                    }
+                }
+            }
+        }
         let mut user = vec![
             0u8;
             span(c.args.iter().enumerate().map(|(i, a)| {
@@ -303,16 +400,44 @@ impl<'d> Sim<'d> {
                 )
             })) as usize
         ];
+        let mut drawn: BTreeMap<&str, i128> = BTreeMap::new();
+        let end = |a: &Argument| a.offset_bits as u64 + a.ty.bits() as u64;
+        let max_end = c.args.iter().map(&end).max().unwrap_or(0);
+        let mut shorten = None;
         for a in &c.args {
-            let forced = len_values.get(&a.name).copied();
+            if let Some(co) = &a.if_ {
+                let present = drawn.get(co.member.as_str()).is_some_and(|&v| co.test(v));
+                if !present {
+                    if end(a) == max_end {
+                        shorten = Some(a.offset_bits.div_ceil(8) as usize);
+                    }
+                    continue;
+                }
+            }
+            let forced = len_values
+                .get(&a.name)
+                .copied()
+                .or_else(|| cond_bias.get(a.name.as_str()).copied());
+            let scalar = a.ty.scalar().is_some();
             self.write_member(
                 &mut user,
                 a.offset_bits,
                 a.ty,
                 counts.get(&a.name).copied(),
                 a.endianness,
-                |s, ty| s.arg_raw(a, c, ty, forced),
+                |s, ty| {
+                    let r = s.arg_raw(a, c, ty, forced);
+                    if scalar {
+                        if let Some(v) = r.as_i128() {
+                            drawn.insert(a.name.as_str(), v);
+                        }
+                    }
+                    r
+                },
             )?;
+        }
+        if let Some(octets) = shorten {
+            user.truncate(octets);
         }
         data.extend_from_slice(&user);
         Ok(primary(
@@ -340,7 +465,7 @@ impl<'d> Sim<'d> {
         ty: DataType,
         count: Option<u16>,
         endianness: Option<crate::model::Endianness>,
-        draw: impl Fn(&mut Self, DataType) -> Raw,
+        mut draw: impl FnMut(&mut Self, DataType) -> Raw,
     ) -> Result<(), bits::BitError> {
         let endian = endianness.unwrap_or(self.dict.mission.endianness);
         match ty {

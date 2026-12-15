@@ -299,6 +299,10 @@ pub struct Field {
     /// Runtime element/octet count source for a capped `u8[N]` or
     /// `string[N]` member.
     pub length: Option<LenSource>,
+    /// Presence condition (`if = "mode == 2"`): the member decodes only
+    /// when the named earlier member's raw value satisfies it. `None` =
+    /// always present.
+    pub if_: Option<Cond>,
     pub calibration: Option<CalibrationRef>,
     pub unit: Option<String>,
     pub limits: Option<Limits>,
@@ -344,6 +348,114 @@ pub enum LenSource {
     RestOfPacket,
 }
 
+/// Comparison operator of a member `if` condition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl CmpOp {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Eq => "==",
+            Self::Ne => "!=",
+            Self::Lt => "<",
+            Self::Le => "<=",
+            Self::Gt => ">",
+            Self::Ge => ">=",
+        }
+    }
+
+    /// `a <op> b`.
+    pub fn test(self, a: i128, b: i128) -> bool {
+        match self {
+            Self::Eq => a == b,
+            Self::Ne => a != b,
+            Self::Lt => a < b,
+            Self::Le => a <= b,
+            Self::Gt => a > b,
+            Self::Ge => a >= b,
+        }
+    }
+}
+
+/// A member presence condition: `if = "mode == 2"` — the member decodes only
+/// when the named earlier member's raw value satisfies the comparison.
+///
+/// A conditional member in the middle of a packet keeps its span on the
+/// wire (the bytes are ignored when the condition fails); when it is the
+/// last member on the wire its span may be absent entirely — the same rule
+/// XTCE's `IncludeCondition` gives every entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cond {
+    /// Earlier member whose raw value the comparison reads.
+    pub member: String,
+    pub op: CmpOp,
+    /// Integer compared against the member's raw value.
+    pub value: i64,
+}
+
+impl Cond {
+    /// Parses `"<member> <op> <int>"` — `mode == 2`, `flags != 0x10`,
+    /// `level <= -3`; the spaces around the operator are optional.
+    pub fn parse(s: &str) -> Option<Self> {
+        for op in ["==", "!=", "<=", ">=", "<", ">"] {
+            let Some(i) = s.find(op) else { continue };
+            let member = s[..i].trim();
+            let value = parse_int(s[i + op.len()..].trim())?;
+            if member.is_empty() {
+                return None;
+            }
+            return Some(Self {
+                member: member.into(),
+                op: match op {
+                    "==" => CmpOp::Eq,
+                    "!=" => CmpOp::Ne,
+                    "<=" => CmpOp::Le,
+                    ">=" => CmpOp::Ge,
+                    "<" => CmpOp::Lt,
+                    _ => CmpOp::Gt,
+                },
+                value,
+            });
+        }
+        None
+    }
+
+    /// Whether `raw` satisfies the condition.
+    pub fn test(&self, raw: i128) -> bool {
+        self.op.test(raw, self.value as i128)
+    }
+}
+
+impl fmt::Display for Cond {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {} {}", self.member, self.op.as_str(), self.value)
+    }
+}
+
+/// An integer literal in decimal, `0x` hex or `0b` binary, optionally
+/// negative (`-3`, `-0x1F`).
+fn parse_int(s: &str) -> Option<i64> {
+    let (neg, body) = match s.strip_prefix('-') {
+        Some(b) => (true, b),
+        None => (false, s),
+    };
+    let v = if let Some(h) = body.strip_prefix("0x") {
+        i64::from_str_radix(h, 16).ok()?
+    } else if let Some(b) = body.strip_prefix("0b") {
+        i64::from_str_radix(b, 2).ok()?
+    } else {
+        body.parse().ok()?
+    };
+    Some(if neg { -v } else { v })
+}
+
 /// A command argument.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Argument {
@@ -354,6 +466,8 @@ pub struct Argument {
     /// Runtime element/octet count source for a capped `u8[N]` or
     /// `string[N]` member.
     pub length: Option<LenSource>,
+    /// Presence condition (`if = "mode == 2"`), as on [`Field`].
+    pub if_: Option<Cond>,
     pub calibration: Option<CalibrationRef>,
     pub unit: Option<String>,
     /// Valid engineering range `[min, max]`.

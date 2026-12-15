@@ -140,6 +140,9 @@ struct Item {
     /// Byte/element bound from `FlightZen:cap` ancillary, needed when a
     /// native `DynamicValue` carries no maximum.
     cap: Option<u16>,
+    /// Presence condition from `FlightZen:if` ancillary (authoritative over
+    /// an entry's `IncludeCondition`, which carries XTCE names).
+    fz_cond: Option<Cond>,
 }
 
 /// The `FlightZen:name` ancillary payload on a parameter or argument.
@@ -209,6 +212,18 @@ fn dyn_value(d: &Element, slope: f64, intercept: f64) -> Option<Dyn> {
     })
 }
 
+/// The `FlightZen:if` ancillary payload on a parameter or argument.
+fn fz_cond(e: &Element) -> Option<Cond> {
+    let s = e
+        .child("AncillaryDataSet")?
+        .children_named("AncillaryData")
+        .find(|a| a.attr("name") == Some("FlightZen:if"))?
+        .text
+        .trim()
+        .to_string();
+    Cond::parse(&s)
+}
+
 /// The `FlightZen:cap` ancillary payload on a parameter or argument.
 fn fz_cap(e: &Element) -> Option<u16> {
     e.child("AncillaryDataSet")?
@@ -229,6 +244,86 @@ struct Placed {
     bits: u32,
     /// Fixed value assigned by a restriction or argument assignment.
     fixed: Option<f64>,
+    /// `IncludeCondition` presence gate; `member` is the XTCE reference name,
+    /// resolved to a dictionary name where the field is built. Only legal on
+    /// the last entry of a container — anything after it cannot be placed.
+    cond: Option<Cond>,
+}
+
+/// Parses an entry's `<IncludeCondition>`: a single `Comparison` on a raw
+/// member value — the only form a `Cond` expresses. `member` keeps the XTCE
+/// reference name; callers resolve it to the dictionary name.
+fn include_cond(e: &Element, what: &str) -> Result<Option<Cond>, XtceError> {
+    let Some(inc) = e.child("IncludeCondition") else {
+        return Ok(None);
+    };
+    let Some(cmp) = inc.child("Comparison") else {
+        return Err(err(
+            e.line,
+            format!("{what}: only a single `Comparison` include condition is supported"),
+        ));
+    };
+    if cmp.attr("useCalibratedValue") == Some("true") {
+        return Err(err(
+            e.line,
+            format!("{what}: calibrated include conditions are not supported"),
+        ));
+    }
+    let op = match cmp.attr("comparisonOperator") {
+        None | Some("==") => CmpOp::Eq,
+        Some("!=") => CmpOp::Ne,
+        Some("<") => CmpOp::Lt,
+        Some("<=") => CmpOp::Le,
+        Some(">") => CmpOp::Gt,
+        Some(">=") => CmpOp::Ge,
+        Some(o) => {
+            return Err(err(
+                e.line,
+                format!("{what}: include condition operator `{o}` is not supported"),
+            ))
+        }
+    };
+    // The compared member: `parameterRef` on a TM `Comparison`, or an
+    // `*InstanceRef` child on a command-side one.
+    let member = cmp
+        .attr("parameterRef")
+        .or_else(|| cmp.attr("argumentRef"))
+        .or_else(|| {
+            cmp.child("ParameterInstanceRef")
+                .and_then(|r| r.attr("parameterRef"))
+        })
+        .or_else(|| {
+            cmp.child("ArgumentInstanceRef")
+                .and_then(|r| r.attr("argumentRef"))
+        })
+        .ok_or_else(|| {
+            err(
+                e.line,
+                format!("{what}: include condition references nothing"),
+            )
+        })?;
+    if cmp
+        .child("ParameterInstanceRef")
+        .or_else(|| cmp.child("ArgumentInstanceRef"))
+        .and_then(|r| r.attr("useCalibratedValue"))
+        == Some("true")
+    {
+        return Err(err(
+            e.line,
+            format!("{what}: calibrated include conditions are not supported"),
+        ));
+    }
+    let value = cmp.attr("value").and_then(int_value).ok_or_else(|| {
+        err(
+            e.line,
+            format!("{what}: include condition value must be an integer"),
+        )
+    })?;
+    Ok(Some(Cond {
+        member: short(member).to_string(),
+        op,
+        value,
+    }))
 }
 
 struct Ctx {
@@ -778,6 +873,7 @@ fn collect<'a>(ss: &'a Element, d: &mut Defs<'a>, cx: &mut Ctx) {
                     fz_name: fz_name(p),
                     length: fz_length(p),
                     cap: fz_cap(p),
+                    fz_cond: fz_cond(p),
                 };
                 insert_unique(&mut d.params, n, item, "parameter", cx);
             }
@@ -919,18 +1015,14 @@ fn layout_entries(
         return Ok(());
     };
     let mut after_dynamic = false;
-    for e in &list.children {
+    let last = list.children.len().saturating_sub(1);
+    for (ei, e) in list.children.iter().enumerate() {
         let what = format!("container `{cname}`");
-        if e.child("IncludeCondition").is_some() {
+        let cond = include_cond(e, &what)?;
+        if after_dynamic || (cond.is_some() && ei != last) {
             return Err(err(
                 e.line,
-                format!("{what}: include conditions are not supported"),
-            ));
-        }
-        if after_dynamic {
-            return Err(err(
-                e.line,
-                format!("{what}: entries after a dynamically-sized member cannot be placed"),
+                format!("{what}: entries after a dynamically-sized or conditional member cannot be placed"),
             ));
         }
         match e.name.as_str() {
@@ -958,6 +1050,7 @@ fn layout_entries(
                     start,
                     bits,
                     fixed: None,
+                    cond,
                 });
                 after_dynamic = ty.array_dyn.is_some() || ty.dyn_src.is_some();
                 *cursor = start.saturating_add(bits);
@@ -1010,6 +1103,7 @@ fn field_from(p: &Placed, origin: u32, item: &Item, raw: DataType, ty: &Ty) -> F
         ty: raw,
         endianness: ty.endianness,
         length: item.length.clone(),
+        if_: None,
         calibration: ty.calibration.clone().map(CalibrationRef::Inline),
         unit: ty.unit.clone(),
         limits: ty.limits,
@@ -1048,6 +1142,16 @@ fn import_packets(
             layout_entries(link, d, &mut cursor, 0, &mut placed, 0)?;
             if i + 1 < chain.len() {
                 base_end = placed.iter().map(|p| p.start + p.bits).max().unwrap_or(0);
+            }
+        }
+        // A conditional entry must be the container's last: anything after
+        // it sits at an offset that depends on whether it was present.
+        if let Some(i) = placed.iter().position(|p| p.cond.is_some()) {
+            if i + 1 != placed.len() {
+                return Err(err(
+                    c.line,
+                    format!("container `{name}`: a conditional entry is not the last entry"),
+                ));
             }
         }
         let mut origin = data_origin(&placed, &apid_name);
@@ -1155,6 +1259,21 @@ fn import_packets(
                             LenSource::Member(n)
                         });
                     }
+                    if f.if_.is_none() {
+                        f.if_ = item.fz_cond.clone().or_else(|| {
+                            // The `IncludeCondition` source is an XTCE name;
+                            // `FlightZen:name` restores the dictionary name.
+                            p.cond.as_ref().map(|c| Cond {
+                                member: d
+                                    .params
+                                    .get(&c.member)
+                                    .and_then(|i| i.fz_name.clone())
+                                    .unwrap_or_else(|| c.member.clone()),
+                                op: c.op,
+                                value: c.value,
+                            })
+                        });
+                    }
                     fields.push(f);
                 }
                 None => cx.note(format!(
@@ -1257,6 +1376,7 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
                                 fz_name: fz_name(a),
                                 length: fz_length(a),
                                 cap: fz_cap(a),
+                                fz_cond: fz_cond(a),
                             },
                             a.line,
                         ));
@@ -1313,6 +1433,7 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
                             start,
                             bits,
                             fixed: assigned.get(a).copied(),
+                            cond: include_cond(e, &what)?,
                         });
                         cursor = start.saturating_add(bits);
                     }
@@ -1383,6 +1504,15 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
         } else if flag_set {
             secondary_header = SecondaryHeader::Custom;
         }
+        // Same placement rule as the TM side: a conditional entry is last.
+        if let Some(i) = placed.iter().position(|p| p.cond.is_some()) {
+            if i + 1 != placed.len() {
+                return Err(err(
+                    c.line,
+                    format!("command `{name}`: a conditional entry is not the last entry"),
+                ));
+            }
+        }
         // The first assigned argument of the data selects among commands that
         // share an APID: the command's `id`. Further assignments stay defaults.
         let mut id = None;
@@ -1440,6 +1570,16 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
                             .and_then(|(i, _)| i.fz_name.clone())
                             .unwrap_or(s);
                         LenSource::Member(n)
+                    })
+                }),
+                if_: item.fz_cond.clone().or_else(|| {
+                    p.cond.as_ref().map(|c| Cond {
+                        member: args_decl
+                            .get(&c.member)
+                            .and_then(|(i, _)| i.fz_name.clone())
+                            .unwrap_or_else(|| c.member.clone()),
+                        op: c.op,
+                        value: c.value,
                     })
                 }),
                 calibration: atty.calibration.clone().map(CalibrationRef::Inline),

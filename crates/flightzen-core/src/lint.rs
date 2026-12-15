@@ -95,6 +95,10 @@ pub const RULES: &[(&str, &str)] = &[
         "FZ018",
         "invalid variable member: `length` needs `u8[N]`/`string[N]` on an octet boundary, `\"packet\"` last, a unique earlier unsigned-integer source",
     ),
+    (
+        "FZ019",
+        "invalid conditional member: `if` needs an earlier integer source, never on the id member, and a conditional tail precludes a declared packet length",
+    ),
 ];
 
 /// FZ016: `id` must name an unsigned integer field/argument of the same
@@ -492,17 +496,18 @@ fn overlap_checks<'a>(
     }
 }
 
-struct LenSpec<'a> {
+struct MemberSpec<'a> {
     name: &'a str,
     offset_bits: u32,
     ty: DataType,
     length: Option<&'a LenSource>,
+    if_: Option<&'a Cond>,
 }
 
 /// FZ018: capped variable members (`u8[N]`/`string[N]` plus `length`) have
 /// to resolve their runtime count before they are read, and packet-rest
 /// members must be the physical tail.
-fn length_checks(cx: &mut Ctx<'_>, owner: &str, kind: &str, items: &[LenSpec<'_>]) {
+fn length_checks(cx: &mut Ctx<'_>, owner: &str, kind: &str, items: &[MemberSpec<'_>]) {
     let mut used_sources = BTreeMap::new();
     for (i, item) in items.iter().enumerate() {
         let Some(length) = item.length else { continue };
@@ -540,7 +545,9 @@ fn length_checks(cx: &mut Ctx<'_>, owner: &str, kind: &str, items: &[LenSpec<'_>
                 let src = items[..i].iter().find(|m| m.name == name.as_str());
                 match src {
                     Some(src)
-                        if matches!(src.ty, DataType::Uint(_)) && src.length.is_none()
+                        if matches!(src.ty, DataType::Uint(_))
+                            && src.length.is_none()
+                            && src.if_.is_none()
                             && src.offset_bits as u64 + src.ty.bits() as u64
                                 <= item.offset_bits as u64 => {}
                     Some(_) => cx.error(
@@ -564,6 +571,86 @@ fn length_checks(cx: &mut Ctx<'_>, owner: &str, kind: &str, items: &[LenSpec<'_>
                     );
                 }
             }
+        }
+    }
+}
+
+/// FZ019: a conditional member (`if = "src op value"`) reads an earlier
+/// member's raw value, so the source must be decoded before it — an
+/// always-present integer member earlier on the wire. The dispatch `id`
+/// member can never be conditional, and a conditional last member can
+/// genuinely shorten the packet, which `length_bytes` then contradicts.
+fn cond_checks(
+    cx: &mut Ctx<'_>,
+    owner: &str,
+    kind: &str,
+    items: &[MemberSpec<'_>],
+    id: Option<&IdMatch>,
+    length_bytes: Option<u32>,
+) {
+    let end = |m: &MemberSpec<'_>| m.offset_bits as u64 + m.ty.bits() as u64;
+    let wire_end = items.iter().map(&end).max().unwrap_or(0);
+    for (i, item) in items.iter().enumerate() {
+        let Some(cond) = item.if_ else { continue };
+        let path = format!("{owner}.{kind}[{}]", item.name);
+        if id.is_some_and(|id| id.field == item.name) {
+            cx.error("FZ019", &path, "the id member cannot be conditional".into());
+        }
+        if length_bytes.is_some() && end(item) == wire_end {
+            cx.error(
+                "FZ019",
+                &path,
+                "the last member is conditional but length_bytes declares a fixed packet length"
+                    .into(),
+            );
+        }
+        let src = items[..i].iter().find(|m| m.name == cond.member.as_str());
+        match src {
+            Some(src) if end(src) <= item.offset_bits as u64 => {
+                if !matches!(src.ty, DataType::Uint(_) | DataType::Int(_)) {
+                    cx.error(
+                        "FZ019",
+                        &path,
+                        format!(
+                            "condition source `{}` is {ty}; it must be an integer member",
+                            cond.member,
+                            ty = src.ty
+                        ),
+                    );
+                } else if src.if_.is_some() {
+                    cx.error(
+                        "FZ019",
+                        &path,
+                        format!("condition source `{}` is itself conditional", cond.member),
+                    );
+                } else {
+                    let (lo, hi) = src.ty.raw_range();
+                    let v = cond.value as f64;
+                    if v < lo || v > hi {
+                        cx.warn(
+                            "FZ019",
+                            &path,
+                            format!("condition `{}` can never hold on {ty}", cond, ty = src.ty),
+                        );
+                    }
+                }
+            }
+            Some(_) => cx.error(
+                "FZ019",
+                &path,
+                format!(
+                    "condition source `{}` must end before this member on the wire",
+                    cond.member
+                ),
+            ),
+            None => cx.error(
+                "FZ019",
+                &path,
+                format!(
+                    "condition source `{}` is not an earlier member",
+                    cond.member
+                ),
+            ),
         }
     }
 }
@@ -754,20 +841,19 @@ fn packets(cx: &mut Ctx<'_>) {
                 "packet data field would be empty; CCSDS requires at least 1 octet".into(),
             );
         }
-        length_checks(
-            cx,
-            &path,
-            "field",
-            &p.fields
-                .iter()
-                .map(|f| LenSpec {
-                    name: f.name.as_str(),
-                    offset_bits: f.offset_bits,
-                    ty: f.ty,
-                    length: f.length.as_ref(),
-                })
-                .collect::<Vec<_>>(),
-        );
+        let specs: Vec<MemberSpec<'_>> = p
+            .fields
+            .iter()
+            .map(|f| MemberSpec {
+                name: f.name.as_str(),
+                offset_bits: f.offset_bits,
+                ty: f.ty,
+                length: f.length.as_ref(),
+                if_: f.if_.as_ref(),
+            })
+            .collect();
+        length_checks(cx, &path, "field", &specs);
+        cond_checks(cx, &path, "field", &specs, p.id.as_ref(), p.length_bytes);
         overlap_checks(
             cx,
             &path,
@@ -897,20 +983,20 @@ fn commands(cx: &mut Ctx<'_>) {
                 }
             }
         }
-        length_checks(
-            cx,
-            &path,
-            "arg",
-            &c.args
-                .iter()
-                .map(|a| LenSpec {
-                    name: a.name.as_str(),
-                    offset_bits: a.offset_bits,
-                    ty: a.ty,
-                    length: a.length.as_ref(),
-                })
-                .collect::<Vec<_>>(),
-        );
+        let specs: Vec<MemberSpec<'_>> = c
+            .args
+            .iter()
+            .map(|a| MemberSpec {
+                name: a.name.as_str(),
+                offset_bits: a.offset_bits,
+                ty: a.ty,
+                length: a.length.as_ref(),
+                if_: a.if_.as_ref(),
+            })
+            .collect();
+        length_checks(cx, &path, "arg", &specs);
+        // A command declares no fixed length, so a conditional tail is fine.
+        cond_checks(cx, &path, "arg", &specs, c.id.as_ref(), None);
         overlap_checks(
             cx,
             &path,
@@ -970,6 +1056,142 @@ subservice = 25
 "
         );
         assert_eq!(codes(&src), []);
+    }
+
+    #[test]
+    fn conditional_members() {
+        let pkt = |fields: &str| {
+            alloc::format!(
+                "{HEAD}
+[[packet]]
+name = \"P\"
+apid = 0x30
+{fields}"
+            )
+        };
+        // Interior + tail conditions on an earlier u8 source: clean.
+        let got = codes(&pkt(r#"  [[packet.field]]
+  name = "mode"
+  offset_bits = 0
+  type = "u2"
+  [[packet.field]]
+  name = "sci"
+  offset_bits = 8
+  type = "u16"
+  if = "mode == 2"
+  [[packet.field]]
+  name = "tail"
+  offset_bits = 24
+  type = "u8[8]"
+  length = "mode"
+  if = "mode != 0"
+"#));
+        assert!(!got.iter().any(|(c, _, _)| *c == "FZ019"), "{got:?}");
+
+        let bad = |fields: &str| codes(&pkt(fields));
+        // Source must exist and be an earlier member.
+        let got = bad(r#"  [[packet.field]]
+  name = "x"
+  offset_bits = 0
+  type = "u8"
+  if = "x == 0"
+"#);
+        assert!(got.iter().any(|(c, _, _)| *c == "FZ019"), "{got:?}");
+        // …and an integer one.
+        let got = bad(r#"  [[packet.field]]
+  name = "s"
+  offset_bits = 0
+  type = "f32"
+  [[packet.field]]
+  name = "x"
+  offset_bits = 32
+  type = "u8"
+  if = "s == 0"
+"#);
+        assert!(got.iter().any(|(c, _, _)| *c == "FZ019"), "{got:?}");
+        // …and unconditionally on the wire.
+        let got = bad(r#"  [[packet.field]]
+  name = "a"
+  offset_bits = 0
+  type = "u8"
+  [[packet.field]]
+  name = "b"
+  offset_bits = 8
+  type = "u8"
+  if = "a == 1"
+  [[packet.field]]
+  name = "c"
+  offset_bits = 16
+  type = "u8"
+  if = "b == 1"
+"#);
+        assert!(got.iter().any(|(c, _, _)| *c == "FZ019"), "{got:?}");
+        // …and end before the gated member on the wire.
+        let got = bad(r#"  [[packet.field]]
+  name = "x"
+  offset_bits = 16
+  type = "u8"
+  if = "s == 0"
+  [[packet.field]]
+  name = "s"
+  offset_bits = 0
+  type = "u8"
+"#);
+        assert!(got.iter().any(|(c, _, _)| *c == "FZ019"), "{got:?}");
+        // A conditional id member cannot dispatch.
+        let got = codes(&alloc::format!(
+            "{HEAD}
+[[packet]]
+name = \"P\"
+apid = 0x31
+id = {{ field = \"x\", value = 1 }}
+  [[packet.field]]
+  name = \"s\"
+  offset_bits = 0
+  type = \"u8\"
+  [[packet.field]]
+  name = \"x\"
+  offset_bits = 8
+  type = \"u8\"
+  if = \"s == 0\"
+"
+        ));
+        assert!(got.iter().any(|(c, _, _)| *c == "FZ019"), "{got:?}");
+        // A conditional last member contradicts a declared packet length.
+        let got = codes(&alloc::format!(
+            "{HEAD}
+[[packet]]
+name = \"P\"
+apid = 0x32
+length_bytes = 3
+  [[packet.field]]
+  name = \"s\"
+  offset_bits = 0
+  type = \"u8\"
+  [[packet.field]]
+  name = \"x\"
+  offset_bits = 8
+  type = \"u16\"
+  if = \"s == 0\"
+"
+        ));
+        assert!(got.iter().any(|(c, _, _)| *c == "FZ019"), "{got:?}");
+        // A can-never-hold condition is a warning, not an error.
+        let got = bad(r#"  [[packet.field]]
+  name = "s"
+  offset_bits = 0
+  type = "u2"
+  [[packet.field]]
+  name = "x"
+  offset_bits = 8
+  type = "u8"
+  if = "s == 9"
+"#);
+        assert!(
+            got.iter()
+                .any(|(c, sev, _)| *c == "FZ019" && *sev == Severity::Warning),
+            "{got:?}"
+        );
     }
 
     #[test]

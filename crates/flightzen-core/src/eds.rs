@@ -313,6 +313,7 @@ impl Layout<'_, '_> {
             ty,
             endianness: endian,
             length: None,
+            if_: None,
             calibration: None,
             unit: None,
             limits: None,
