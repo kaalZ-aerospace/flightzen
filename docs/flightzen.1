@@ -109,6 +109,13 @@ writes a C99 header, a Python 3 module (stdlib only) or an XTCE document —
 .BR \-\-target xtce13 ,
 the latter stating member-sourced variable tails natively
 (DynamicValue and Variable). It refuses a dictionary with lint errors.
+A member's
+.B unit
+becomes a distinct type on the engineering surface: a C struct /
+Python
+.B float
+subclass per literal unit string, so a value in mV can't be passed
+where V is expected.
 .PP
 .B diff
 classifies changes as PATCH / MINOR / BREAKING, exits 1 on BREAKING
