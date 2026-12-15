@@ -1,4 +1,14 @@
-//! XTCE 1.2 export. See the [module docs](super).
+//! XTCE export. See the [module docs](super).
+//!
+//! [`generate`] emits XTCE 1.2 (`gen --target xtce`); [`generate_v13`] emits
+//! XTCE 1.3 (`gen --target xtce13`). The 1.3 document differs only where the
+//! schema changed: the namespace, `TerminationChar` as an element rather than
+//! a `terminationChar` attribute, and native dynamic sizes — a member-sourced
+//! variable member that is last on the wire becomes a `DynamicValue` array
+//! bound or a `Variable` string encoding instead of a fixed cap plus the
+//! `FlightZen:length` ancillary. Interior variable members and
+//! `length = "packet"` have no XTCE equivalent and stay at their fixed cap
+//! either way.
 //!
 //! Layout: an abstract `CCSDSPacket` container holds the primary header;
 //! `PusTmHeader` (PUS-C TM, with the mission's onboard time code) extends it
@@ -156,7 +166,7 @@ const PUS_TC: &[Header] = &[
 /// end in whitespace: element text trimming must not eat the delimiters.
 /// Ancillary data preserving dictionary semantics XTCE cannot express on a
 /// fixed-cap entry: the original member name and its runtime length source.
-fn item_ancillary(xtce_name: &str, it: &Item<'_>) -> Option<String> {
+fn item_ancillary(xtce_name: &str, it: &Item<'_>, cap: Option<u16>) -> Option<String> {
     let mut s = String::new();
     if xtce_name != it.name {
         let _ = write!(
@@ -177,6 +187,14 @@ fn item_ancillary(xtce_name: &str, it: &Item<'_>) -> Option<String> {
             s.push_str("<xtce:AncillaryData name=\"FlightZen:length\">packet</xtce:AncillaryData>");
         }
         None => {}
+    }
+    // A native `DynamicValue` array bound carries no maximum, so the cap
+    // needs its own ancillary for the round-trip back to `u8[N]`-style types.
+    if let Some(c) = cap {
+        let _ = write!(
+            s,
+            "<xtce:AncillaryData name=\"FlightZen:cap\">{c}</xtce:AncillaryData>"
+        );
     }
     (!s.is_empty()).then(|| format!("<xtce:AncillaryDataSet>{s}</xtce:AncillaryDataSet>"))
 }
@@ -199,7 +217,12 @@ fn enum_ancillary(enumeration: &[EnumEntry]) -> String {
 
 /// The data-type body (encoding, calibrator, units) shared by parameter and
 /// argument types. Returns (XTCE kind, inner XML, extra attributes).
-fn type_xml(it: &Item<'_>, ty: DataType) -> (&'static str, String, String) {
+fn type_xml(
+    it: &Item<'_>,
+    ty: DataType,
+    v13: bool,
+    dyn_ref: Option<&str>,
+) -> (&'static str, String, String) {
     let mut inner = String::new();
     // AncillaryDataSet must precede UnitSet and the encoding in the schema.
     if !it.enumeration.is_empty() && (it.calibration.is_some() || ty.is_float()) {
@@ -244,9 +267,24 @@ fn type_xml(it: &Item<'_>, ty: DataType) -> (&'static str, String, String) {
     });
     let bits = ty.bits();
     if let DataType::Text(_) = ty {
+        // 1.3 drops the `terminationChar` attribute for the element form and
+        // adds `Variable`: a buffer whose size (in bits) a DynamicValue gives.
+        // Our count source is octets, so slope = 8. `maxSizeInBits` is the cap.
+        let enc = match (v13, dyn_ref) {
+            (true, Some(r)) => format!(
+                "<xtce:Variable maxSizeInBits=\"{bits}\"><xtce:DynamicValue>{r}<xtce:LinearAdjustment slope=\"8\"/></xtce:DynamicValue><xtce:TerminationChar>00</xtce:TerminationChar></xtce:Variable>"
+            ),
+            (true, None) => format!(
+                "<xtce:SizeInBits><xtce:Fixed><xtce:FixedValue>{bits}</xtce:FixedValue></xtce:Fixed><xtce:TerminationChar>00</xtce:TerminationChar></xtce:SizeInBits>"
+            ),
+            (false, _) => format!(
+                "<xtce:SizeInBits><xtce:Fixed><xtce:FixedValue>{bits}</xtce:FixedValue></xtce:Fixed></xtce:SizeInBits>"
+            ),
+        };
+        let term = if v13 { "" } else { " terminationChar=\"00\"" };
         let _ = write!(
             inner,
-            "<xtce:StringDataEncoding encoding=\"UTF-8\" terminationChar=\"00\"><xtce:SizeInBits><xtce:Fixed><xtce:FixedValue>{bits}</xtce:FixedValue></xtce:Fixed></xtce:SizeInBits></xtce:StringDataEncoding>"
+            "<xtce:StringDataEncoding encoding=\"UTF-8\"{term}>{enc}</xtce:StringDataEncoding>"
         );
         return ("String", inner, String::new());
     }
@@ -309,7 +347,14 @@ fn type_xml(it: &Item<'_>, ty: DataType) -> (&'static str, String, String) {
 /// then the `{n}_T` array type referencing it), one otherwise. `k` is
 /// `Parameter` or `Argument`; `extra` is alarm/valid-range XML appended to
 /// the value-carrying type.
-fn type_elems(n: &str, it: &Item<'_>, k: &str, extra: &str) -> String {
+fn type_elems(
+    n: &str,
+    it: &Item<'_>,
+    k: &str,
+    extra: &str,
+    v13: bool,
+    dyn_ref: Option<&str>,
+) -> String {
     let mut o = String::new();
     match it.ty {
         DataType::Array(elem, cnt) => {
@@ -329,19 +374,27 @@ fn type_elems(n: &str, it: &Item<'_>, k: &str, extra: &str) -> String {
                 default: it.default,
                 description: it.description,
             };
-            let (ek, ei, ea) = type_xml(&eit, elem.dtype());
+            let (ek, ei, ea) = type_xml(&eit, elem.dtype(), v13, None);
             let _ = writeln!(
                 o,
                 "      <xtce:{ek}{k}Type name=\"{n}_E\"{ea}>{ei}{extra}</xtce:{ek}{k}Type>"
             );
+            // A dynamic ending index is a count, so intercept -1: the last
+            // element index is count - 1. `FlightZen:cap` on the item carries
+            // the maximum XTCE cannot express here.
+            let end = match dyn_ref {
+                Some(r) => format!(
+                    "<xtce:DynamicValue>{r}<xtce:LinearAdjustment intercept=\"-1\"/></xtce:DynamicValue>"
+                ),
+                None => format!("<xtce:FixedValue>{}</xtce:FixedValue>", cnt - 1),
+            };
             let _ = writeln!(
                 o,
-                "      <xtce:Array{k}Type name=\"{n}_T\" numberOfDimensions=\"1\" arrayTypeRef=\"{n}_E\"><xtce:DimensionList><xtce:Dimension><xtce:StartingIndex><xtce:FixedValue>0</xtce:FixedValue></xtce:StartingIndex><xtce:EndingIndex><xtce:FixedValue>{}</xtce:FixedValue></xtce:EndingIndex></xtce:Dimension></xtce:DimensionList></xtce:Array{k}Type>",
-                cnt - 1
+                "      <xtce:Array{k}Type name=\"{n}_T\" numberOfDimensions=\"1\" arrayTypeRef=\"{n}_E\"><xtce:DimensionList><xtce:Dimension><xtce:StartingIndex><xtce:FixedValue>0</xtce:FixedValue></xtce:StartingIndex><xtce:EndingIndex>{end}</xtce:EndingIndex></xtce:Dimension></xtce:DimensionList></xtce:Array{k}Type>"
             );
         }
         _ => {
-            let (kind, inner, attrs) = type_xml(it, it.ty);
+            let (kind, inner, attrs) = type_xml(it, it.ty, v13, dyn_ref);
             let _ = writeln!(
                 o,
                 "      <xtce:{kind}{k}Type name=\"{n}_T\"{attrs}>{inner}{extra}</xtce:{kind}{k}Type>"
@@ -411,8 +464,46 @@ fn item_names(ds: &[Def<'_>], reserved: &BTreeSet<String>) -> BTreeMap<(usize, u
     out
 }
 
-/// The XTCE document for a dictionary.
+/// The XTCE 1.2 document for a dictionary (`gen --target xtce`).
 pub fn generate(d: &Dictionary) -> String {
+    gen(d, false)
+}
+
+/// The XTCE 1.3 document for a dictionary (`gen --target xtce13`).
+pub fn generate_v13(d: &Dictionary) -> String {
+    gen(d, true)
+}
+
+/// Index of the member a variable `it` counts — when `it` is the last member
+/// on the wire and the only form XTCE's dynamic sizes can express truthfully
+/// (an interior variable member still occupies its cap, which `FixedValue`
+/// states better than `DynamicValue` would).
+fn native_tail(d: &Def<'_>, it: &Item<'_>) -> Option<usize> {
+    if !it.tail {
+        return None;
+    }
+    let LenSource::Member(src) = it.length? else {
+        return None;
+    };
+    d.items.iter().position(|x| x.name == src.as_str())
+}
+
+/// The `<xtce:*InstanceRef>` element a `DynamicValue` refers to: the count
+/// member's emitted name, flagged raw (counts are never calibrated).
+fn inst_ref(arg: bool, name: &str) -> String {
+    let (el, attr) = if arg {
+        ("ArgumentInstanceRef", "argumentRef")
+    } else {
+        ("ParameterInstanceRef", "parameterRef")
+    };
+    format!(
+        "<xtce:{el} {attr}=\"{}\" useCalibratedValue=\"false\"/>",
+        esc(name)
+    )
+}
+
+/// The XTCE document for a dictionary.
+fn gen(d: &Dictionary, v13: bool) -> String {
     let all = defs(d);
     let tm: Vec<&Def<'_>> = all.iter().filter(|x| !x.command).collect();
     let tc: Vec<&Def<'_>> = all.iter().filter(|x| x.command).collect();
@@ -435,9 +526,14 @@ pub fn generate(d: &Dictionary) -> String {
         d.mission.version
     );
     let sys = xname(&d.mission.name);
+    let ns = if v13 {
+        "http://www.omg.org/spec/XTCE/20250214"
+    } else {
+        "http://www.omg.org/spec/XTCE/20180204"
+    };
     let _ = writeln!(
         o,
-        "<xtce:SpaceSystem xmlns:xtce=\"http://www.omg.org/spec/XTCE/20180204\" name=\"{}\">",
+        "<xtce:SpaceSystem xmlns:xtce=\"{ns}\" name=\"{}\">",
         esc(&sys)
     );
     let _ = writeln!(
@@ -469,7 +565,18 @@ pub fn generate(d: &Dictionary) -> String {
         for (ii, it) in p.items.iter().enumerate() {
             let n = &pnames[&(di, ii)];
             let alarm = it.limits.as_ref().map(alarm_xml).unwrap_or_default();
-            o.push_str(&type_elems(&esc(n), it, "Parameter", &alarm));
+            let dyn_ref = v13
+                .then(|| native_tail(p, it))
+                .flatten()
+                .map(|si| inst_ref(false, &pnames[&(di, si)]));
+            o.push_str(&type_elems(
+                &esc(n),
+                it,
+                "Parameter",
+                &alarm,
+                v13,
+                dyn_ref.as_deref(),
+            ));
         }
     }
     o.push_str("    </xtce:ParameterTypeSet>\n    <xtce:ParameterSet>\n");
@@ -501,7 +608,12 @@ pub fn generate(d: &Dictionary) -> String {
                 .unwrap_or_default();
             // XTCE parameter names are global; dictionary names and runtime
             // length sources ride as ancillary data so import restores them.
-            match item_ancillary(&pnames[&(di, ii)], it) {
+            // A natively-dynamic array leaves its cap in `FlightZen:cap`.
+            let cap = match (v13 && native_tail(p, it).is_some(), it.ty) {
+                (true, DataType::Array(_, c)) => Some(c),
+                _ => None,
+            };
+            match item_ancillary(&pnames[&(di, ii)], it, cap) {
                 Some(a) => {
                     let _ = writeln!(
                         o,
@@ -619,6 +731,19 @@ pub fn generate(d: &Dictionary) -> String {
         for b in &abits {
             o.push_str(&int_type(&format!("fz_U{b}a"), *b, true));
         }
+        // Argument names are scoped to their meta-command's ArgumentList —
+        // resolve them up front: a dynamic size inside a type refers to its
+        // count argument by that local name.
+        let lnames: Vec<Vec<String>> = tc
+            .iter()
+            .map(|c| {
+                let mut local = creserved.clone();
+                c.items
+                    .iter()
+                    .map(|it| unique(&xname(it.name), &mut local))
+                    .collect()
+            })
+            .collect();
         for (di, c) in tc.iter().enumerate() {
             for (ii, it) in c.items.iter().enumerate() {
                 let n = &anames[&(di, ii)];
@@ -626,7 +751,18 @@ pub fn generate(d: &Dictionary) -> String {
                     .range
                     .map(|[a, b]| format!("<xtce:ValidRangeSet><xtce:ValidRange minInclusive=\"{}\" maxInclusive=\"{}\"/></xtce:ValidRangeSet>", num(a), num(b)))
                     .unwrap_or_default();
-                o.push_str(&type_elems(&esc(n), it, "Argument", &range));
+                let dyn_ref = v13
+                    .then(|| native_tail(c, it))
+                    .flatten()
+                    .map(|si| inst_ref(true, &lnames[di][si]));
+                o.push_str(&type_elems(
+                    &esc(n),
+                    it,
+                    "Argument",
+                    &range,
+                    v13,
+                    dyn_ref.as_deref(),
+                ));
             }
         }
         o.push_str("    </xtce:ArgumentTypeSet>\n    <xtce:MetaCommandSet>\n");
@@ -673,12 +809,7 @@ pub fn generate(d: &Dictionary) -> String {
                 );
             }
             let base = if pus { "PusTcCommand" } else { "CCSDSCommand" };
-            let mut local = creserved.clone();
-            let lnames: Vec<String> = c
-                .items
-                .iter()
-                .map(|it| unique(&xname(it.name), &mut local))
-                .collect();
+            let lnames = &lnames[di];
             let mut asg = format!(
                 "<xtce:ArgumentAssignment argumentName=\"ccsds_apid\" argumentValue=\"{}\"/>",
                 c.apid
@@ -724,7 +855,11 @@ pub fn generate(d: &Dictionary) -> String {
                     if let Some(desc) = it.description {
                         let _ = write!(attrs, " shortDescription=\"{}\"", esc(desc));
                     }
-                    match item_ancillary(&lnames[ii], it) {
+                    let cap = match (v13 && native_tail(c, it).is_some(), it.ty) {
+                        (true, DataType::Array(_, c)) => Some(c),
+                        _ => None,
+                    };
+                    match item_ancillary(&lnames[ii], it, cap) {
                         Some(a) => {
                             let _ = writeln!(
                                 o,

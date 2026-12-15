@@ -29,7 +29,7 @@ _flightzen() {
             esac
             return ;;
         --endianness) COMPREPLY=($(compgen -W "big little" -- "$cur")); return ;;
-        --target|-t)  COMPREPLY=($(compgen -W "c python xtce" -- "$cur")); return ;;
+        --target|-t)  COMPREPLY=($(compgen -W "c python xtce xtce13" -- "$cur")); return ;;
     esac
 
     if [[ "$cur" == -* ]]; then
@@ -87,7 +87,7 @@ _flightzen() {
             esac
             return ;;
         --endianness) _values 'endianness' big little; return ;;
-        --target|-t)  _values 'target' c python xtce; return ;;
+        --target|-t)  _values 'target' c python xtce xtce13; return ;;
     esac
 
     case "$cmd" in
@@ -99,7 +99,7 @@ _flightzen() {
         explain) _arguments '--dict[dictionary file]:dictionary:_files -g "*.flightzen"' '--input[input file]:file:_files' '--binary[raw bytes]' '--packets[space packets]' '--frames[TM frames]' '--format[output]:format:(text json)' '*:hex:' ;;
         diff)    _arguments '--format[output]:format:(text json github gitlab)' '--allow-breaking[accept breaking changes]' '--no-version-check[skip bump check]' '1:old dictionary:_files -g "*.flightzen"' '2:new dictionary:_files -g "*.flightzen"' ;;
         fmt)     _arguments '--check[report only]' '--write[rewrite files]' '*:dictionary:_files -g "*.flightzen"' ;;
-        gen)     _arguments '--target[code target]:target:(c python xtce)' '(-o --output)'{-o,--output}'[out file]:file:_files' '*:dictionary:_files -g "*.flightzen"' ;;
+        gen)     _arguments '--target[code target]:target:(c python xtce xtce13)' '(-o --output)'{-o,--output}'[out file]:file:_files' '*:dictionary:_files -g "*.flightzen"' ;;
         book)    _arguments '(-o --output)'{-o,--output}'[out file]:file:_files' '*:dictionary:_files -g "*.flightzen"' ;;
         completions) _values 'shell' bash zsh fish powershell ;;
     esac
@@ -166,7 +166,7 @@ complete -c flightzen -n '__fish_seen_subcommand_from import' -l sheet -r
 complete -c flightzen -n '__fish_seen_subcommand_from import' -s o -l output -r -F
 complete -c flightzen -n '__fish_seen_subcommand_from fmt' -l check
 complete -c flightzen -n '__fish_seen_subcommand_from fmt' -l write
-complete -c flightzen -n '__fish_seen_subcommand_from gen' -l target -a 'c python xtce'
+complete -c flightzen -n '__fish_seen_subcommand_from gen' -l target -a 'c python xtce xtce13'
 complete -c flightzen -n '__fish_seen_subcommand_from gen' -s o -l output -r -F
 complete -c flightzen -n '__fish_seen_subcommand_from book' -s o -l output -r -F
 complete -c flightzen -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish powershell'
@@ -207,7 +207,7 @@ Register-ArgumentCompleter -Native -CommandName flightzen -ScriptBlock {
             return
         }
         '--endianness' { 'big','little' | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }; return }
-        { $_ -in '--target','-t' } { 'c','python','xtce' | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }; return }
+        { $_ -in '--target','-t' } { 'c','python','xtce','xtce13' | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }; return }
     }
     if ($wordToComplete -like '-*') {
         $opts[$cmd] | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {

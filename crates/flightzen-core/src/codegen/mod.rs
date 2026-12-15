@@ -4,7 +4,7 @@
 //! |---|---|
 //! | [`c`] | One C99 header: APID and enum constants, a struct per packet and command, portable `decode` / `encode` functions (shifts and masks, no struct overlays, so any compiler and host byte order), and calibration functions |
 //! | [`python`] | One Python 3.8+ module, standard library only: a dataclass per packet and command with `decode`, `encode`, `eng` and `states` |
-//! | [`xtce`] | An XTCE 1.2 `SpaceSystem`: CCSDS and PUS header containers, a container per packet and a meta-command per command, with types, units, calibrators and alarms |
+//! | [`xtce`] | An XTCE `SpaceSystem` — 1.2 via [`xtce::generate`], 1.3 via [`xtce::generate_v13`] (native `DynamicValue`/`Variable` sizes for member-sourced variable tails): CCSDS and PUS header containers, a container per packet and a meta-command per command, with types, units, calibrators and alarms |
 //!
 //! Generated code works on application data: the octets after the primary
 //! and secondary headers, which is where `offset_bits` counts from. It

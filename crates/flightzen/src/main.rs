@@ -38,7 +38,7 @@ Usage:
   flightzen diff <OLD> <NEW> [--format text|json|github|gitlab] [--allow-breaking]
                  [--no-version-check]
   flightzen fmt <DICT>... [--check | --write]
-  flightzen gen <DICT> --target c|python|xtce [-o <OUT>]
+  flightzen gen <DICT> --target c|python|xtce|xtce13 [-o <OUT>]
   flightzen book <DICT> [-o <OUT>]
   flightzen sim --dict <DICT> [NAME]... [--count N] [--seed S]
                 [--frames [--vcid N]] [--binary]
@@ -1064,7 +1064,7 @@ fn cmd_diff(mut a: Args) -> CliResult {
 fn cmd_gen(mut a: Args) -> CliResult {
     let target = a
         .value(&["--target", "-t"])?
-        .ok_or_else(|| usage_err("gen needs --target c|python|xtce"))?;
+        .ok_or_else(|| usage_err("gen needs --target c|python|xtce|xtce13"))?;
     let out = a.value(&["-o", "--output"])?;
     let pos = a.positionals(1)?;
     let path = pos
@@ -1074,6 +1074,7 @@ fn cmd_gen(mut a: Args) -> CliResult {
         "c" => codegen::c::generate,
         "python" | "py" => codegen::python::generate,
         "xtce" => codegen::xtce::generate,
+        "xtce13" => codegen::xtce::generate_v13,
         other => return Err(usage_err(format!("unknown target `{other}`"))),
     };
     let d = load_dict(path)?;
