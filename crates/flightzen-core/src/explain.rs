@@ -650,6 +650,7 @@ impl<'d> Ctx<'d> {
         match cfg {
             FrameConfig::Tm(c) => self.tm_frames(bytes, c),
             FrameConfig::Aos(c) => self.aos_frames(bytes, c),
+            FrameConfig::Tc(c) => self.tc_frames(bytes, c),
         }
     }
 
@@ -1083,6 +1084,165 @@ impl<'d> Ctx<'d> {
             pos = at + cfg.length as usize;
         }
     }
+
+    fn tc_frames(&mut self, bytes: &[u8], cfg: &crate::model::TcFrameConfig) {
+        let mut ex = PacketExtractor::new();
+        let mut ev = Vec::new();
+        let mut pos = 0usize;
+        let mut index = 0usize;
+        let mut npk = 0usize;
+        while pos < bytes.len() {
+            let at = if cfg.asm {
+                match self.asm_at(bytes, pos, index) {
+                    Some(a) => a,
+                    None => break,
+                }
+            } else {
+                pos
+            };
+            let (frame, used) = match crate::tc::TcFrame::parse(&bytes[at..], cfg) {
+                Ok(f) => f,
+                Err(e) => {
+                    self.out
+                        .problems
+                        .push(format!("frame {index} @ octet {at}: {e}"));
+                    break;
+                }
+            };
+            let h: crate::tc::TcHeader = frame.header;
+            let scid_note = match self.dict.and_then(|d| d.mission.spacecraft_id) {
+                Some(id) if id == h.spacecraft_id => " (matches dictionary)".to_string(),
+                Some(id) => format!(" (dictionary says {id})"),
+                None => String::new(),
+            };
+            let type_note = match (h.bypass, h.control_command) {
+                (false, false) => "type-A, sequence-controlled",
+                (true, false) => "type-B, expedited",
+                (_, true) => "type-BC control command (no packets)",
+            };
+            let mut rows = Vec::from([
+                row(0, 2, h.version as u64, "version", "0 (TC)".into()),
+                row(
+                    2,
+                    1,
+                    h.bypass as u64,
+                    "bypass flag",
+                    (if h.bypass {
+                        "expedited"
+                    } else {
+                        "sequence-controlled"
+                    })
+                    .into(),
+                ),
+                row(
+                    3,
+                    1,
+                    h.control_command as u64,
+                    "control command flag",
+                    type_note.into(),
+                ),
+                row(4, 2, 0, "reserved", "0".into()),
+                row(
+                    6,
+                    10,
+                    h.spacecraft_id as u64,
+                    "spacecraft id",
+                    format!("0x{:03X} = {}{scid_note}", h.spacecraft_id, h.spacecraft_id),
+                ),
+                row(
+                    16,
+                    6,
+                    h.vcid as u64,
+                    "virtual channel",
+                    if h.vcid == crate::tc::IDLE_VCID {
+                        "63 — only idle data".into()
+                    } else {
+                        format!("{}", h.vcid)
+                    },
+                ),
+                row(
+                    22,
+                    10,
+                    (h.length - 1) as u64,
+                    "frame length field",
+                    format!("{} octets (field carries length - 1)", h.length),
+                ),
+                row(
+                    32,
+                    8,
+                    h.vc_frame_seq as u64,
+                    "VC frame sequence",
+                    format!("{}", h.vc_frame_seq),
+                ),
+            ]);
+            let mut off = crate::tc::HEADER_LEN as u64;
+            if cfg.seg_hdr {
+                let flag_text = match frame.seg_seq_flags {
+                    0 => "continues a packet from the previous frame".into(),
+                    1 => "starts a packet that continues past this frame".into(),
+                    2 => "completes a packet started in a previous frame".into(),
+                    _ => "no segmentation".into(),
+                };
+                rows.push(row(
+                    off * 8,
+                    2,
+                    frame.seg_seq_flags as u64,
+                    "segment sequence flags",
+                    flag_text,
+                ));
+                rows.push(row(
+                    off * 8 + 2,
+                    6,
+                    frame.map_id as u64,
+                    "MAP id",
+                    format!("{}", frame.map_id),
+                ));
+                off += 1;
+            }
+            rows.push(Row {
+                bit: off * 8,
+                width: (frame.data.len() * 8) as u32,
+                bits: bytes_hex(frame.data),
+                name: "data field".into(),
+                value: format!("{} octets", frame.data.len()),
+                problem: None,
+            });
+            let tbit = off * 8 + (frame.data.len() * 8) as u64;
+            if let Some((computed, received)) = frame.fecf {
+                let ok = computed == received;
+                rows.push(Row {
+                    bit: tbit,
+                    width: 16,
+                    bits: format!("0x{received:04x}"),
+                    name: "frame error control (CRC-16)".into(),
+                    value: if ok {
+                        "matches".into()
+                    } else {
+                        format!("computed 0x{computed:04x}")
+                    },
+                    problem: (!ok).then(|| "CRC_FAIL".into()),
+                });
+            }
+            self.out.sections.push(Section {
+                title: format!("frame {index} — TC transfer frame ({used} octets)"),
+                base_octet: Some(at),
+                rows,
+            });
+            self.extract(
+                &mut ex,
+                &mut ev,
+                &mut npk,
+                &frame.view(),
+                frame.crc_ok(),
+                index,
+            );
+            index += 1;
+            pos = at + used;
+        }
+        if index == 0 && self.out.problems.is_empty() {
+            self.out.problems.push("no data".into());
+        }
+    }
 }
 
 /// Explains `bytes` (already de-hexed). Pass a dictionary to name packets and
@@ -1094,9 +1254,9 @@ pub fn explain(bytes: &[u8], dict: Option<&Dictionary>, mode: Mode) -> Explanati
         (Mode::Packets, _) | (Mode::Auto, None) => None,
         (Mode::Frames, Some(cfg)) => Some(cfg),
         (Mode::Frames, None) => {
-            cx.out
-                .problems
-                .push("frames need [mission].tm_frame or aos_frame in the dictionary".into());
+            cx.out.problems.push(
+                "frames need [mission].tm_frame, aos_frame or tc_frame in the dictionary".into(),
+            );
             return cx.out;
         }
         (Mode::Auto, Some(cfg)) => {

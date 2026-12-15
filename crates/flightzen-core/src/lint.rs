@@ -210,6 +210,12 @@ fn mission(cx: &mut Ctx<'_>) {
                 crate::tm::FRAME_HEADER_LEN + crate::tm::trailer_len(t) + 1,
             ),
             FrameConfig::Aos(a) => ("mission.aos_frame", a.length, crate::aos::overhead(a) + 1),
+            FrameConfig::Tc(t) => {
+                let overhead = crate::tc::HEADER_LEN
+                    + t.seg_hdr as usize * crate::tc::SEGMENT_HEADER_LEN
+                    + t.fecf as usize * 2;
+                ("mission.tc_frame", t.length, overhead + 1)
+            }
         };
         if (length as usize) < min {
             cx.error(

@@ -251,6 +251,24 @@ pub struct AosFrameConfig {
     pub asm: bool,
 }
 
+/// TC telecommand transfer frame layout (CCSDS 232.0-B). Unlike the
+/// downlink protocols a TC frame declares its own length in the header —
+/// `length` is the mission-phase *maximum* that bounds the 10-bit field,
+/// and the size `sim --frames` packs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TcFrameConfig {
+    /// Maximum frame length in octets (1..=1024, the 10-bit field's reach).
+    pub length: u16,
+    /// Frame Error Control Field (CRC-16-CCITT, 2 octets) present.
+    pub fecf: bool,
+    /// Each frame is preceded by the 0x1ACFFC1D attached sync marker.
+    /// (The physical-layer CLTU coding is out of scope, like FEC elsewhere.)
+    pub asm: bool,
+    /// A 1-octet segment header (sequence flags + MAP ID) opens the data
+    /// field; required for packets that span frames on a MAP channel.
+    pub seg_hdr: bool,
+}
+
 /// Which space data link protocol frames the stream. A mission has one
 /// physical channel layout, so the dictionary keeps a single slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,14 +278,19 @@ pub enum FrameConfig {
     /// CCSDS 732.0-B AOS frames, M_PDU packet service
     /// (`[mission] aos_frame = {...}`).
     Aos(AosFrameConfig),
+    /// CCSDS 232.0-B TC telecommand frames (`[mission] tc_frame = {...}`).
+    Tc(TcFrameConfig),
 }
 
 impl FrameConfig {
-    /// Frame length in octets, excluding the attached sync marker.
+    /// Frame length bound in octets, excluding the attached sync marker.
+    /// For TC this is the configured maximum — each frame declares its
+    /// own length in the header.
     pub fn length(&self) -> u16 {
         match self {
             Self::Tm(c) => c.length,
             Self::Aos(c) => c.length,
+            Self::Tc(c) => c.length,
         }
     }
 
@@ -276,14 +299,17 @@ impl FrameConfig {
         match self {
             Self::Tm(c) => c.asm,
             Self::Aos(c) => c.asm,
+            Self::Tc(c) => c.asm,
         }
     }
 
-    /// `tm_frame` / `aos_frame` — the dictionary key that declares it.
+    /// `tm_frame` / `aos_frame` / `tc_frame` — the dictionary key that
+    /// declares it.
     pub fn dict_key(&self) -> &'static str {
         match self {
             Self::Tm(_) => "tm_frame",
             Self::Aos(_) => "aos_frame",
+            Self::Tc(_) => "tc_frame",
         }
     }
 }

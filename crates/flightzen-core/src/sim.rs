@@ -27,7 +27,7 @@ use crate::bits::{self, Raw};
 use crate::crc::crc16_ccitt;
 use crate::model::{
     AosFrameConfig, Argument, Calibration, CmpOp, Command, Cond, DataType, Dictionary, EnumEntry,
-    Field, FrameConfig, LenSource, Packet, Scalar, SecondaryHeader, TmFrameConfig,
+    Field, FrameConfig, LenSource, Packet, Scalar, SecondaryHeader, TcFrameConfig, TmFrameConfig,
 };
 use crate::spp::PrimaryHeader;
 use crate::time;
@@ -654,16 +654,20 @@ fn idle_packet(len: usize) -> Option<Vec<u8>> {
 }
 
 /// Packs space packets into a transfer frame stream per `cfg` — TM
-/// (CCSDS 132.0-B) or AOS (732.0-B) M_PDU service.
+/// (CCSDS 132.0-B), AOS (732.0-B) M_PDU, or TC (232.0-B) uplink.
 ///
-/// The packet zone carries back-to-back packets with the first header
-/// pointer marking where the next packet starts; the tail of the stream
-/// is closed by an idle packet (or zeros) so no frame carries junk. Frame
+/// Downlink protocols fix the frame size: the packet zone carries
+/// back-to-back packets with the first header pointer marking where the
+/// next packet starts, and the stream tail is closed by an idle packet
+/// (or zeros) so no frame carries junk. TC frames declare their own
+/// length, so packets pack greedily and a packet larger than the zone
+/// spans frames through the segment-header sequence flags. Frame
 /// counters run from 0 on one virtual channel.
 pub fn frames(cfg: &FrameConfig, spacecraft_id: u16, vcid: u8, packets: &[Vec<u8>]) -> Vec<u8> {
     match cfg {
         FrameConfig::Tm(c) => tm_frames(c, spacecraft_id, vcid, packets),
         FrameConfig::Aos(c) => aos_frames(c, spacecraft_id, vcid, packets),
+        FrameConfig::Tc(c) => tc_frames(c, spacecraft_id, vcid, packets),
     }
 }
 
@@ -749,12 +753,77 @@ fn aos_frames(cfg: &AosFrameConfig, spacecraft_id: u16, vcid: u8, packets: &[Vec
             spacecraft_id,
             vcid,
             vc_frame_count: mc as u32,
+            vc_count_cycle: 0,
             replay_flag: false,
             vc_count_cycle_use: false,
-            vc_count_cycle: 0,
         };
         out.extend_from_slice(&crate::aos::encode_frame(cfg, &h, fhp, chunk));
         at += chunk.len();
+    }
+    out
+}
+
+/// Packs telecommand packets into TC frames. Frames are sized to their
+/// content up to `cfg.length`; a packet that exceeds the zone spans
+/// frames and the segment header flags it 01/00/10 (whole-packet frames
+/// are 11). Without a segment header spanning is still emitted — the
+/// decode side then reports the stranded partial, which is the honest
+/// consequence of a frame too short for the packets it carries.
+fn tc_frames(cfg: &TcFrameConfig, spacecraft_id: u16, vcid: u8, packets: &[Vec<u8>]) -> Vec<u8> {
+    let zone =
+        cfg.length as usize - crate::tc::HEADER_LEN - cfg.seg_hdr as usize - cfg.fecf as usize * 2;
+    let mut out = Vec::new();
+    let mut seq = 0u8;
+    let mut i = 0;
+    let emit = |out: &mut Vec<u8>, seq: &mut u8, flags: u8, data: &[u8]| {
+        let h = crate::tc::TcHeader {
+            version: 0,
+            bypass: false,
+            control_command: false,
+            spacecraft_id,
+            vcid,
+            length: (crate::tc::HEADER_LEN
+                + cfg.seg_hdr as usize
+                + data.len()
+                + cfg.fecf as usize * 2) as u16,
+            vc_frame_seq: *seq,
+        };
+        *seq = (*seq).wrapping_add(1);
+        out.extend_from_slice(&crate::tc::encode_frame(cfg, &h, flags, 0, data));
+    };
+    while i < packets.len() {
+        if packets[i].len() <= zone {
+            // Greedy-pack whole packets into one variable-length frame.
+            let mut j = i + 1;
+            let mut used = packets[i].len();
+            while j < packets.len() && used + packets[j].len() <= zone {
+                used += packets[j].len();
+                j += 1;
+            }
+            let mut data = Vec::with_capacity(used);
+            for p in &packets[i..j] {
+                data.extend_from_slice(p);
+            }
+            emit(&mut out, &mut seq, 3, &data);
+            i = j;
+        } else {
+            // The packet exceeds the zone — it spans frames, flagged
+            // first(01)/continuing(00)/last(10) by the segment header.
+            let p = &packets[i];
+            let mut off = 0usize;
+            while off < p.len() {
+                let n = zone.min(p.len() - off);
+                let flags = match (off == 0, off + n == p.len()) {
+                    (true, true) => 3,
+                    (true, false) => 1,
+                    (false, true) => 2,
+                    (false, false) => 0,
+                };
+                emit(&mut out, &mut seq, flags, &p[off..off + n]);
+                off += n;
+            }
+            i += 1;
+        }
     }
     out
 }
@@ -944,5 +1013,79 @@ subservice = 1
             };
             assert!(p.anomalies.is_empty(), "{:?}", p.anomalies);
         }
+    }
+
+    #[test]
+    fn tc_frames_carry_telecommand() {
+        let d = dict::from_str(DICT).unwrap();
+        let mut sim = Sim::with_seed(&d, 5);
+        let packets: Vec<Vec<u8>> = (0..4)
+            .map(|_| sim.command(&d.commands[0]).unwrap())
+            .collect();
+        let cfg = FrameConfig::Tc(TcFrameConfig {
+            length: 64,
+            fecf: true,
+            asm: true,
+            seg_hdr: true,
+        });
+        let stream = frames(&cfg, 0x2AB, 5, &packets);
+        assert!(stream.starts_with(&tm::ASM));
+        // w0: version 00, 10-bit SCID 0x2AB; w1: VCID 5 high.
+        assert_eq!(u16::from_be_bytes([stream[4], stream[5]]) & 0x3FF, 0x2AB);
+        assert_eq!(stream[6] >> 2, 5);
+        let mut dec = Decoder::new(&d);
+        let events = dec.decode_frames(&stream, &cfg);
+        let packets_decoded: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, crate::decode::Event::Packet(_)))
+            .collect();
+        assert_eq!(packets_decoded.len(), 4);
+        for e in &packets_decoded {
+            let crate::decode::Event::Packet(p) = e else {
+                unreachable!()
+            };
+            assert!(p.anomalies.is_empty(), "{:?}", p.anomalies);
+        }
+    }
+
+    #[test]
+    fn tc_frames_span_an_oversized_packet() {
+        let d = dict::from_str(DICT).unwrap();
+        // A packet bigger than the zone spans frames through the segment
+        // header — first(01)/last(10) on the way through.
+        let big = {
+            let h = crate::spp::PrimaryHeader {
+                version: 0,
+                is_telecommand: true,
+                has_secondary_header: false,
+                apid: 0x21,
+                seq_flags: 3,
+                seq_count: 0,
+                data_length_field: 99,
+            };
+            let mut v = h.encode().to_vec();
+            v.extend([0xAB; 100]);
+            v
+        };
+        let tcfg = TcFrameConfig {
+            length: 40,
+            fecf: false,
+            asm: false,
+            seg_hdr: true,
+        };
+        let cfg = FrameConfig::Tc(tcfg);
+        let stream = frames(&cfg, 1, 0, core::slice::from_ref(&big));
+        // Zone = 40-5-1 = 34; 106-octet packet → 4 frames.
+        let (f1, _) = crate::tc::TcFrame::parse(&stream, &tcfg).unwrap();
+        assert_eq!(f1.seg_seq_flags, 1);
+        let mut dec = Decoder::new(&d);
+        let events = dec.decode_frames(&stream, &cfg);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, crate::decode::Event::Packet(_)))
+                .count(),
+            1
+        );
     }
 }

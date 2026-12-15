@@ -328,6 +328,7 @@ const MISSION_KEYS: &[&str] = &[
     "spacecraft_id",
     "tm_frame",
     "aos_frame",
+    "tc_frame",
     "description",
 ];
 const TC_KEYS: &[&str] = &[
@@ -340,6 +341,7 @@ const TC_KEYS: &[&str] = &[
 ];
 const FRAME_KEYS: &[&str] = &["length", "ocf", "fecf", "asm"];
 const AOS_FRAME_KEYS: &[&str] = &["length", "insert_zone", "fhec", "ocf", "fecf", "asm"];
+const TC_FRAME_KEYS: &[&str] = &["length", "fecf", "asm", "seg_hdr"];
 const PACKET_KEYS: &[&str] = &[
     "name",
     "apid",
@@ -461,14 +463,22 @@ fn mission(v: &Value) -> R<Mission> {
             })
         }
     };
-    let frame = match (o.get("tm_frame"), o.get("aos_frame")) {
-        (Some(_), Some(_)) => {
-            return err(
-                &o.sub("aos_frame"),
-                "tm_frame and aos_frame are mutually exclusive — a mission has one link layout",
-            )
-        }
-        (Some(v), None) => {
+    let declared: Vec<&str> = ["tm_frame", "aos_frame", "tc_frame"]
+        .iter()
+        .filter(|k| o.get(k).is_some())
+        .copied()
+        .collect();
+    if declared.len() > 1 {
+        return err(
+            &o.sub(declared[1]),
+            format!(
+                "frame layout declared more than once ({}) — a mission has one link layout",
+                declared.join(", ")
+            ),
+        );
+    }
+    let frame = match (o.get("tm_frame"), o.get("aos_frame"), o.get("tc_frame")) {
+        (Some(v), None, None) => {
             let f = Obj::new(v, o.sub("tm_frame"), FRAME_KEYS)?;
             Some(FrameConfig::Tm(TmFrameConfig {
                 length: f.req_int("length", 7, 2048)? as u16,
@@ -477,7 +487,7 @@ fn mission(v: &Value) -> R<Mission> {
                 asm: f.bool_("asm")?.unwrap_or(false),
             }))
         }
-        (None, Some(v)) => {
+        (None, Some(v), None) => {
             let f = Obj::new(v, o.sub("aos_frame"), AOS_FRAME_KEYS)?;
             Some(FrameConfig::Aos(AosFrameConfig {
                 length: f.req_int("length", 9, 65535)? as u16,
@@ -488,7 +498,16 @@ fn mission(v: &Value) -> R<Mission> {
                 asm: f.bool_("asm")?.unwrap_or(false),
             }))
         }
-        (None, None) => None,
+        (None, None, Some(v)) => {
+            let f = Obj::new(v, o.sub("tc_frame"), TC_FRAME_KEYS)?;
+            Some(FrameConfig::Tc(TcFrameConfig {
+                length: f.req_int("length", 6, 1024)? as u16,
+                fecf: f.bool_("fecf")?.unwrap_or(false),
+                asm: f.bool_("asm")?.unwrap_or(false),
+                seg_hdr: f.bool_("seg_hdr")?.unwrap_or(false),
+            }))
+        }
+        _ => None,
     };
     Ok(Mission {
         name,
@@ -1066,6 +1085,13 @@ pub fn to_string(d: &Dictionary) -> String {
                 f.length, f.insert_zone, f.fhec, f.ocf, f.fecf, f.asm
             ),
         ),
+        Some(FrameConfig::Tc(f)) => w.kv(
+            "tc_frame",
+            format!(
+                "{{ length = {}, fecf = {}, asm = {}, seg_hdr = {} }}",
+                f.length, f.fecf, f.asm, f.seg_hdr
+            ),
+        ),
         None => {}
     }
     w.opt_s("description", &m.description);
@@ -1502,6 +1528,43 @@ rate_hz = 1
         assert_eq!(from_str(&text).unwrap(), d);
         // Canonical form is a fixed point.
         assert_eq!(to_string(&from_str(&text).unwrap()), text);
+    }
+
+    #[test]
+    fn tc_frame_parses_roundtrips_and_excludes_the_downlink_keys() {
+        let src = r#"
+[mission]
+name = "T"
+version = "1.0.0"
+spacecraft_id = 42
+tc_frame = { length = 512, fecf = true, asm = false, seg_hdr = true }
+"#;
+        let d = from_str(src).unwrap();
+        let Some(FrameConfig::Tc(c)) = d.mission.frame else {
+            panic!("expected tc_frame")
+        };
+        assert_eq!(
+            (c.length, c.fecf, c.asm, c.seg_hdr),
+            (512, true, false, true)
+        );
+        let d2 = from_str(&to_string(&d)).unwrap();
+        assert_eq!(d, d2);
+        for key in ["tm_frame", "aos_frame"] {
+            let bad = src.replace("tc_frame", key);
+            let e = from_str(&bad).unwrap_err();
+            assert!(e.to_string().contains("unknown key"), "{key}: {e}");
+        }
+        // Two frame layouts at once is an error, not a precedence rule.
+        let bad = src.replace(
+            "tc_frame = { length = 512, fecf = true, asm = false, seg_hdr = true }",
+            "tc_frame = { length = 512 }\naos_frame = { length = 512 }",
+        );
+        let e = from_str(&bad).unwrap_err();
+        assert!(
+            e.to_string().contains("mutually exclusive")
+                || e.to_string().contains("one link layout"),
+            "{e}"
+        );
     }
 
     #[test]

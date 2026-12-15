@@ -46,6 +46,13 @@ pub fn book(d: &Dictionary) -> String {
                 }
                 ("AOS frame", a.length, o)
             }
+            FrameConfig::Tc(t) => {
+                let mut o = Vec::new();
+                if t.seg_hdr {
+                    o.push("segment header".into());
+                }
+                ("TC frame", t.length, o)
+            }
         };
         if f.asm() {
             opts.push("ASM".into());
@@ -53,6 +60,7 @@ pub fn book(d: &Dictionary) -> String {
         let (ocf, fecf) = match f {
             FrameConfig::Tm(t) => (t.ocf, t.fecf),
             FrameConfig::Aos(a) => (a.ocf, a.fecf),
+            FrameConfig::Tc(t) => (false, t.fecf),
         };
         if ocf {
             opts.push("OCF".into());

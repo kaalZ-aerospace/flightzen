@@ -481,6 +481,14 @@ pub fn dictionary() -> impl Strategy<Value = Dictionary> {
                     asm,
                 }),
             ),
+        (7u16..=1024, any::<bool>(), any::<bool>(), any::<bool>()).prop_map(
+            |(length, fecf, asm, seg_hdr)| FrameConfig::Tc(TcFrameConfig {
+                length,
+                fecf,
+                asm,
+                seg_hdr,
+            }),
+        ),
     ]);
     (
         name(),

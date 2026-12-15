@@ -691,7 +691,6 @@ impl<'d> Decoder<'d> {
         let mut vc = Vec::new();
         let mut pos = 0usize;
         let mut index = 0usize;
-        let step = cfg.length() as usize + if cfg.asm() { 4 } else { 0 };
         while pos < buf.len() {
             let mut at = pos;
             if cfg.asm() {
@@ -716,13 +715,16 @@ impl<'d> Decoder<'d> {
             }
             let parsed = match cfg {
                 FrameConfig::Tm(c) => TmFrame::parse(&buf[at..], c)
-                    .map(|f| (f.view(), f.fecf))
+                    .map(|f| (f.view(), f.fecf, c.length as usize))
                     .ok(),
                 FrameConfig::Aos(c) => crate::aos::AosFrame::parse(&buf[at..], c)
-                    .map(|f| (f.view(), f.fecf))
+                    .map(|f| (f.view(), f.fecf, c.length as usize))
+                    .ok(),
+                FrameConfig::Tc(c) => crate::tc::TcFrame::parse(&buf[at..], c)
+                    .map(|(f, used)| (f.view(), f.fecf, used))
                     .ok(),
             };
-            let (view, fecf) = match parsed {
+            let (view, fecf, consumed) = match parsed {
                 Some(p) => p,
                 None => {
                     events.push(Event::Anomaly {
@@ -769,11 +771,7 @@ impl<'d> Decoder<'d> {
                 }
             }
             index += 1;
-            pos = if cfg.asm() {
-                at + cfg.length() as usize
-            } else {
-                pos + step
-            };
+            pos = at + consumed;
         }
         events
     }

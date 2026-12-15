@@ -48,6 +48,7 @@ pub mod report;
 pub mod sig;
 pub mod sim;
 pub mod spp;
+pub mod tc;
 pub mod time;
 pub mod tm;
 pub mod toml;

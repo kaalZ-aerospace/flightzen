@@ -198,6 +198,11 @@ proptest! {
                     let _ = flightzen_core::aos::AosFrame::parse(&bytes, &acfg);
                     let _ = Decoder::new(d).decode_frames(&bytes, &FrameConfig::Aos(acfg));
                 }
+                for seg_hdr in [false, true] {
+                    let tcfg = TcFrameConfig { length: len.max(64), fecf, asm, seg_hdr };
+                    let _ = flightzen_core::tc::TcFrame::parse(&bytes, &tcfg);
+                    let _ = Decoder::new(d).decode_frames(&bytes, &FrameConfig::Tc(tcfg));
+                }
             }
         }
     }
