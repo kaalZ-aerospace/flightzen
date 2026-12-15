@@ -59,10 +59,14 @@ model cannot is reported as a `note:` line on import, never guessed. Mission
 link-layer metadata (`tm_frame`, `spacecraft_id`), `length_bytes`, `crc` and
 `rate_hz` have no home in the generated XTCE layout and are dropped on that
 path. Enumerations on calibrated or float types ride in a `FlightZen:enum`
-ancillary element — FlightZen reads it back; other tools may ignore it. A
-CUC `fine_octets` past 8 implies a time field wider than 64 bits, which the
-model cannot represent and does not round-trip. XTCE 1.3 is not yet
-supported.
+ancillary element — FlightZen reads it back; other tools may ignore it.
+Fixed arrays ride `ArrayParameterType`/`ArrayArgumentType` with one
+dimension and fixed start/end indices — the byte order applies per element
+— and fixed strings ride `StringParameterType`/`StringArgumentType` with a
+fixed bit length; variable-length and multi-dimensional members report a
+`note:` instead of importing. A CUC `fine_octets` past 8 implies a time
+field wider than 64 bits, which the model cannot represent and does not
+round-trip. XTCE 1.3 is not yet supported.
 
 ## Interoperability parity
 

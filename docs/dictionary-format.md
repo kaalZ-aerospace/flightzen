@@ -55,7 +55,7 @@ The same `{ kind = ..., coeffs/points = ... }` shape can be written inline on a 
 | :--- | :--- | :-: | :--- |
 | `name` | string | ✓ | Unique within the packet |
 | `offset_bits` | integer | ✓ | Bit offset from the start of application data, MSB-first |
-| `type` | string | ✓ | `u1`–`u64`, `i2`–`i64`, `f32`, `f64` |
+| `type` | string | ✓ | `u1`–`u64`, `i2`–`i64`, `f32`, `f64`, a fixed array `u8[16]`/`f32[4]` or a fixed string `string[32]` |
 | `endianness` | string | | Override; little-endian fields must be octet-aligned whole octets |
 | `calibration` | string or inline table | | Named or inline calibration |
 | `unit` | string | | Engineering unit |
@@ -64,7 +64,20 @@ The same `{ kind = ..., coeffs/points = ... }` shape can be written inline on a 
 | `description` | string | | Free text |
 
 Enum keys are signed 64-bit integers, so a `u64` field's top half
-(≥ 2⁶³) cannot carry enumerations. Fields are at most 64 bits wide.
+(≥ 2⁶³) cannot carry enumerations. Scalar fields are at most 64 bits
+wide.
+
+**Fixed arrays** — `scalar[N]`, e.g. `u8[16]`, `f32[4]`, `i2[8]` — hold
+`N` contiguous elements of one scalar type starting at `offset_bits`.
+Endianness, calibration, unit, limits and enumeration apply per element.
+An `id` field and a `default` cannot be an array; a packet `id` must name
+a scalar unsigned member.
+
+**Fixed strings** — `string[N]`, e.g. `string[32]` — are `N` octets of
+text, octet-aligned on the wire. Decoders read up to the first NUL octet
+(decoded `"raw"` is the text) and treat the rest as padding; encoders
+NUL-pad shorter content. Strings take no calibration, enumeration,
+limits, range, default or endianness.
 
 ## `[[command]]` (telecommands)
 
@@ -82,6 +95,11 @@ Enum keys are signed 64-bit integers, so a `u64` field's top half
 ## Decode output
 
 `flightzen decode` emits one JSON object per packet with `apid`, `name`, `type` (TM/TC), `seq`, `service`, `subservice`, `onboard_tai_ns`, `dictionary_version`, `anomalies` and `values`. Each value has `raw`, `eng`, and when relevant `unit`, `state` (enum label) and `limit` (`NOMINAL`, `WARN_LOW`, `WARN_HIGH`, `ALARM_LOW`, `ALARM_HIGH`).
+
+An array field produces one value *per element*, keyed `name[0]`,
+`name[1]`, … — engineering value, state and limit apply elementwise.
+A string field produces one value whose `raw` is the decoded text and
+whose `eng` is null.
 
 | Anomaly code | Meaning |
 | :--- | :--- |
@@ -116,6 +134,7 @@ Run `flightzen rules` for the list. Codes are stable.
 | FZ014 | TM frame layout inconsistent |
 | FZ015 | Named calibration never used |
 | FZ016 | `id` does not name an unsigned integer field or argument, or its value does not fit |
+| FZ017 | Calibration, enum, limits, range, default, endianness or misalignment misused on an array or string member |
 
 ## Versioning: `flightzen diff`
 

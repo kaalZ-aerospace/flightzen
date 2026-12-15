@@ -18,6 +18,8 @@ $ flightzen gen fixtures/kz-sim-1.flightzen --target xtce -o kz-sim-1.xml
 | Names | Packet and field names become valid identifiers (`.`, `[`, `]` and other characters become `_`; keywords get a trailing `_`; clashes get `_2`, `_3` …). |
 | Calibration | Polynomials are evaluated with Horner's rule and tables by linear interpolation with end-segment extrapolation, in the same order as FlightZen, so results match exactly. |
 | Enumerations | Fields with an enumeration and no calibration have no engineering value, as in `flightzen decode`. |
+| Arrays | A `scalar[N]` member becomes a real array (`float quat[4]` in C, a `list` in Python); calibration, enumeration and units apply per element. |
+| Strings | A `string[N]` member becomes a NUL-terminated `char[N+1]` in C and a `str` in Python; it has no engineering value. |
 
 ## C (`--target c`)
 
@@ -30,7 +32,7 @@ One self-contained header: `<stdint.h>`, `<stddef.h>` and `<string.h>` only, no 
 | Struct of raw values | `kz_sim_1_eps_hk_t` (smallest fitting `uint*_t`, `int*_t`, `float`, `double`) |
 | Decode | `int kz_sim_1_eps_hk_decode(const uint8_t *data, size_t len, kz_sim_1_eps_hk_t *out)`: 0, or -1 if `len` is too short |
 | Encode | `int kz_sim_1_eps_hk_encode(const kz_sim_1_eps_hk_t *in, uint8_t *data, size_t len)`: octets written, or -1 |
-| Engineering value | `double kz_sim_1_eps_hk_batt_voltage_eng(const kz_sim_1_eps_hk_t *v)` for each calibrated field |
+| Engineering value | `double kz_sim_1_eps_hk_batt_voltage_eng(const kz_sim_1_eps_hk_t *v)` for each calibrated field; array fields take an element index (`…_eng(&v, i)`) |
 | Command defaults | `void kz_sim_1_eps_set_mode_init(kz_sim_1_eps_set_mode_t *c)` sets every argument to its `default` |
 
 Compile with `-ffp-contract=off` (GCC, Clang) for engineering values bit-identical to FlightZen; otherwise the compiler may fuse multiply-adds and change the last bit. The test suite builds the header with `-std=c99 -Wall -Wextra -Werror -pedantic`.
@@ -44,8 +46,8 @@ One module, standard library only. Each packet and command is a `@dataclass` nam
 | `NAME`, `APID`, `SERVICE`, `SUBSERVICE`, `SECONDARY_HEADER`, `ID_FIELD`, `ID_VALUE`, `DATA_BYTES` | Identity and size |
 | `FIELDS`, `UNITS`, `STATES`, `LIMITS` | Field names in order, units, enumeration labels, warn/alarm ranges |
 | `decode(data)` (classmethod), `encode()` | Raw values from and to application data |
-| `eng()` | Engineering values by field name (`None` for an uncalibrated enumerated field) |
-| `states()` | Enumeration labels by field name |
+| `eng()` | Engineering values by field name — a `list` per array field (`None` for an uncalibrated enumerated field) |
+| `states()` | Enumeration labels by field name — a `list` per array field |
 
 `PACKETS` and `COMMANDS` list every class. The module is written for Python 3.8 or later.
 
@@ -59,7 +61,7 @@ One XTCE 1.2 `SpaceSystem`:
   - Each packet is a container restricted by APID and `ccsds_sec_hdr_flag` (0 or 1, matching `secondary_header`), plus service and subservice for PUS packets and the `id` field when set. The flag restriction is what brings a `custom` header back on import: its fields describe the header as ordinary entries.
   - Entries are placed with `previousEntry` offsets.
 - **Commands**: abstract `CCSDSCommand` and `PusTcCommand` meta-commands hold the headers. Each command assigns its APID, `ccsds_sec_hdr_flag`, the `id` argument when set, and service and subservice for PUS commands, and lists its own arguments with `initialValue` (from `default`) and valid ranges.
-- **Types**: one per field: integer, float or enumerated. Each carries its encoding (with `byteOrder` always explicit), polynomial or spline calibrator, units and static alarm ranges.
+- **Types**: one per field: integer, float or enumerated. Each carries its encoding (with `byteOrder` always explicit), polynomial or spline calibrator, units and static alarm ranges. A `scalar[N]` field becomes an `ArrayParameterType`/`ArrayArgumentType` over the element type with one dimension (`0` to `N-1`), entered as an `ArrayParameterRefEntry`/`ArrayArgumentRefEntry`; a `string[N]` field becomes a fixed-length `StringParameterType`/`StringArgumentType`.
 - **Enumerated, calibrated fields**: XTCE 1.2 cannot attach an `EnumerationList` to a calibrated or float type, so the labels ride in a `FlightZen:enum` ancillary element on the type (`raw\t"label"` lines). `flightzen import` restores them; other tools can read or ignore the convention.
 - **Names**: parameter names shared by several packets get the packet name as a prefix. Argument names stay as written, since XTCE scopes them to their command.
 
