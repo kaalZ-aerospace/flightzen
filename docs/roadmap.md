@@ -83,7 +83,12 @@ Ordered by dependency; each item must keep the harness green.
 ## Phase 3 — ecosystem
 
 - Curated vendor dictionaries (EnduroSat/ISISpace class) before any registry.
-- AOS/USLP/TC protocol breadth.
+- ~~AOS/USLP/TC protocol breadth.~~ *AOS shipped* — `[mission] aos_frame`,
+  `aos.rs` (CCSDS 732.0-B): 10-bit SCID + extension, 24-bit VC counts,
+  M_PDU packet service, insert zone, OCF/FECF; `decode`/`verify`/`explain`/
+  `sim --frames` all cover it through a protocol-neutral packet extractor.
+  *Pending*: USLP (732.1-B, variable-length headers) and TC uplink
+  (232.0-B — different extractor model, no FHP).
 - npm packaging, MCP server, flown-mission heritage.
 
 ## Do not build

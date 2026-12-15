@@ -64,7 +64,8 @@ implementation ships in `flightzen-core` (`sig`).
 | `endianness` | `"big"` / `"little"` | | Default byte order (default `big`) |
 | `time_code` | inline table | | Onboard time code, see below. Needed by `pus_tm_v2` |
 | `spacecraft_id` | integer 0–1023 | | TM/TC frame SCID |
-| `tm_frame` | inline table | | `{ length, ocf, fecf, asm }`: TM frame length in octets (without ASM), OCF present, FECF present, ASM before each frame |
+| `tm_frame` | inline table | | `{ length, ocf, fecf, asm }`: TM frame (CCSDS 132.0-B) length in octets (without ASM), OCF present, FECF present, ASM before each frame |
+| `aos_frame` | inline table | | `{ length, insert_zone, fhec, ocf, fecf, asm }`: AOS frame (CCSDS 732.0-B) — `insert_zone` octets and the 2-octet header error control (`fhec`) are skipped opaquely. M_PDU packet service only. Mutually exclusive with `tm_frame` |
 | `description` | string | | Free text |
 
 Time codes (CCSDS 301.0-B), with the epoch always given in TAI:
@@ -272,7 +273,7 @@ Run `flightzen rules` for the list. Codes are stable.
 | FZ011 | Reserved APID 0x7FF |
 | FZ012 | Secondary header inconsistent with time code or PUS ids |
 | FZ013 | Packet with no fields |
-| FZ014 | TM frame layout inconsistent |
+| FZ014 | Transfer frame layout inconsistent |
 | FZ015 | Named calibration never used |
 | FZ016 | `id` does not name an unsigned integer field or argument, or its value does not fit |
 | FZ017 | Calibration, enum, limits, range, default, endianness or misalignment misused on an array or string member |

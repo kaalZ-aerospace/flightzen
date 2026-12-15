@@ -119,7 +119,7 @@ $ flightzen decode --dict fixtures/kz-sim-1.flightzen fixtures/packets/nominal.h
 {"offset":0,"apid":100,"name":"EPS_HK","type":"TM","seq":0,"seq_flags":3,"length":86,"service":3,"subservice":25,"onboard_tai_ns":2175376000000000000,"dictionary_version":"1.0.0","anomalies":[],"values":{"batt_voltage":{"raw":7210,"eng":7.21,"unit":"V","limit":"NOMINAL"}, ... }}
 ```
 
-TM transfer frames (ASM-synced) work too: add `--frames`. Anomalies like
+TM and AOS transfer frames (ASM-synced) work too: add `--frames`. Anomalies like
 `CRC_FAIL`, `SEQ_GAP` and `LEN_MISMATCH` are flagged in place; add
 `--fail-on-anomaly` to turn them into a non-zero exit code for scripts.
 

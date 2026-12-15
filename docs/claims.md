@@ -49,6 +49,21 @@ generated lint-clean dictionaries.
 **Boundary.** Application data only: primary and secondary headers and
 framing stay with the integrator's code.
 
+## Transfer frames
+
+**Claim.** `decode --frames` (and `explain --frames`) reads CCSDS 132.0-B TM
+transfer frames and CCSDS 732.0-B AOS transfer frames — ASM-synced or
+back-to-back — and reassembles space packets per virtual channel with
+first-header-pointer tracking, frame-count gap detection, OCF and
+CRC-16-CCITT FECF checking. `sim --frames` produces both layouts.
+
+**Boundary.** AOS is read on the M_PDU packet service path: every virtual
+channel but 63 (only-idle-data) is taken to carry the 2-octet M_PDU header.
+B_PDU bitstream service and insert-zone semantics are out of scope, and a
+configured `fhec` is carried opaquely — FlightZen does not Reed-Solomon-
+correct the header. USLP (732.1-B) and TC uplink frames (232.0-B) are not
+implemented yet — the `FrameConfig` model is where they land.
+
 ## XTCE
 
 **Claim.** FlightZen imports XTCE 1.2 and 1.3 and emits schema-valid XTCE

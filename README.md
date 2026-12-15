@@ -25,7 +25,7 @@ FlightZen treats your telemetry and telecommand definitions like source code. Ke
 | Command | What it does | Status |
 | :--- | :--- | :--- |
 | `flightzen lint` | Overlapping bit fields, APID collisions, impossible lengths, endianness mistakes, missing units, non-monotonic calibrations, out-of-range limits | ✅ |
-| `flightzen decode` | Space packets or TM frames to JSONL/CSV; flags `CRC_FAIL`, `SEQ_GAP`, `LEN_MISMATCH` | ✅ |
+| `flightzen decode` | Space packets or TM/AOS frames to JSONL/CSV; flags `CRC_FAIL`, `SEQ_GAP`, `LEN_MISMATCH` | ✅ |
 | `flightzen import` | Spreadsheet ICD (CSV / XLSX), XTCE 1.2/1.3 or cFS EDS (`.xml`), an F Prime JSON dictionary (`.json`), or C header structs (`.h`) to `.flightzen`; anything the source can say that the model cannot is reported, never guessed | ✅ |
 | `flightzen fmt` | Rewrite a dictionary in canonical form | ✅ |
 | `flightzen diff` | Classify dictionary changes as PATCH / MINOR / BREAKING; exits non-zero on breaking changes (CI gate) | ✅ |
@@ -179,6 +179,7 @@ The full format is documented in [docs/dictionary-format.md](docs/dictionary-for
 | :--- | :--- |
 | CCSDS 133.0-B Space Packet | Primary header, idle APID, sequence-gap detection |
 | CCSDS 132.0-B TM Space Data Link | Frame header, VC demux, first-header-pointer packet extraction, OCF, FECF |
+| CCSDS 732.0-B AOS Space Data Link | 10-bit SCID, 24-bit VC count, M_PDU packet zone, insert zone, OCF, FECF; `fhec` carried not corrected |
 | CCSDS 131.0-B | Attached sync marker detection only |
 | CCSDS 301.0-B time codes | CUC and CDS, decoded to TAI nanoseconds |
 | ECSS-E-ST-70-41C PUS-C | TM and TC secondary headers (header only) |
