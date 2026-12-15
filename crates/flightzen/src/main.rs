@@ -5,7 +5,7 @@
 use flightzen_core::decode::{Decoder, Event};
 use flightzen_core::lint;
 use flightzen_core::{
-    book, cheader, codegen, dict, diff, eds, explain, fprime, hex, icd, json, report, sim, tm,
+    book, cheader, codegen, dict, diff, eds, explain, fprime, hex, icd, json, report, sig, sim, tm,
     verify, xtce, Dictionary, Endianness, TimeCode, Version,
 };
 use std::fmt::Write as _;
@@ -42,6 +42,8 @@ Usage:
   flightzen book <DICT> [-o <OUT>]
   flightzen sim --dict <DICT> [NAME]... [--count N] [--seed S]
                 [--frames [--vcid N]] [--binary]
+  flightzen keygen <KEYFILE>
+  flightzen sign <DICT> [--key <KEYFILE>] [-o <OUT>]
   flightzen completions bash|zsh|fish|powershell
   flightzen rules
   flightzen --help | --version
@@ -213,8 +215,14 @@ fn load_dict(path: &str) -> Result<Dictionary, Fail> {
 }
 
 /// Parses `text` and resolves its `import` list relative to `path`'s
-/// directory — the merged dictionary every command works on.
+/// directory — the merged dictionary every command works on. A `[signature]`
+/// on the file itself is verified first: a signed dictionary that fails
+/// verification refuses to load anywhere.
 fn compose_dict(text: &str, path: &str) -> Result<Dictionary, Fail> {
+    let own = dict::from_str(text).map_err(|e| input_err(format!("{path}: {e}")))?;
+    if own.signature.is_some() {
+        sig::verify_dictionary(&own).map_err(|msg| input_err(format!("{path}: {msg}")))?;
+    }
     dict::compose(text, path, &mut |p| {
         std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))
     })
@@ -282,7 +290,25 @@ fn cmd_lint(mut a: Args) -> CliResult {
                 return Err(input_err(format!("{path}: {e}")));
             }
         };
-        let diags = lint::lint(&d);
+        let mut diags = lint::lint(&d);
+        // A signed file whose signature fails is an FZ022 finding (the
+        // composed model drops signatures, so check the file's own form).
+        if let Ok(own) = dict::from_str(&text) {
+            if own.signature.is_some() {
+                if let Err(msg) = sig::verify_dictionary(&own) {
+                    diags.push(lint::Diagnostic {
+                        code: "FZ022",
+                        severity: lint::Severity::Error,
+                        path: "signature".into(),
+                        message: msg.into(),
+                    });
+                    diags.sort_by(|a, b| {
+                        (a.severity, &a.path, a.code, &a.message)
+                            .cmp(&(b.severity, &b.path, b.code, &b.message))
+                    });
+                }
+            }
+        }
         let errors = lint::error_count(&diags);
         let warnings = diags.len() - errors;
         let fail = errors > 0 || (deny_warnings && warnings > 0);
@@ -1171,6 +1197,108 @@ fn cmd_rules() -> CliResult {
     Ok(0)
 }
 
+// ---------------------------------------------------------------------------
+// sign
+
+/// `flightzen keygen <FILE>` — write a fresh random 32-byte Ed25519 seed as
+/// hex text, then print the public key (the `signer` a signed dictionary
+/// will carry).
+fn cmd_keygen(a: Args) -> CliResult {
+    let pos = a.positionals(1)?;
+    let Some(path) = pos.first() else {
+        return Err(usage_err("keygen needs a key file to write"));
+    };
+    if std::path::Path::new(path).exists() {
+        return Err(input_err(format!(
+            "{path}: exists; refusing to overwrite a key"
+        )));
+    }
+    let mut seed = [0u8; 32];
+    // no_std core cannot draw entropy, so the CLI reads the OS source
+    // directly. No dependency; Unix only.
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| io::Read::read_exact(&mut f, &mut seed))
+        .map_err(|e| {
+            input_err(format!(
+                "cannot read /dev/urandom ({e}) — on other platforms write 32 random bytes \
+                 as hex to {path} yourself"
+            ))
+        })?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(path)
+        .map_err(|e| input_err(format!("{path}: {e}")))?;
+    let text = format!("{}\n", flightzen_core::hex::encode(&seed));
+    io::Write::write_all(&mut f, text.as_bytes()).map_err(|e| input_err(format!("{path}: {e}")))?;
+    let (pk, _) = sig::keypair(&seed);
+    write_out(&format!(
+        "{path}: key written (keep it secret)\nsigner = {}\n",
+        flightzen_core::hex::encode(&pk)
+    ))?;
+    Ok(0)
+}
+
+/// `flightzen sign <DICT>` — verify the embedded `[signature]`; with
+/// `--key <FILE>` sign the dictionary in place (or to `-o <OUT>`).
+fn cmd_sign(mut a: Args) -> CliResult {
+    let key = a.value(&["--key"])?;
+    let out = a.value(&["-o", "--out"])?;
+    let pos = a.positionals(1)?;
+    let Some(path) = pos.first() else {
+        return Err(usage_err("sign needs a dictionary file"));
+    };
+    let text = read_text(path)?;
+    // the file's own canonical form is signed — composition drops signatures,
+    // so parse without resolving imports
+    let mut d = dict::from_str(&text).map_err(|e| input_err(format!("{path}: {e}")))?;
+    match key {
+        None => match sig::verify_dictionary(&d) {
+            Ok(signer) => {
+                write_out(&format!(
+                    "{path}: valid signature by {}\n",
+                    flightzen_core::hex::encode(&signer)
+                ))?;
+                Ok(0)
+            }
+            Err(msg) => {
+                eprintln!("{path}: {msg}");
+                Ok(1)
+            }
+        },
+        Some(key_path) => {
+            let key_text = read_text(&key_path)?;
+            let seed_bytes = flightzen_core::hex::decode(&key_text)
+                .map_err(|e| input_err(format!("{key_path}: {}", e.message)))?;
+            let seed: [u8; 32] = seed_bytes.try_into().map_err(|_| {
+                input_err(format!(
+                    "{key_path}: expected 32 bytes of hex (a `flightzen keygen` file)"
+                ))
+            })?;
+            sig::sign_dictionary(&mut d, &seed);
+            let signed = dict::reformat_model(&text, &d);
+            match out {
+                Some(o) => {
+                    std::fs::write(&o, &signed).map_err(|e| input_err(format!("{o}: {e}")))?
+                }
+                None => {
+                    std::fs::write(path, &signed).map_err(|e| input_err(format!("{path}: {e}")))?
+                }
+            }
+            write_out(&format!(
+                "{path}: signed by {}\n",
+                flightzen_core::hex::encode(&d.signature.unwrap().signer)
+            ))?;
+            Ok(0)
+        }
+    }
+}
+
 fn run(argv: Vec<String>) -> CliResult {
     let mut it = argv.into_iter();
     let cmd = it.next();
@@ -1202,6 +1330,8 @@ fn run(argv: Vec<String>) -> CliResult {
         Some("sim") => cmd_sim(args),
         Some("completions") => cmd_completions(args),
         Some("rules") => cmd_rules(),
+        Some("keygen") => cmd_keygen(args),
+        Some("sign") => cmd_sign(args),
         Some(other) => Err(usage_err(format!("unknown command `{other}`"))),
     }
 }

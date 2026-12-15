@@ -12,12 +12,12 @@ _flightzen() {
     cmd="${COMP_WORDS[1]}"
 
     if ((COMP_CWORD == 1)); then
-        COMPREPLY=($(compgen -W "lint decode verify sim import explain diff fmt gen book completions rules --help --version" -- "$cur"))
+        COMPREPLY=($(compgen -W "lint decode verify sim import explain diff fmt gen book keygen sign completions rules --help --version" -- "$cur"))
         return
     fi
 
     case "$prev" in
-        --dict|-d|--input|-i|--mission|--version|--define|--packet|--command|--cuc|--epoch|--sheet|--golden|--seed|--count|-n|--vcid)
+        --dict|-d|--input|-i|--mission|--version|--define|--packet|--command|--cuc|--epoch|--sheet|--golden|--seed|--count|-n|--vcid|--key)
             COMPREPLY=($(compgen -f -- "$cur")); return ;;
         -o|--output)
             COMPREPLY=($(compgen -f -- "$cur")); return ;;
@@ -44,14 +44,17 @@ _flightzen() {
             fmt)         COMPREPLY=($(compgen -W "--check --write" -- "$cur")) ;;
             gen)         COMPREPLY=($(compgen -W "--target -o --output" -- "$cur")) ;;
             book)        COMPREPLY=($(compgen -W "-o --output" -- "$cur")) ;;
+            sign)        COMPREPLY=($(compgen -W "--key -o --output" -- "$cur")) ;;
             completions) COMPREPLY=($(compgen -W "bash zsh fish powershell" -- "$cur")) ;;
         esac
         return
     fi
 
     case "$cmd" in
-        lint|diff|fmt|gen|book|explain|verify|sim)
+        lint|diff|fmt|gen|book|explain|verify|sim|sign)
             COMPREPLY=($(compgen -f -X '!*.flightzen' -- "$cur")) ;;
+        keygen)
+            COMPREPLY=($(compgen -f -- "$cur")) ;;
         import)
             COMPREPLY=($(compgen -f -X '!*.@(csv|xlsx|xlsm|xls|ods|xml|json|h|hpp|hh|flightzen)' -- "$cur")) ;;
         completions)
@@ -67,7 +70,7 @@ const ZSH: &str = r#"#compdef flightzen
 # (any directory in your $fpath works; then `compinit`)
 _flightzen() {
     local -a cmds
-    cmds=(lint decode verify sim import explain diff fmt gen book completions rules)
+    cmds=(lint decode verify sim import explain diff fmt gen book keygen sign completions rules)
 
     if ((CURRENT == 2)); then
         _describe 'command' cmds
@@ -77,7 +80,7 @@ _flightzen() {
 
     local cmd="$words[2]"
     case "$words[CURRENT-1]" in
-        --dict|-d|--input|-i|--mission|--version|--define|--packet|--command|--cuc|--epoch|--sheet|--golden|--seed|--count|-n|--vcid|-o|--output)
+        --dict|-d|--input|-i|--mission|--version|--define|--packet|--command|--cuc|--epoch|--sheet|--golden|--seed|--count|-n|--vcid|--key|-o|--output)
             _files; return ;;
         --format)
             case "$cmd" in
@@ -101,6 +104,8 @@ _flightzen() {
         fmt)     _arguments '--check[report only]' '--write[rewrite files]' '*:dictionary:_files -g "*.flightzen"' ;;
         gen)     _arguments '--target[code target]:target:(c python xtce xtce13)' '(-o --output)'{-o,--output}'[out file]:file:_files' '*:dictionary:_files -g "*.flightzen"' ;;
         book)    _arguments '(-o --output)'{-o,--output}'[out file]:file:_files' '*:dictionary:_files -g "*.flightzen"' ;;
+        keygen)  _arguments '1:key file:_files' ;;
+        sign)    _arguments '--key[sign with key file]:key file:_files' '(-o --output)'{-o,--output}'[out file]:file:_files' '1:dictionary:_files -g "*.flightzen"' ;;
         completions) _values 'shell' bash zsh fish powershell ;;
     esac
 }
@@ -120,6 +125,8 @@ complete -c flightzen -n '__fish_use_subcommand' -a 'diff' -d 'PATCH/MINOR/BREAK
 complete -c flightzen -n '__fish_use_subcommand' -a 'fmt' -d 'Canonical form'
 complete -c flightzen -n '__fish_use_subcommand' -a 'gen' -d 'Generate C/Python/XTCE'
 complete -c flightzen -n '__fish_use_subcommand' -a 'book' -d 'Write the Markdown data book'
+complete -c flightzen -n '__fish_use_subcommand' -a 'keygen' -d 'Write a signing key file'
+complete -c flightzen -n '__fish_use_subcommand' -a 'sign' -d 'Sign or verify a dictionary'
 complete -c flightzen -n '__fish_use_subcommand' -a 'completions' -d 'Print a completion script'
 complete -c flightzen -n '__fish_use_subcommand' -a 'rules' -d 'List lint codes'
 complete -c flightzen -l help -d 'Show usage'
@@ -169,8 +176,11 @@ complete -c flightzen -n '__fish_seen_subcommand_from fmt' -l write
 complete -c flightzen -n '__fish_seen_subcommand_from gen' -l target -a 'c python xtce xtce13'
 complete -c flightzen -n '__fish_seen_subcommand_from gen' -s o -l output -r -F
 complete -c flightzen -n '__fish_seen_subcommand_from book' -s o -l output -r -F
+complete -c flightzen -n '__fish_seen_subcommand_from sign' -l key -r -F
+complete -c flightzen -n '__fish_seen_subcommand_from sign' -s o -l output -r -F
+complete -c flightzen -n '__fish_seen_subcommand_from keygen' -F
 complete -c flightzen -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish powershell'
-complete -c flightzen -n '__fish_seen_subcommand_from lint diff fmt gen book' -F -a '*.flightzen'
+complete -c flightzen -n '__fish_seen_subcommand_from lint diff fmt gen book sign' -F -a '*.flightzen'
 "#;
 
 const POWERSHELL: &str = r#"# powershell completion for flightzen(1). Install by adding to $PROFILE:
@@ -178,7 +188,7 @@ const POWERSHELL: &str = r#"# powershell completion for flightzen(1). Install by
 Register-ArgumentCompleter -Native -CommandName flightzen -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
     $words = $commandAst.CommandElements | ForEach-Object { $_.ToString() }
-    $commands = 'lint','decode','verify','sim','import','explain','diff','fmt','gen','book','completions','rules'
+    $commands = 'lint','decode','verify','sim','import','explain','diff','fmt','gen','book','keygen','sign','completions','rules'
     $opts = @{
         lint    = '--format','--deny-warnings'
         decode  = '--dict','--frames','--binary','--format','--keep-idle','--fail-on-anomaly'
@@ -190,6 +200,8 @@ Register-ArgumentCompleter -Native -CommandName flightzen -ScriptBlock {
         fmt     = '--check','--write'
         gen     = '--target','-o','--output'
         book    = '-o','--output'
+        keygen  = @()
+        sign    = '--key','-o','--output'
         completions = 'bash','zsh','fish','powershell'
     }
     if ($words.Count -le 2) {
