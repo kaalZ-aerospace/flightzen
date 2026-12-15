@@ -67,7 +67,9 @@ impl TcHeader {
             | (self.bypass as u16) << 13
             | (self.control_command as u16) << 12
             | (self.spacecraft_id & 0x3FF);
-        let w1 = ((self.vcid as u16) << 10) | ((self.length - 1) & 0x3FF);
+        // The field is 10 bits carrying length-1: 0 would underflow and
+        // >1024 would wrap — clamp instead of emitting a corrupt header.
+        let w1 = ((self.vcid as u16 & 0x3F) << 10) | (self.length.clamp(1, 1024) - 1);
         let mut out = [0u8; HEADER_LEN];
         out[..2].copy_from_slice(&w0.to_be_bytes());
         out[2..4].copy_from_slice(&w1.to_be_bytes());
@@ -134,6 +136,8 @@ pub enum TcError {
     BadVersion(u8),
     /// The header's length field exceeds the configured maximum.
     FrameTooLong { length: u16, max: u16 },
+    /// The declared length cannot hold the configured layout.
+    BadLength { length: u16, minimum: usize },
 }
 
 impl fmt::Display for TcError {
@@ -148,6 +152,12 @@ impl fmt::Display for TcError {
             Self::BadVersion(v) => write!(f, "transfer frame version {v} is not 0 (TC)"),
             Self::FrameTooLong { length, max } => {
                 write!(f, "frame length {length} exceeds configured maximum {max}")
+            }
+            Self::BadLength { length, minimum } => {
+                write!(
+                    f,
+                    "frame length {length} is below the structural minimum {minimum}"
+                )
             }
         }
     }
@@ -174,9 +184,11 @@ impl<'a> TcFrame<'a> {
         let len = header.length as usize;
         let min = HEADER_LEN + if cfg.seg_hdr { 1 } else { 0 } + if cfg.fecf { 2 } else { 0 };
         if len < min {
-            return Err(TcError::Truncated {
-                needed: min,
-                available: len,
+            // The declared length cannot hold the configured layout —
+            // this is a bad frame, not a short buffer.
+            return Err(TcError::BadLength {
+                length: header.length,
+                minimum: min,
             });
         }
         if buf.len() < len {
@@ -241,7 +253,7 @@ pub fn encode_frame(
         out.push((seg_flags & 0x3) << 6 | (map_id & 0x3F));
     }
     out.extend_from_slice(data);
-    let zone_end = body + header.length as usize - if cfg.fecf { 2 } else { 0 };
+    let zone_end = (body + header.length as usize).saturating_sub(if cfg.fecf { 2 } else { 0 });
     if out.len() < zone_end {
         out.resize(zone_end, 0);
     }
@@ -367,5 +379,66 @@ mod tests {
             ex.push(&t.view(), &mut ev);
         }
         assert_eq!(ev, vec![VcEvent::Packet(a), VcEvent::Packet(b)]);
+    }
+
+    #[test]
+    fn control_frame_consumes_sequence_without_packets_or_gap() {
+        // A BC control frame sits in the VC's sequence space: skipping
+        // its payload is right, but the count must still advance or the
+        // next data frame reports a false gap.
+        use crate::tm::{PacketExtractor, VcEvent};
+        let cfg = TcFrameConfig {
+            seg_hdr: false,
+            fecf: false,
+            ..CFG
+        };
+        let data_frame = |seq: u8| {
+            let mut h = header(seq);
+            h.length = (HEADER_LEN + 13) as u16;
+            encode_frame(&cfg, &h, 3, 0, &pkt(0x20, 7))
+        };
+        let bc = |seq: u8| {
+            let mut h = header(seq);
+            h.bypass = true;
+            h.control_command = true;
+            h.length = HEADER_LEN as u16 + 4;
+            encode_frame(&cfg, &h, 3, 0, &[0xAA; 4])
+        };
+        let mut ex = PacketExtractor::new();
+        let mut ev = Vec::new();
+        for f in [data_frame(0), bc(1), data_frame(2)] {
+            let (t, _) = TcFrame::parse(&f, &cfg).unwrap();
+            ex.push(&t.view(), &mut ev);
+        }
+        assert_eq!(ev.len(), 2, "{ev:?}");
+        assert!(ev.iter().all(|e| matches!(e, VcEvent::Packet(_))));
+    }
+
+    #[test]
+    fn declared_length_below_layout_is_bad_length_not_truncated() {
+        let mut h = header(0);
+        h.length = 6;
+        let cfg = TcFrameConfig {
+            seg_hdr: true,
+            fecf: true,
+            ..CFG
+        };
+        let f = encode_frame(&cfg, &h, 3, 0, &[]);
+        assert_eq!(
+            TcFrame::parse(&f, &cfg).unwrap_err(),
+            TcError::BadLength {
+                length: 6,
+                minimum: 5 + 1 + 2
+            }
+        );
+    }
+
+    #[test]
+    fn encoder_clamps_the_length_field() {
+        let mut h = header(0);
+        h.length = 0;
+        assert_eq!(h.encode()[3], 0); // clamps to 1 → field 0
+        h.length = 2000;
+        assert_eq!(h.encode()[3], 0xFF); // clamps to 1024 → field 1023
     }
 }

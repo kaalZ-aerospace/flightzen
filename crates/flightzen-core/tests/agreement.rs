@@ -44,7 +44,11 @@ fn sanitise(d: &mut Dictionary) {
         Some(FrameConfig::Aos(a)) => {
             a.length = a.length.max(flightzen_core::aos::overhead(a) as u16 + 1)
         }
-        Some(FrameConfig::Tc(t)) => t.length = t.length.max(8),
+        Some(FrameConfig::Tc(t)) => {
+            let min =
+                flightzen_core::tc::HEADER_LEN as u16 + t.seg_hdr as u16 + t.fecf as u16 * 2 + 1;
+            t.length = t.length.max(min);
+        }
         None => {}
     }
     // A PUS time field is an integer parameter like any other: past 8 octets

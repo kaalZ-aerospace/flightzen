@@ -381,6 +381,70 @@ fn sim_generates_decodable_traffic() {
 }
 
 #[test]
+fn tc_frames_uplink_commands() {
+    // sim --frames on a tc_frame link carries telecommand packets in
+    // variable-length frames; decode routes them back to commands.
+    let dir = std::env::temp_dir().join(format!("fz-tc-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dict = dir.join("tc.flightzen");
+    std::fs::write(
+        &dict,
+        r#"[mission]
+name = "TC"
+version = "1.0.0"
+spacecraft_id = 683
+tc_frame = { length = 128, fecf = true, asm = true, seg_hdr = true }
+
+[[command]]
+name = "PING"
+apid = 0x20
+secondary_header = "pus_tc_v2"
+service = 17
+subservice = 1
+  [[command.arg]]
+  name = "code"
+  offset_bits = 0
+  type = "u16"
+"#,
+    )
+    .unwrap();
+    let d = dict.to_str().unwrap();
+    let o = fz(&["lint", d]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+
+    let o = fz(&[
+        "sim", "--dict", d, "--frames", "--binary", "--seed", "7", "--count", "3",
+    ]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(o.stdout.starts_with(&[0x1A, 0xCF, 0xFC, 0x1D]));
+    let cap = dir.join("tc.bin");
+    std::fs::write(&cap, &o.stdout).unwrap();
+
+    let o = fz(&[
+        "decode",
+        "--dict",
+        d,
+        cap.to_str().unwrap(),
+        "--frames",
+        "--binary",
+    ]);
+    let s = stdout(&o);
+    assert_eq!(o.status.code(), Some(0), "{s}");
+    assert_eq!(s.matches("\"name\":\"PING\"").count(), 3, "{s}");
+    assert!(s.contains("\"type\":\"TC\""), "{s}");
+    assert!(!s.contains("anomaly"), "{s}");
+
+    // Telemetry is refused on a TC link; commands refused on TM/AOS.
+    let o = fz(&["sim", "--dict", DICT, "PING", "--frames"]);
+    assert_eq!(o.status.code(), Some(2));
+}
+
+#[test]
 fn import_csv_then_lint() {
     let dir = std::env::temp_dir().join(format!("fz-import-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

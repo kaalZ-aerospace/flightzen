@@ -1118,8 +1118,10 @@ impl<'d> Ctx<'d> {
             let type_note = match (h.bypass, h.control_command) {
                 (false, false) => "type-A, sequence-controlled",
                 (true, false) => "type-B, expedited",
-                (_, true) => "type-BC control command (no packets)",
+                (false, true) => "reserved combination",
+                (true, true) => "type-BC control command (no packets)",
             };
+            let w0 = u16::from_be_bytes([bytes[at], bytes[at + 1]]) as u64;
             let mut rows = Vec::from([
                 row(0, 2, h.version as u64, "version", "0 (TC)".into()),
                 row(
@@ -1141,7 +1143,13 @@ impl<'d> Ctx<'d> {
                     "control command flag",
                     type_note.into(),
                 ),
-                row(4, 2, 0, "reserved", "0".into()),
+                row(
+                    4,
+                    2,
+                    (w0 >> 10) & 0x3,
+                    "reserved",
+                    format!("{}", (w0 >> 10) & 0x3),
+                ),
                 row(
                     6,
                     10,

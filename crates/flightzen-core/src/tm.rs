@@ -242,9 +242,12 @@ pub struct VcFrameView<'a> {
     /// Modulus of the frame count — the value after the maximum.
     pub count_wrap: u32,
     /// Offset into `data` where the next packet starts; `None` when no
-    /// packet header begins in this frame.
+    /// packet header begins in this frame — or, for TC (which has no
+    /// pointer), when the segment header's sequence flags mark a
+    /// continuation (`00`/`10`).
     pub first_header_pointer: Option<u16>,
-    /// The whole data field is idle fill (TM FHP_IDLE, AOS VCID 63).
+    /// The whole data field is idle fill (TM FHP_IDLE, AOS VCID 63) or
+    /// carries no packets at all (TC VCID 63 or a control-command frame).
     pub idle: bool,
     /// The frame's packet zone.
     pub data: &'a [u8],
@@ -260,8 +263,10 @@ struct VcState {
 
 /// Reassembles space packets from transfer frames, one buffer per virtual
 /// channel, using the first header pointer to (re)synchronise. Protocol
-/// differences (pointer location, count width, idle signalling) are
-/// normalized into [`VcFrameView`] by the frame types.
+/// differences (pointer location, count width, idle signalling, and for
+/// TC the segment-header sequence flags mapped onto the pointer's
+/// continuation semantics) are normalized into [`VcFrameView`] by the
+/// frame types.
 #[derive(Debug, Clone, Default)]
 pub struct PacketExtractor {
     vcs: BTreeMap<u8, VcState>,

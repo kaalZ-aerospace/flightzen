@@ -704,7 +704,12 @@ fn first_pointer(starts: &[usize], at: usize, len: usize) -> u16 {
 }
 
 fn tm_frames(cfg: &TmFrameConfig, spacecraft_id: u16, vcid: u8, packets: &[Vec<u8>]) -> Vec<u8> {
-    let zone = cfg.length as usize - FRAME_HEADER_LEN - tm::trailer_len(cfg);
+    // A `length` below the structural minimum would underflow — FZ014 is
+    // the lint that names it; sim degrades to no frames rather than panic.
+    let zone = (cfg.length as usize).saturating_sub(FRAME_HEADER_LEN + tm::trailer_len(cfg));
+    if zone == 0 {
+        return Vec::new();
+    }
     let (stream, starts) = packet_stream(zone, packets);
     let mut out = Vec::new();
     let mut at = 0;
@@ -742,7 +747,10 @@ fn tm_frames(cfg: &TmFrameConfig, spacecraft_id: u16, vcid: u8, packets: &[Vec<u
 }
 
 fn aos_frames(cfg: &AosFrameConfig, spacecraft_id: u16, vcid: u8, packets: &[Vec<u8>]) -> Vec<u8> {
-    let zone = cfg.length as usize - crate::aos::overhead(cfg);
+    let zone = (cfg.length as usize).saturating_sub(crate::aos::overhead(cfg));
+    if zone == 0 {
+        return Vec::new();
+    }
     let (stream, starts) = packet_stream(zone, packets);
     let mut out = Vec::new();
     let mut at = 0;
@@ -770,8 +778,11 @@ fn aos_frames(cfg: &AosFrameConfig, spacecraft_id: u16, vcid: u8, packets: &[Vec
 /// decode side then reports the stranded partial, which is the honest
 /// consequence of a frame too short for the packets it carries.
 fn tc_frames(cfg: &TcFrameConfig, spacecraft_id: u16, vcid: u8, packets: &[Vec<u8>]) -> Vec<u8> {
-    let zone =
-        cfg.length as usize - crate::tc::HEADER_LEN - cfg.seg_hdr as usize - cfg.fecf as usize * 2;
+    let zone = (cfg.length as usize)
+        .saturating_sub(crate::tc::HEADER_LEN + cfg.seg_hdr as usize + cfg.fecf as usize * 2);
+    if zone == 0 {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut seq = 0u8;
     let mut i = 0;

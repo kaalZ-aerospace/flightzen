@@ -51,7 +51,8 @@ pub fn book(d: &Dictionary) -> String {
                 if t.seg_hdr {
                     o.push("segment header".into());
                 }
-                ("TC frame", t.length, o)
+                // TC frames self-delimit — the configured length is a max.
+                ("TC frame (max)", t.length, o)
             }
         };
         if f.asm() {
