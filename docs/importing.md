@@ -1,6 +1,6 @@
 # Importing existing definitions
 
-`flightzen import` turns the files a team already has into a `.flightzen` dictionary. Anything the source can say that the model cannot is printed as a `note:` line, never guessed. The result is linted straight away. Review it before use.
+`flightzen import` turns the files a team already has into a `.flightzen` dictionary. Anything the source can say that the model cannot is either reduced with a `note:` line or refused with an error — never guessed. The result is linted straight away. Review it before use.
 
 | Source | Command | Mission name and version |
 | :--- | :--- | :--- |
@@ -16,9 +16,11 @@ Common options: `--version`, `--endianness`, `--cuc COARSE,FINE` and `--epoch` (
 
 Containers and meta-commands become packets and commands when their chain sets an APID. A PUS-C header in the base containers becomes `pus_tm_v2` or `pus_tc_v2`, with service and subservice from the restrictions or argument assignments. For telemetry this needs the onboard time code (`--cuc`, `--epoch`), since the header length depends on it; without it the header stays as ordinary fields and a note says so. A restriction on one field of the data becomes the packet's `id`.
 
-An XTCE 1.3 `DynamicValue` array bound or `Variable` string size becomes `length = "<member>"` when it is a plain member count (`count - 1` element index, or a `8 * count`-bit buffer). A dynamic array bound carries no maximum, so it also needs `FlightZen:cap` — without one the member is skipped with a note. Dynamic forms that cannot map (calibrated size sources, discrete-lookup sizes, leading size tags) report a note, as does an entry placed after a dynamically-sized member.
+An XTCE 1.3 `DynamicValue` array bound or `Variable` string size becomes `length = "<member>"` when it is a plain member count (`count - 1` element index, or a `8 * count`-bit buffer). A dynamic array bound carries no maximum, so it also needs `FlightZen:cap` — without one a last member is skipped with a note (mid-container, where later offsets depend on it, the import fails). Dynamic forms that cannot map — calibrated size sources, discrete-lookup sizes, leading size tags — fail the import, as does an entry placed after a dynamically-sized member.
 
-An entry's `IncludeCondition` becomes `if = "<member> <op> <int>"` when it is a single raw-value `Comparison` on an earlier member (`useCalibratedValue` unset or false). A calibrated comparison, a `ComparisonList`, a `BooleanExpression` or a `CustomAlgorithm` reports a note instead. The `FlightZen:if` ancillary (which FlightZen writes on every conditional member) carries the same condition for members whose span is occupied regardless — XTCE's `IncludeCondition` only models the last entry's span being absent, and entries after a conditional last entry report a note since their offsets cannot be resolved.
+An entry's `IncludeCondition` becomes `if = "<member> <op> <int>"` when it is a single raw-value `Comparison` on an earlier member (`useCalibratedValue` unset or false). A calibrated comparison, a `ComparisonList`, a `BooleanExpression` or a `CustomAlgorithm` fails the import instead. The `FlightZen:if` ancillary (which FlightZen writes on every conditional member) carries the same condition for members whose span is occupied regardless — XTCE's `IncludeCondition` only models the last entry's span being absent, and entries after a conditional last entry fail the import since their offsets cannot be resolved.
+
+The full consequence boundary — which constructs are imported, which are skipped or reduced with a `note:`, and which fail the import — is stated in [xtce-coverage.md](xtce-coverage.md) and pinned by `tests/xtce_boundary.rs`.
 
 A parameter's `FlightZen:expr` ancillary becomes a derived member (`expr = "…"`, parsed as integer `+ - * /` over earlier members' raws) when its container's `FlightZen:derived` ancillary names it with a declaration index — the splice restores the member at its original position so operand ordering holds. XTCE documents from other tools carry neither ancillary, so a foreign "derived parameter" does not map and no guess is made.
 

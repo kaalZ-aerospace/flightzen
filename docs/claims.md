@@ -55,8 +55,10 @@ framing stay with the integrator's code.
 1.2 (`--target xtce`) and 1.3 (`--target xtce13`) — both round-trip through
 `flightzen import`.
 
-**Boundary.** A documented subset. Anything a source file can say that the
-model cannot is reported as a `note:` line on import, never guessed. Mission
+**Boundary.** The coverage boundary is published as `docs/xtce-coverage.md`
+and pinned by `tests/xtce_boundary.rs`: imports are *imported* cleanly,
+*skipped* or *reduced* with a `note:` when only detail is lost, and fail
+with an error when the layout cannot be trusted — never guessed. Mission
 link-layer metadata (`tm_frame`, `spacecraft_id`), `length_bytes`, `crc` and
 `rate_hz` have no home in the generated XTCE layout and are dropped on that
 path. Enumerations on calibrated or float types ride in a `FlightZen:enum`
@@ -69,10 +71,10 @@ is stated natively in 1.3 (`DynamicValue`, `Variable`); interior variable
 members and `length = "packet"` stay at their fixed cap and ride
 `FlightZen:length` ancillary data. Dynamic bounds that are not plain member
 counts, entries after a dynamically-sized member and multi-dimensional
-arrays report a `note:` instead of importing. Conditional members ride `FlightZen:if` ancillary data, and a conditional
+arrays fail the import. Conditional members ride `FlightZen:if` ancillary data, and a conditional
 last member also emits XTCE's native `IncludeCondition` — both restore on
-import, while calibrated or compound match criteria report a `note:`
-instead. Derived members (`expr`) ride a `FlightZen:expr` ancillary on
+import, while calibrated or compound match criteria fail the import.
+Derived members (`expr`) ride a `FlightZen:expr` ancillary on
 the parameter plus `FlightZen:derived` placement lines on the container —
 FlightZen reads them back; other tools see an ordinary parameter. A CUC `fine_octets` past 8 implies a time field wider than 64
 bits, which the model cannot represent and does not round-trip.

@@ -57,8 +57,14 @@ Ordered by dependency; each item must keep the harness green.
   that a derived member's declared unit matches the dimensions its
   `expr` computes. → typed codegen second. First-mover: no tool in this
   space does dimensional analysis.
-- **Parity-certified XTCE**: a published coverage boundary — what the
-  exporter writes and the importer reads, stated, not implied.
+- ~~**Parity-certified XTCE**: a published coverage boundary — what the
+  exporter writes and the importer reads, stated, not implied.~~ *shipped*
+  — `docs/xtce-coverage.md` states the export/import boundary as three
+  consequence classes (imported / `note:`-dropped / hard error), pinned
+  by `tests/xtce_boundary.rs`; it caught real bugs: schema-invalid
+  `IncludeCondition` emission, silent `used_as_base` self-cycles, dead
+  skip-notes for unbound dynamic members, silent malformed `FlightZen:*`
+  ancillaries, and unsized unsupported members failing without a reason.
 - **MISRA-friendly C**: "not qualified" guardrails — a documented C subset
   plus CI checks, without claiming certification.
 - **Signed dictionaries**: provenance for dictionaries shipped to ground
