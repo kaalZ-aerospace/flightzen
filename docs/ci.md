@@ -138,7 +138,8 @@ arguments select specific packets or commands — with none, `sim` emits
 every telemetry packet once (or every command on a command-only
 dictionary). `--frames` packs the telemetry into TM or AOS transfer
 frames when `[mission].tm_frame`/`aos_frame` is set, and telecommand
-packets into TC frames when `[mission].tc_frame` is set;
+packets into TC frames when `[mission].tc_frame` is set (or into USLP
+frames per `[mission].uslp_frame`, direction by `uplink`);
 `spacecraft_id` is required either way.
 
 ## Related

@@ -52,12 +52,14 @@ framing stay with the integrator's code.
 ## Transfer frames
 
 **Claim.** `decode --frames` (and `explain --frames`) reads CCSDS 132.0-B TM
-transfer frames, CCSDS 732.0-B AOS transfer frames and CCSDS 232.0-B TC
-telecommand frames — ASM-synced or back-to-back — and reassembles space
-packets per virtual channel with first-header-pointer tracking (or, for
-TC, segment-header sequence flags), frame-count gap detection, OCF and
-CRC-16-CCITT FECF checking. `sim --frames` produces all three layouts:
-telemetry on the downlink protocols, telecommand on TC.
+transfer frames, CCSDS 732.0-B AOS transfer frames, CCSDS 232.0-B TC
+telecommand frames and CCSDS 732.1-B USLP unified frames — ASM-synced or
+back-to-back — and reassembles space packets per virtual channel with
+first-header-pointer tracking (or, for TC, segment-header sequence
+flags), frame-count gap detection, OCF and frame-check-sequence
+verification (CRC-16-CCITT, or the Proximity-1 CRC-32 on USLP).
+`sim --frames` produces all four layouts: telemetry on the downlink
+protocols, telecommand on TC or a USLP uplink.
 
 **Boundary.** AOS is read on the M_PDU packet service path: every virtual
 channel but 63 (only-idle-data) is taken to carry the 2-octet M_PDU header.
@@ -67,9 +69,15 @@ correct the header. TC is read on the packet multiplexing path: control-
 command (BC) frames and VCID 63 carry no packets and are skipped, and
 packet spanning across frames needs the segment header configured — an
 overhanging packet without it is reported discarded, which is what the
-protocol specifies. CLTU coding and COP/FARM procedures are
-physical-layer and out of scope, like FEC everywhere. USLP (732.1-B) is
-not implemented yet — the `FrameConfig` model is where it lands.
+protocol specifies. USLP is read on the packet service path —
+construction rules 000 (first header pointer) and 111 (packet at the
+zone start); other rules and protocol identifiers are reported
+`Malformed` rather than guessed, MAP IDs are read and reported, and
+SDLS security, COP procedures and the bitstream/VCA services are out of
+scope. Truncated frames (end-of-primary-header flag) decode only when
+the link's `truncated_length` is configured — their header carries no
+length field to walk by. CLTU coding and COP/FARM procedures are
+physical-layer and out of scope, like FEC everywhere.
 
 ## XTCE
 

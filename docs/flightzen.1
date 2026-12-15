@@ -95,8 +95,11 @@ comments ignored);
 reads raw bytes.
 .B \-\-frames
 reads frames as laid out in [mission].tm_frame (CCSDS 132.0-B),
-[mission].aos_frame (732.0-B) or [mission].tc_frame (232.0-B telecommand
-uplink, variable-length frames).
+[mission].aos_frame (732.0-B), [mission].tc_frame (232.0-B telecommand
+uplink, variable-length frames) or [mission].uslp_frame (732.1-B,
+variable primary header, direction by its
+.B uplink
+flag).
 .PP
 .B import
 reads spreadsheet ICDs (CSV/XLSX), XTCE 1.2 and 1.3, cFS EDS, F Prime JSON
@@ -163,9 +166,13 @@ pipelines directly) or raw bytes with
 packs packets into transfer frames per
 .IR [mission].tm_frame ,
 .IR [mission].aos_frame
-(downlink telemetry) or
+(downlink telemetry),
 .IR [mission].tc_frame
-(uplink telecommand — commands are framed; telemetry refused).
+(uplink telecommand — commands are framed; telemetry refused) or
+.IR [mission].uslp_frame
+(direction follows its
+.BR uplink
+flag: telecommand up, telemetry down).
 .PP
 .B keygen
 writes a 32-byte Ed25519 seed file (keep it secret) and prints the

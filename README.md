@@ -181,6 +181,7 @@ The full format is documented in [docs/dictionary-format.md](docs/dictionary-for
 | CCSDS 132.0-B TM Space Data Link | Frame header, VC demux, first-header-pointer packet extraction, OCF, FECF |
 | CCSDS 732.0-B AOS Space Data Link | 10-bit SCID, 24-bit VC count, M_PDU packet zone, insert zone, OCF, FECF; `fhec` carried not corrected |
 | CCSDS 232.0-B TC Telecommand | Self-delimiting frames, segment-header sequence flags (packet spanning), BC control frames skipped, FECF |
+| CCSDS 732.1-B USLP | Variable primary header (4–14 octets), 16-bit SCID, 0–7-octet VC counts, TFDZ rules 000/111, truncated frames, CRC-16 or Proximity-1 CRC-32 |
 | CCSDS 131.0-B | Attached sync marker detection only |
 | CCSDS 301.0-B time codes | CUC and CDS, decoded to TAI nanoseconds |
 | ECSS-E-ST-70-41C PUS-C | TM and TC secondary headers (header only) |
