@@ -4,6 +4,30 @@ A `.flightzen` file is TOML. It describes one mission: its onboard conventions, 
 
 Model v0 is frozen: keys are only ever added. Supported TOML: tables, arrays of tables, dotted keys, strings, integers (decimal, `0x`, `0o`, `0b`, `_`), floats, booleans, arrays, inline tables. Date-time values are not used (epochs are strings).
 
+## `import` (composition)
+
+A dictionary can pull in other dictionaries — shared platform packets, a common calibration library — instead of duplicating them:
+
+```toml
+import = ["shared/bus.flightzen", "shared/calibrations.flightzen"]
+
+[mission]
+name = "SAT"
+version = "2.0.0"
+endianness = "big"
+```
+
+The `import` array must sit before the first table header (above `[mission]`); TOML would otherwise read it as a mission key. Paths resolve relative to the file that declares them. Loading composes the files into one dictionary:
+
+- **Order** — each import is fully composed first (depth-first, in listed order), then the importing file's own members follow. `[[packet]]`, `[[command]]`, `[[calibration]]` concatenate.
+- **Diamonds** — a file reached through two import paths merges once.
+- **Cycles** — an import cycle is an error naming the file.
+- **Mission** — only the root file's `[mission]` counts; a fragment's own `[mission]` is read only to pin down its members' defaults.
+- **Endianness** — each fragment's multi-octet members keep the endianness declared in *their* file: at merge time, an explicit `endianness` is materialized on those members. A big-endian host importing a little-endian fragment never reinterprets its bytes.
+- **Lint** — `flightzen lint` checks the merged dictionary as one document: a host field can reference an imported calibration, and a duplicate packet name across fragments is an ordinary duplicate-name error.
+
+Everything that reads a dictionary composes it: `lint`, `decode`, `sim`, `verify`, `book`, `explain`, `gen`, `diff` (which compares the *composed* dictionaries, so reorganizing files without changing members is not a diff). `fmt` is the exception — it reformats each file's own text and leaves `import` lines untouched. The WASM and Python bindings take dictionary *text* rather than paths, so they lint and decode single files without resolving imports.
+
 ## `[mission]`
 
 | Key | Type | Required | Meaning |
