@@ -53,6 +53,7 @@ pub mod time;
 pub mod tm;
 pub mod toml;
 pub mod units;
+pub mod uslp;
 pub mod verify;
 pub mod xml;
 pub mod xtce;

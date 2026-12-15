@@ -17,7 +17,7 @@ use alloc::vec::Vec;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Anomaly {
     /// Packet error control or frame FECF mismatch.
-    CrcFail { computed: u16, received: u16 },
+    CrcFail { computed: u32, received: u32 },
     /// Sequence count discontinuity on this APID.
     SeqGap {
         expected: u16,
@@ -37,8 +37,8 @@ pub enum Anomaly {
     /// Transfer frame: virtual channel frame count jumped.
     VcFrameGap {
         vcid: u8,
-        expected: u32,
-        received: u32,
+        expected: u64,
+        received: u64,
     },
     /// TM frame: octets dropped while resynchronising.
     VcDiscarded { vcid: u8, octets: usize },
@@ -497,7 +497,10 @@ impl<'d> Decoder<'d> {
         if crc {
             if let Some((computed, received)) = check_trailing(p.raw) {
                 if computed != received {
-                    anomalies.push(Anomaly::CrcFail { computed, received });
+                    anomalies.push(Anomaly::CrcFail {
+                        computed: computed as u32,
+                        received: received as u32,
+                    });
                 }
             }
             user_end = user_end.saturating_sub(2);
@@ -715,12 +718,27 @@ impl<'d> Decoder<'d> {
             }
             let parsed = match cfg {
                 FrameConfig::Tm(c) => TmFrame::parse(&buf[at..], c)
-                    .map(|f| (f.view(), f.fecf, c.length as usize))
+                    .map(|f| {
+                        (
+                            f.view(),
+                            f.fecf.map(|(a, b)| (a as u32, b as u32)),
+                            c.length as usize,
+                        )
+                    })
                     .ok(),
                 FrameConfig::Aos(c) => crate::aos::AosFrame::parse(&buf[at..], c)
-                    .map(|f| (f.view(), f.fecf, c.length as usize))
+                    .map(|f| {
+                        (
+                            f.view(),
+                            f.fecf.map(|(a, b)| (a as u32, b as u32)),
+                            c.length as usize,
+                        )
+                    })
                     .ok(),
                 FrameConfig::Tc(c) => crate::tc::TcFrame::parse(&buf[at..], c)
+                    .map(|(f, used)| (f.view(), f.fecf.map(|(c, r)| (c as u32, r as u32)), used))
+                    .ok(),
+                FrameConfig::Uslp(c) => crate::uslp::UslpFrame::parse(&buf[at..], c)
                     .map(|(f, used)| (f.view(), f.fecf, used))
                     .ok(),
             };

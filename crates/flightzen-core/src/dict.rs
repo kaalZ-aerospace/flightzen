@@ -329,6 +329,7 @@ const MISSION_KEYS: &[&str] = &[
     "tm_frame",
     "aos_frame",
     "tc_frame",
+    "uslp_frame",
     "description",
 ];
 const TC_KEYS: &[&str] = &[
@@ -342,6 +343,16 @@ const TC_KEYS: &[&str] = &[
 const FRAME_KEYS: &[&str] = &["length", "ocf", "fecf", "asm"];
 const AOS_FRAME_KEYS: &[&str] = &["length", "insert_zone", "fhec", "ocf", "fecf", "asm"];
 const TC_FRAME_KEYS: &[&str] = &["length", "fecf", "asm", "seg_hdr"];
+const USLP_FRAME_KEYS: &[&str] = &[
+    "length",
+    "insert_zone",
+    "vc_count_octets",
+    "map_id",
+    "uplink",
+    "fecf",
+    "truncated_length",
+    "asm",
+];
 const PACKET_KEYS: &[&str] = &[
     "name",
     "apid",
@@ -463,7 +474,7 @@ fn mission(v: &Value) -> R<Mission> {
             })
         }
     };
-    let declared: Vec<&str> = ["tm_frame", "aos_frame", "tc_frame"]
+    let declared: Vec<&str> = ["tm_frame", "aos_frame", "tc_frame", "uslp_frame"]
         .iter()
         .filter(|k| o.get(k).is_some())
         .copied()
@@ -477,8 +488,13 @@ fn mission(v: &Value) -> R<Mission> {
             ),
         );
     }
-    let frame = match (o.get("tm_frame"), o.get("aos_frame"), o.get("tc_frame")) {
-        (Some(v), None, None) => {
+    let frame = match (
+        o.get("tm_frame"),
+        o.get("aos_frame"),
+        o.get("tc_frame"),
+        o.get("uslp_frame"),
+    ) {
+        (Some(v), None, None, None) => {
             let f = Obj::new(v, o.sub("tm_frame"), FRAME_KEYS)?;
             Some(FrameConfig::Tm(TmFrameConfig {
                 length: f.req_int("length", 7, 2048)? as u16,
@@ -487,7 +503,7 @@ fn mission(v: &Value) -> R<Mission> {
                 asm: f.bool_("asm")?.unwrap_or(false),
             }))
         }
-        (None, Some(v), None) => {
+        (None, Some(v), None, None) => {
             let f = Obj::new(v, o.sub("aos_frame"), AOS_FRAME_KEYS)?;
             Some(FrameConfig::Aos(AosFrameConfig {
                 length: f.req_int("length", 9, 65535)? as u16,
@@ -498,7 +514,7 @@ fn mission(v: &Value) -> R<Mission> {
                 asm: f.bool_("asm")?.unwrap_or(false),
             }))
         }
-        (None, None, Some(v)) => {
+        (None, None, Some(v), None) => {
             let f = Obj::new(v, o.sub("tc_frame"), TC_FRAME_KEYS)?;
             Some(FrameConfig::Tc(TcFrameConfig {
                 length: f.req_int("length", 6, 1024)? as u16,
@@ -507,14 +523,44 @@ fn mission(v: &Value) -> R<Mission> {
                 seg_hdr: f.bool_("seg_hdr")?.unwrap_or(false),
             }))
         }
+        (None, None, None, Some(v)) => {
+            let f = Obj::new(v, o.sub("uslp_frame"), USLP_FRAME_KEYS)?;
+            let fecf = match f.str_("fecf")?.as_deref().unwrap_or("crc16") {
+                "none" => UslpFecf::None,
+                "crc16" => UslpFecf::Crc16,
+                "crc32" => UslpFecf::Crc32,
+                other => {
+                    return err(
+                        &f.sub("fecf"),
+                        format!("fecf `{other}` — expected \"none\", \"crc16\" or \"crc32\""),
+                    )
+                }
+            };
+            Some(FrameConfig::Uslp(UslpFrameConfig {
+                length: f.req_int("length", 9, 65535)? as u16,
+                insert_zone: f.int("insert_zone", 0, 2048)?.unwrap_or(0) as u16,
+                vc_count_octets: f.int("vc_count_octets", 0, 7)?.unwrap_or(4) as u8,
+                map_id: f.int("map_id", 0, 15)?.unwrap_or(0) as u8,
+                uplink: f.bool_("uplink")?.unwrap_or(false),
+                fecf,
+                truncated_length: f.int("truncated_length", 6, 65535)?.map(|n| n as u16),
+                asm: f.bool_("asm")?.unwrap_or(false),
+            }))
+        }
         _ => None,
+    };
+    // TM/TC SCIDs are 10 bits (AOS: 8 + 2 extension); USLP widens to 16.
+    let scid_max = if matches!(frame, Some(FrameConfig::Uslp(_))) {
+        65535
+    } else {
+        1023
     };
     Ok(Mission {
         name,
         version,
         endianness,
         time_code,
-        spacecraft_id: o.int("spacecraft_id", 0, 1023)?.map(|v| v as u16),
+        spacecraft_id: o.int("spacecraft_id", 0, scid_max)?.map(|v| v as u16),
         frame,
         description: o.str_("description")?,
     })
@@ -1092,6 +1138,21 @@ pub fn to_string(d: &Dictionary) -> String {
                 f.length, f.fecf, f.asm, f.seg_hdr
             ),
         ),
+        Some(FrameConfig::Uslp(f)) => {
+            let fecf = match f.fecf {
+                UslpFecf::None => "none",
+                UslpFecf::Crc16 => "crc16",
+                UslpFecf::Crc32 => "crc32",
+            };
+            let mut s = format!(
+                "length = {}, insert_zone = {}, vc_count_octets = {}, map_id = {}, uplink = {}, fecf = {:?}, asm = {}",
+                f.length, f.insert_zone, f.vc_count_octets, f.map_id, f.uplink, fecf, f.asm
+            );
+            if let Some(t) = f.truncated_length {
+                s.push_str(&format!(", truncated_length = {t}"));
+            }
+            w.kv("uslp_frame", format!("{{ {s} }}"));
+        }
         None => {}
     }
     w.opt_s("description", &m.description);
@@ -1563,6 +1624,58 @@ tc_frame = { length = 512, fecf = true, asm = false, seg_hdr = true }
         assert!(
             e.to_string().contains("mutually exclusive")
                 || e.to_string().contains("one link layout"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn uslp_frame_parses_roundtrips_and_validates_fecf() {
+        let src = r#"
+[mission]
+name = "T"
+version = "1.0.0"
+spacecraft_id = 0xBEEF
+uslp_frame = { length = 1024, insert_zone = 4, vc_count_octets = 5, map_id = 3, uplink = true, fecf = "crc32", truncated_length = 16, asm = true }
+"#;
+        let d = from_str(src).unwrap();
+        let Some(FrameConfig::Uslp(c)) = d.mission.frame else {
+            panic!("expected uslp_frame")
+        };
+        assert_eq!(
+            (
+                c.length,
+                c.insert_zone,
+                c.vc_count_octets,
+                c.map_id,
+                c.uplink,
+                c.fecf,
+                c.truncated_length,
+                c.asm
+            ),
+            (1024, 4, 5, 3, true, UslpFecf::Crc32, Some(16), true)
+        );
+        let d2 = from_str(&to_string(&d)).unwrap();
+        assert_eq!(d, d2);
+        for key in ["tm_frame", "aos_frame", "tc_frame"] {
+            let bad = src.replace("uslp_frame", key);
+            let e = from_str(&bad).unwrap_err();
+            assert!(e.to_string().contains("unknown key"), "{key}: {e}");
+        }
+        let bad = src.replace("uslp_frame = { length = 1024", "uslp_frame = { length = 1024 }\ntc_frame = { length = 64 }\nuslp_frame = { length = 1024");
+        let _ = bad; // (mutual exclusion covered by the tc test)
+                     // A bad fecf string is a named error, not a silent default.
+        let bad = src.replace("fecf = \"crc32\"", "fecf = \"md5\"");
+        let e = from_str(&bad).unwrap_err();
+        assert!(e.to_string().contains("crc16"), "{e}");
+        // USLP's 16-bit SCID: 0xBEEF parses here but overflows the 10-bit
+        // TM/TC field — swapping the key must fail on the SCID bound too.
+        let bad = src.replace("uslp_frame", "tm_frame").replace(
+            "insert_zone = 4, vc_count_octets = 5, map_id = 3, uplink = true, fecf = \"crc32\", truncated_length = 16, ",
+            "ocf = false, fecf = true, ",
+        );
+        let e = from_str(&bad).unwrap_err();
+        assert!(
+            e.to_string().contains("spacecraft_id") || e.to_string().contains("1023"),
             "{e}"
         );
     }

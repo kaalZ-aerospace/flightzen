@@ -54,6 +54,18 @@ pub fn book(d: &Dictionary) -> String {
                 // TC frames self-delimit — the configured length is a max.
                 ("TC frame (max)", t.length, o)
             }
+            FrameConfig::Uslp(u) => {
+                let mut o = Vec::new();
+                if u.insert_zone > 0 {
+                    o.push(format!("insert zone {}B", u.insert_zone));
+                }
+                o.push(if u.uplink {
+                    "uplink".into()
+                } else {
+                    "downlink".into()
+                });
+                ("USLP frame (max)", u.length, o)
+            }
         };
         if f.asm() {
             opts.push("ASM".into());
@@ -62,6 +74,7 @@ pub fn book(d: &Dictionary) -> String {
             FrameConfig::Tm(t) => (t.ocf, t.fecf),
             FrameConfig::Aos(a) => (a.ocf, a.fecf),
             FrameConfig::Tc(t) => (false, t.fecf),
+            FrameConfig::Uslp(u) => (false, u.fecf != crate::model::UslpFecf::None),
         };
         if ocf {
             opts.push("OCF".into());

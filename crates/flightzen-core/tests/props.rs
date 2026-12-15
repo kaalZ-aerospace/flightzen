@@ -203,6 +203,14 @@ proptest! {
                     let _ = flightzen_core::tc::TcFrame::parse(&bytes, &tcfg);
                     let _ = Decoder::new(d).decode_frames(&bytes, &FrameConfig::Tc(tcfg));
                 }
+                for (vc_count_octets, uf) in [(0u8, flightzen_core::model::UslpFecf::None), (4, flightzen_core::model::UslpFecf::Crc16), (7, flightzen_core::model::UslpFecf::Crc32)] {
+                    let ucfg = flightzen_core::model::UslpFrameConfig {
+                        length: len.max(9), insert_zone: 0, vc_count_octets, map_id: 0,
+                        uplink: false, fecf: uf, truncated_length: Some(8), asm,
+                    };
+                    let _ = flightzen_core::uslp::UslpFrame::parse(&bytes, &ucfg);
+                    let _ = Decoder::new(d).decode_frames(&bytes, &FrameConfig::Uslp(ucfg));
+                }
             }
         }
     }

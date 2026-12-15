@@ -119,7 +119,7 @@ impl<'a> TcFrame<'a> {
             };
         VcFrameView {
             vcid: self.header.vcid,
-            vc_frame_count: self.header.vc_frame_seq as u32,
+            vc_frame_count: Some(self.header.vc_frame_seq as u64),
             count_wrap: 256,
             first_header_pointer,
             idle: self.is_idle(),

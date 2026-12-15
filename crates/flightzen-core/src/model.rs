@@ -269,6 +269,62 @@ pub struct TcFrameConfig {
     pub seg_hdr: bool,
 }
 
+/// Frame check sequence on a USLP link (CCSDS 732.1-B): no trailer,
+/// CRC-16-CCITT (2 octets), or the Proximity-1 CRC-32 (4 octets,
+/// polynomial 0xA00805).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UslpFecf {
+    None,
+    Crc16,
+    Crc32,
+}
+
+impl UslpFecf {
+    /// Trailer length in octets.
+    pub fn len(&self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Crc16 => 2,
+            Self::Crc32 => 4,
+        }
+    }
+
+    /// True when no frame check sequence is appended.
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::None)
+    }
+}
+
+/// USLP unified space data link frame layout (CCSDS 732.1-B). The
+/// primary header is variable (4–14 octets): the truncated-frame flag
+/// selects a 4-octet form with no length field, so `truncated_length`
+/// must be configured when a link uses them. `length` is otherwise the
+/// mission-phase *maximum* bounding the 16-bit length field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UslpFrameConfig {
+    /// Maximum frame length in octets (9..=65535).
+    pub length: u16,
+    /// Insert zone octets between the VC frame count and the data zone
+    /// header.
+    pub insert_zone: u16,
+    /// VC frame count width `sim --frames` writes (0–7 octets; decode
+    /// reads whatever each frame declares).
+    pub vc_count_octets: u8,
+    /// MAP ID `sim --frames` writes (decode reads it per frame).
+    pub map_id: u8,
+    /// Link direction: uplink carries telecommand and marks the SCID
+    /// the destination (source-or-destination flag 1); downlink carries
+    /// telemetry (0).
+    pub uplink: bool,
+    /// Frame check sequence.
+    pub fecf: UslpFecf,
+    /// Fixed length of truncated transfer frames on this link — their
+    /// header carries no length field.
+    pub truncated_length: Option<u16>,
+    /// Each frame is preceded by the 0x1ACFFC1D attached sync marker.
+    pub asm: bool,
+}
+
 /// Which space data link protocol frames the stream. A mission has one
 /// physical channel layout, so the dictionary keeps a single slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -280,17 +336,20 @@ pub enum FrameConfig {
     Aos(AosFrameConfig),
     /// CCSDS 232.0-B TC telecommand frames (`[mission] tc_frame = {...}`).
     Tc(TcFrameConfig),
+    /// CCSDS 732.1-B USLP frames (`[mission] uslp_frame = {...}`).
+    Uslp(UslpFrameConfig),
 }
 
 impl FrameConfig {
     /// Frame length bound in octets, excluding the attached sync marker.
-    /// For TC this is the configured maximum — each frame declares its
-    /// own length in the header.
+    /// For TC/USLP this is the configured maximum — each frame declares
+    /// its own length in the header.
     pub fn length(&self) -> u16 {
         match self {
             Self::Tm(c) => c.length,
             Self::Aos(c) => c.length,
             Self::Tc(c) => c.length,
+            Self::Uslp(c) => c.length,
         }
     }
 
@@ -300,16 +359,18 @@ impl FrameConfig {
             Self::Tm(c) => c.asm,
             Self::Aos(c) => c.asm,
             Self::Tc(c) => c.asm,
+            Self::Uslp(c) => c.asm,
         }
     }
 
-    /// `tm_frame` / `aos_frame` / `tc_frame` — the dictionary key that
-    /// declares it.
+    /// `tm_frame` / `aos_frame` / `tc_frame` / `uslp_frame` — the
+    /// dictionary key that declares it.
     pub fn dict_key(&self) -> &'static str {
         match self {
             Self::Tm(_) => "tm_frame",
             Self::Aos(_) => "aos_frame",
             Self::Tc(_) => "tc_frame",
+            Self::Uslp(_) => "uslp_frame",
         }
     }
 }

@@ -28,6 +28,7 @@ use crate::crc::crc16_ccitt;
 use crate::model::{
     AosFrameConfig, Argument, Calibration, CmpOp, Command, Cond, DataType, Dictionary, EnumEntry,
     Field, FrameConfig, LenSource, Packet, Scalar, SecondaryHeader, TcFrameConfig, TmFrameConfig,
+    UslpFrameConfig,
 };
 use crate::spp::PrimaryHeader;
 use crate::time;
@@ -668,6 +669,7 @@ pub fn frames(cfg: &FrameConfig, spacecraft_id: u16, vcid: u8, packets: &[Vec<u8
         FrameConfig::Tm(c) => tm_frames(c, spacecraft_id, vcid, packets),
         FrameConfig::Aos(c) => aos_frames(c, spacecraft_id, vcid, packets),
         FrameConfig::Tc(c) => tc_frames(c, spacecraft_id, vcid, packets),
+        FrameConfig::Uslp(c) => uslp_frames(c, spacecraft_id, vcid, packets),
     }
 }
 
@@ -835,6 +837,46 @@ fn tc_frames(cfg: &TcFrameConfig, spacecraft_id: u16, vcid: u8, packets: &[Vec<u
             }
             i += 1;
         }
+    }
+    out
+}
+
+/// Packs packets into USLP frames: fixed `cfg.length` frames whose
+/// TFDF uses construction rule 000 (first header pointer) — legal on
+/// both links and giving the shared extractor its usual spanning
+/// semantics — on `cfg.map_id`'s MAP. The `uplink` flag sets the
+/// source/destination bit; `vc_count_octets` sizes the counter.
+fn uslp_frames(
+    cfg: &UslpFrameConfig,
+    spacecraft_id: u16,
+    vcid: u8,
+    packets: &[Vec<u8>],
+) -> Vec<u8> {
+    let zone = (cfg.length as usize).saturating_sub(crate::uslp::overhead(cfg));
+    if zone == 0 {
+        return Vec::new();
+    }
+    let (stream, starts) = packet_stream(zone, packets);
+    let mut out = Vec::new();
+    let mut at = 0;
+    for (mc, chunk) in stream.chunks(zone).enumerate() {
+        let fhp = first_pointer(&starts, at, chunk.len());
+        let fhp = (fhp != FHP_NO_PACKET_START).then_some(fhp);
+        let h = crate::uslp::UslpHeader {
+            spacecraft_id,
+            source_or_dest: cfg.uplink,
+            vcid,
+            map_id: cfg.map_id,
+            truncated: false,
+            bypass: false,
+            control_command: false,
+            ocf_flag: false,
+            vc_count_len: cfg.vc_count_octets,
+            vc_frame_count: Some(mc as u64),
+            length: 0,
+        };
+        out.extend_from_slice(&crate::uslp::encode_frame(cfg, &h, 0, fhp, chunk));
+        at += chunk.len();
     }
     out
 }
@@ -1098,5 +1140,86 @@ subservice = 1
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn uslp_frames_carry_every_packet() {
+        let d = dict::from_str(DICT).unwrap();
+        let mut sim = Sim::with_seed(&d, 5);
+        let packets: Vec<Vec<u8>> = (0..6).map(|_| sim.packet(&d.packets[0]).unwrap()).collect();
+        let cfg = FrameConfig::Uslp(UslpFrameConfig {
+            length: 32,
+            insert_zone: 2,
+            vc_count_octets: 3,
+            map_id: 5,
+            uplink: false,
+            fecf: crate::model::UslpFecf::Crc32,
+            truncated_length: None,
+            asm: true,
+        });
+        let stream = frames(&cfg, 0xBEEF, 9, &packets);
+        assert!(stream.starts_with(&tm::ASM));
+        // First word after the ASM: TFVN 12, SCID 0xBEEF, S/D 0
+        // (downlink), VCID 9, MAP 5, EOFPH 0.
+        let w = u32::from_be_bytes([stream[4], stream[5], stream[6], stream[7]]);
+        assert_eq!(w >> 28, 12);
+        assert_eq!((w >> 12) & 0xFFFF, 0xBEEF);
+        assert_eq!((w >> 11) & 1, 0);
+        assert_eq!((w >> 5) & 0x3F, 9);
+        assert_eq!((w >> 1) & 0xF, 5);
+        assert_eq!(w & 1, 0);
+        let mut dec = Decoder::new(&d);
+        let events = dec.decode_frames(&stream, &cfg);
+        let packets_decoded: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, crate::decode::Event::Packet(_)))
+            .collect();
+        assert_eq!(packets_decoded.len(), 6);
+        for e in &packets_decoded {
+            let crate::decode::Event::Packet(p) = e else {
+                unreachable!()
+            };
+            assert!(p.anomalies.is_empty(), "{:?}", p.anomalies);
+        }
+    }
+
+    #[test]
+    fn uslp_frames_span_a_packet_across_zones() {
+        let d = dict::from_str(DICT).unwrap();
+        // Zone = 32 - overhead(4+2+1+1count+0ins+1sig+2fhp+0fecf = 11) = 21;
+        // a 28-octet packet (6 header + 22 data) must span two frames.
+        let big = {
+            let h = crate::spp::PrimaryHeader {
+                version: 0,
+                is_telecommand: false,
+                has_secondary_header: false,
+                apid: 0x10,
+                seq_flags: 3,
+                seq_count: 0,
+                data_length_field: 21,
+            };
+            let mut v = h.encode().to_vec();
+            v.extend([0x5A; 22]);
+            v
+        };
+        let cfg = FrameConfig::Uslp(UslpFrameConfig {
+            length: 32,
+            insert_zone: 0,
+            vc_count_octets: 1,
+            map_id: 0,
+            uplink: false,
+            fecf: crate::model::UslpFecf::None,
+            truncated_length: None,
+            asm: false,
+        });
+        let stream = frames(&cfg, 7, 0, core::slice::from_ref(&big));
+        assert_eq!(stream.len(), 64); // two fixed-length frames
+        let mut dec = Decoder::new(&d);
+        let events = dec.decode_frames(&stream, &cfg);
+        let packets_decoded: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, crate::decode::Event::Packet(_)))
+            .collect();
+        assert_eq!(packets_decoded.len(), 1);
     }
 }

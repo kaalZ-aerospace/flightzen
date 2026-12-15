@@ -103,7 +103,7 @@ impl<'a> TmFrame<'a> {
         };
         VcFrameView {
             vcid: self.header.vcid,
-            vc_frame_count: self.header.vc_frame_count as u32,
+            vc_frame_count: Some(self.header.vc_frame_count as u64),
             count_wrap: 256,
             first_header_pointer,
             idle,
@@ -225,8 +225,8 @@ pub enum VcEvent {
     /// The VC frame count jumped; partial data was dropped.
     FrameGap {
         vcid: u8,
-        expected: u32,
-        received: u32,
+        expected: u64,
+        received: u64,
     },
     /// Octets dropped while resynchronising on the first header pointer.
     Discarded { vcid: u8, octets: usize },
@@ -237,10 +237,12 @@ pub enum VcEvent {
 #[derive(Debug, Clone, Copy)]
 pub struct VcFrameView<'a> {
     pub vcid: u8,
-    /// Virtual channel frame count, protocol width (u8 TM, u24 AOS).
-    pub vc_frame_count: u32,
+    /// Virtual channel frame count, protocol width (u8 TM/TC, u24 AOS,
+    /// up-to-56-bit USLP). `None` for frames that carry none — USLP
+    /// truncated frames and zero-length counters.
+    pub vc_frame_count: Option<u64>,
     /// Modulus of the frame count — the value after the maximum.
-    pub count_wrap: u32,
+    pub count_wrap: u64,
     /// Offset into `data` where the next packet starts; `None` when no
     /// packet header begins in this frame — or, for TC (which has no
     /// pointer), when the segment header's sequence flags mark a
@@ -256,8 +258,8 @@ pub struct VcFrameView<'a> {
 #[derive(Debug, Clone, Default)]
 struct VcState {
     buf: Vec<u8>,
-    last_count: Option<u32>,
-    count_wrap: u32,
+    last_count: Option<u64>,
+    count_wrap: u64,
     synced: bool,
 }
 
@@ -282,30 +284,31 @@ impl PacketExtractor {
         let vcid = frame.vcid;
         let st = self.vcs.entry(vcid).or_default();
         st.count_wrap = frame.count_wrap;
-        let count = frame.vc_frame_count;
-        if let Some(last) = st.last_count {
-            let expected = if last + 1 >= st.count_wrap {
-                0
-            } else {
-                last + 1
-            };
-            if expected != count {
-                out.push(VcEvent::FrameGap {
-                    vcid,
-                    expected,
-                    received: count,
-                });
-                if !st.buf.is_empty() {
-                    out.push(VcEvent::Discarded {
+        if let Some(count) = frame.vc_frame_count {
+            if let Some(last) = st.last_count {
+                let expected = if last + 1 >= st.count_wrap {
+                    0
+                } else {
+                    last + 1
+                };
+                if expected != count {
+                    out.push(VcEvent::FrameGap {
                         vcid,
-                        octets: st.buf.len(),
+                        expected,
+                        received: count,
                     });
+                    if !st.buf.is_empty() {
+                        out.push(VcEvent::Discarded {
+                            vcid,
+                            octets: st.buf.len(),
+                        });
+                    }
+                    st.buf.clear();
+                    st.synced = false;
                 }
-                st.buf.clear();
-                st.synced = false;
             }
+            st.last_count = Some(count);
         }
-        st.last_count = Some(count);
 
         let data = frame.data;
         if frame.idle {

@@ -489,6 +489,43 @@ pub fn dictionary() -> impl Strategy<Value = Dictionary> {
                 seg_hdr,
             }),
         ),
+        (
+            9u16..=4096,
+            0u16..=16,
+            0u8..=7,
+            0u8..=15,
+            any::<bool>(),
+            0u8..=2,
+            proptest::option::of(6u16..=64),
+            any::<bool>()
+        )
+            .prop_map(
+                |(
+                    length,
+                    insert_zone,
+                    vc_count_octets,
+                    map_id,
+                    uplink,
+                    fecf,
+                    truncated_length,
+                    asm,
+                )| {
+                    FrameConfig::Uslp(UslpFrameConfig {
+                        length,
+                        insert_zone,
+                        vc_count_octets,
+                        map_id,
+                        uplink,
+                        fecf: match fecf {
+                            0 => UslpFecf::None,
+                            1 => UslpFecf::Crc16,
+                            _ => UslpFecf::Crc32,
+                        },
+                        truncated_length,
+                        asm,
+                    })
+                },
+            ),
     ]);
     (
         name(),

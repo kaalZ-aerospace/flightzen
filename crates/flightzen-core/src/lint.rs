@@ -216,6 +216,13 @@ fn mission(cx: &mut Ctx<'_>) {
                     + t.fecf as usize * 2;
                 ("mission.tc_frame", t.length, overhead + 1)
             }
+            FrameConfig::Uslp(u) => {
+                // Header: 4 fixed + 2 length + 1 flags + count + insert +
+                // signaling (+2 FHP is not needed to carry one octet).
+                let overhead =
+                    7 + u.vc_count_octets as usize + u.insert_zone as usize + 1 + u.fecf.len();
+                ("mission.uslp_frame", u.length, overhead + 1)
+            }
         };
         if (length as usize) < min {
             cx.error(

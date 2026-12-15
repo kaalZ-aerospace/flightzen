@@ -107,7 +107,7 @@ impl<'a> AosFrame<'a> {
     pub fn view(&self) -> VcFrameView<'a> {
         VcFrameView {
             vcid: self.header.vcid,
-            vc_frame_count: self.header.vc_frame_count,
+            vc_frame_count: Some(self.header.vc_frame_count as u64),
             count_wrap: 1 << 24,
             first_header_pointer: self.first_header_pointer,
             idle: self.is_idle(),

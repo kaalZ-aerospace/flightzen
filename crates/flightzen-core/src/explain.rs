@@ -651,6 +651,7 @@ impl<'d> Ctx<'d> {
             FrameConfig::Tm(c) => self.tm_frames(bytes, c),
             FrameConfig::Aos(c) => self.aos_frames(bytes, c),
             FrameConfig::Tc(c) => self.tc_frames(bytes, c),
+            FrameConfig::Uslp(c) => self.uslp_frames(bytes, c),
         }
     }
 
@@ -1251,6 +1252,261 @@ impl<'d> Ctx<'d> {
             self.out.problems.push("no data".into());
         }
     }
+
+    fn uslp_frames(&mut self, bytes: &[u8], cfg: &crate::model::UslpFrameConfig) {
+        let mut ex = PacketExtractor::new();
+        let mut ev = Vec::new();
+        let mut pos = 0usize;
+        let mut index = 0usize;
+        let mut npk = 0usize;
+        while pos < bytes.len() {
+            let at = if cfg.asm {
+                match self.asm_at(bytes, pos, index) {
+                    Some(a) => a,
+                    None => break,
+                }
+            } else {
+                pos
+            };
+            let (frame, used) = match crate::uslp::UslpFrame::parse(&bytes[at..], cfg) {
+                Ok(f) => f,
+                Err(e) => {
+                    self.out
+                        .problems
+                        .push(format!("frame {index} @ octet {at}: {e}"));
+                    break;
+                }
+            };
+            let h = frame.header;
+            let scid_note = match self.dict.and_then(|d| d.mission.spacecraft_id) {
+                Some(id) if id == h.spacecraft_id => " (matches dictionary)".to_string(),
+                Some(id) => format!(" (dictionary says {id})"),
+                None => String::new(),
+            };
+            let mut rows = Vec::from([
+                row(0, 4, 12, "transfer frame version", "12 (USLP)".into()),
+                row(
+                    4,
+                    16,
+                    h.spacecraft_id as u64,
+                    "spacecraft id",
+                    format!("0x{:04X} = {}{scid_note}", h.spacecraft_id, h.spacecraft_id),
+                ),
+                row(
+                    20,
+                    1,
+                    h.source_or_dest as u64,
+                    "source/destination flag",
+                    (if h.source_or_dest {
+                        "SCID is the destination (uplink)"
+                    } else {
+                        "SCID is the source (downlink)"
+                    })
+                    .into(),
+                ),
+                row(
+                    21,
+                    6,
+                    h.vcid as u64,
+                    "virtual channel",
+                    if h.vcid == crate::uslp::IDLE_VCID {
+                        "63 — only idle data".into()
+                    } else {
+                        format!("{}", h.vcid)
+                    },
+                ),
+                row(27, 4, h.map_id as u64, "MAP id", format!("{}", h.map_id)),
+                row(
+                    31,
+                    1,
+                    h.truncated as u64,
+                    "end of primary header flag",
+                    (if h.truncated {
+                        "truncated frame — header ends here"
+                    } else {
+                        "primary header continues"
+                    })
+                    .into(),
+                ),
+            ]);
+            let mut off = 4u64;
+            if !h.truncated {
+                let b6 = bytes[at + 6];
+                rows.push(row(
+                    32,
+                    16,
+                    (h.length - 1) as u64,
+                    "frame length field",
+                    format!("{} octets (field carries length - 1)", h.length),
+                ));
+                rows.push(row(
+                    48,
+                    1,
+                    h.bypass as u64,
+                    "bypass flag",
+                    (if h.bypass {
+                        "expedited"
+                    } else {
+                        "sequence-controlled"
+                    })
+                    .into(),
+                ));
+                rows.push(row(
+                    49,
+                    1,
+                    h.control_command as u64,
+                    "control command flag",
+                    (if h.control_command {
+                        "COP directive — no packets"
+                    } else {
+                        "data frame"
+                    })
+                    .into(),
+                ));
+                rows.push(row(
+                    50,
+                    2,
+                    ((b6 >> 4) & 0x3) as u64,
+                    "spare",
+                    format!("{}", (b6 >> 4) & 0x3),
+                ));
+                rows.push(row(
+                    52,
+                    1,
+                    h.ocf_flag as u64,
+                    "OCF flag",
+                    (if h.ocf_flag { "OCF present" } else { "no OCF" }).into(),
+                ));
+                rows.push(row(
+                    53,
+                    3,
+                    h.vc_count_len as u64,
+                    "VC frame count length",
+                    format!("{} octets", h.vc_count_len),
+                ));
+                off += 3;
+                if let Some(n) = h.vc_frame_count {
+                    rows.push(row(
+                        off * 8,
+                        h.vc_count_len as u32 * 8,
+                        n,
+                        "virtual channel frame count",
+                        format!("{n}"),
+                    ));
+                }
+                off += h.vc_count_len as u64;
+            }
+            if !frame.insert_zone.is_empty() {
+                rows.push(Row {
+                    bit: off * 8,
+                    width: (frame.insert_zone.len() * 8) as u32,
+                    bits: bytes_hex(frame.insert_zone),
+                    name: "insert zone".into(),
+                    value: format!("{} octets", frame.insert_zone.len()),
+                    problem: None,
+                });
+                off += frame.insert_zone.len() as u64;
+            }
+            if !h.truncated || used > off as usize {
+                let rule_text = match frame.tfdz_rules {
+                    0 => "000 — packets via first header pointer".into(),
+                    7 => "111 — first packet at zone start".into(),
+                    r => format!("{r:03b} — not a packet rule"),
+                };
+                rows.push(row(
+                    off * 8,
+                    3,
+                    frame.tfdz_rules as u64,
+                    "TFDZ construction rule",
+                    rule_text,
+                ));
+                rows.push(row(
+                    off * 8 + 3,
+                    5,
+                    frame.protocol_id as u64,
+                    "protocol id",
+                    if frame.protocol_id == 0 {
+                        "0 — packet service".into()
+                    } else {
+                        format!("{}", frame.protocol_id)
+                    },
+                ));
+                off += 1;
+            }
+            if frame.tfdz_rules == 0 {
+                let raw =
+                    u16::from_be_bytes([bytes[at + off as usize], bytes[at + off as usize + 1]]);
+                let text = if frame.first_header_pointer.is_none() {
+                    "0xFFFF: no packet starts in this frame".into()
+                } else {
+                    format!("first packet starts at data-zone octet {raw}")
+                };
+                rows.push(row(off * 8, 16, raw as u64, "first header pointer", text));
+                off += 2;
+            }
+            rows.push(Row {
+                bit: off * 8,
+                width: (frame.data.len() * 8) as u32,
+                bits: bytes_hex(frame.data),
+                name: "transfer frame data zone".into(),
+                value: format!("{} octets", frame.data.len()),
+                problem: None,
+            });
+            let mut tbit = off * 8 + (frame.data.len() * 8) as u64;
+            if let Some(ocf) = frame.ocf {
+                rows.push(row(
+                    tbit,
+                    32,
+                    ocf as u64,
+                    "operational control field",
+                    format!("0x{ocf:08X}"),
+                ));
+                tbit += 32;
+            }
+            if let Some((computed, received)) = frame.fecf {
+                let ok = computed == received;
+                let width = if cfg.fecf == crate::model::UslpFecf::Crc32 {
+                    32
+                } else {
+                    16
+                };
+                rows.push(Row {
+                    bit: tbit,
+                    width,
+                    bits: format!("0x{received:0width$x}", width = width as usize / 4),
+                    name: if width == 32 {
+                        "frame error control (Proximity CRC-32)".into()
+                    } else {
+                        "frame error control (CRC-16)".into()
+                    },
+                    value: if ok {
+                        "matches".into()
+                    } else {
+                        format!("computed 0x{computed:0width$x}", width = width as usize / 4)
+                    },
+                    problem: (!ok).then(|| "CRC_FAIL".into()),
+                });
+            }
+            self.out.sections.push(Section {
+                title: format!("frame {index} — USLP transfer frame ({used} octets)"),
+                base_octet: Some(at),
+                rows,
+            });
+            self.extract(
+                &mut ex,
+                &mut ev,
+                &mut npk,
+                &frame.view(),
+                frame.crc_ok(),
+                index,
+            );
+            index += 1;
+            pos = at + used;
+        }
+        if index == 0 && self.out.problems.is_empty() {
+            self.out.problems.push("no data".into());
+        }
+    }
 }
 
 /// Explains `bytes` (already de-hexed). Pass a dictionary to name packets and
@@ -1263,7 +1519,7 @@ pub fn explain(bytes: &[u8], dict: Option<&Dictionary>, mode: Mode) -> Explanati
         (Mode::Frames, Some(cfg)) => Some(cfg),
         (Mode::Frames, None) => {
             cx.out.problems.push(
-                "frames need [mission].tm_frame, aos_frame or tc_frame in the dictionary".into(),
+                "frames need a [mission] frame key (tm_frame, aos_frame, tc_frame, uslp_frame) in the dictionary".into(),
             );
             return cx.out;
         }
