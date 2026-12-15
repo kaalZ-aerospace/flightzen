@@ -28,6 +28,33 @@ The `import` array must sit before the first table header (above `[mission]`); T
 
 Everything that reads a dictionary composes it: `lint`, `decode`, `sim`, `verify`, `book`, `explain`, `gen`, `diff` (which compares the *composed* dictionaries, so reorganizing files without changing members is not a diff). `fmt` is the exception — it reformats each file's own text and leaves `import` lines untouched. The WASM and Python bindings take dictionary *text* rather than paths, so they lint and decode single files without resolving imports.
 
+## `[signature]` (provenance)
+
+A dictionary can carry an Ed25519 signature over itself:
+
+```toml
+[signature]
+signer = "a2a76e6f…"   # Ed25519 public key, 64 hex chars
+value  = "44cbfb20…"   # signature, 128 hex chars
+```
+
+The signature covers the dictionary's **canonical form** — the text
+`flightzen fmt` emits, minus this table — so `fmt` runs and comment edits
+stay valid while any change to names, values, types or layout breaks it.
+Each *file* signs itself: `import` composition merges members, not
+signatures, so a fragment's signature speaks only for that fragment.
+
+```sh
+flightzen keygen mission.key      # write a 32-byte seed file (keep it secret)
+flightzen sign mission.flightzen --key mission.key   # embed [signature]
+flightzen sign mission.flightzen  # verify it
+```
+
+Every command that loads a dictionary verifies a `[signature]` it finds
+and refuses the file when it fails; `lint` reports the failure as FZ022.
+`flightzen sign` and `keygen` need no third-party tools — the Ed25519
+implementation ships in `flightzen-core` (`sig`).
+
 ## `[mission]`
 
 | Key | Type | Required | Meaning |
@@ -248,6 +275,7 @@ Run `flightzen rules` for the list. Codes are stable.
 | FZ019 | `if` source is not an earlier always-present integer member, the gated member is the `id`, or a conditional last member contradicts `length_bytes` |
 | FZ020 | `expr` on a non-integer type, an operand that is not an earlier integer member (or is `u64`), or a derived `id` member |
 | FZ021 | Unit outside the vocabulary, a `length` count with a physical unit, or a derived member whose declared unit or `+`/`-` operands disagree dimensionally |
+| FZ022 | `[signature]` does not verify — the dictionary was edited after signing |
 
 ## Versioning: `flightzen diff`
 

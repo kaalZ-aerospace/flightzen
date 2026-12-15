@@ -106,6 +106,24 @@ assets like any web page.
 **Boundary.** The CLI links `calamine` for XLSX import; building with
 `--no-default-features` removes it and the XLSX feature.
 
+## Dictionary signatures
+
+**Claim.** A `[signature]` table embeds an Ed25519 signature over the
+dictionary's canonical form; every dictionary-reading command refuses a
+signed file that fails verification, and `lint` reports it as FZ022.
+
+**Evidence.** `sig.rs` implements Ed25519 (RFC 8032) and SHA-512 in-crate
+— checked against the RFC's test vectors — and `sig::tests` cover the
+round-trip, tamper detection and `fmt`-survival. Signing covers the
+canonical semantics only: comments and whitespace are not signed.
+
+**Boundary.** This is integrity, not key distribution. The `signer` key
+self-describes the signature; trusting it means knowing the key out of
+band. Nothing here is a substitute for transport security, and the
+implementation is ours — review it like any hand-rolled cryptographic
+code. `keygen` needs `/dev/urandom` (Unix); other platforms can write
+any 32 random bytes as hex to the key file.
+
 ## Units
 
 **Today.** `unit` is a label on decode surfaces, but `lint` checks it

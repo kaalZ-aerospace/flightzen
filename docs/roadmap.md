@@ -71,8 +71,12 @@ Ordered by dependency; each item must keep the harness green.
   deliberate exclusions and the caller obligations; `tests/c_subset.rs`
   enforces it (banned-construct scan + strict compile on every corpus
   dictionary + a doc-drift test).
-- **Signed dictionaries**: provenance for dictionaries shipped to ground
-  systems.
+- ~~**Signed dictionaries**: provenance for dictionaries shipped to ground
+  systems.~~ *shipped* — `[signature]` embeds an Ed25519 signature over
+  the dictionary's canonical form (`fmt`-surviving); in-crate RFC
+  8032-verified Ed25519 + SHA-512, `flightzen keygen`/`sign` commands,
+  every dict-loading command refuses an invalid signature and `lint`
+  reports it as FZ022.
 
 ## Phase 3 — ecosystem
 

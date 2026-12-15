@@ -35,6 +35,7 @@ FlightZen treats your telemetry and telecommand definitions like source code. Ke
 | CI integration | GitHub Action, GitLab CI template and pre-commit hooks; `--format github` / `gitlab` annotate the exact dictionary line ([docs](docs/ci.md)) | ✅ |
 | `flightzen gen` | A C99 header, a Python module or an XTCE 1.2/1.3 document from the dictionary; generated decoders match `flightzen decode` bit for bit ([docs](docs/codegen.md)) | ✅ |
 | `flightzen book` | The data book: a Markdown ICD — mission block, calibrations, field/argument tables with bit offsets, units, limits and enum states; deterministic, commits cleanly | ✅ |
+| `flightzen sign` / `keygen` | Ed25519-sign a dictionary (canonical form — `fmt`-safe); every command refuses a signed file that fails verification ([docs](docs/dictionary-format.md#signature-provenance)) | ✅ |
 | `flightzen completions` | Print a completion script for bash, zsh, fish or powershell | ✅ |
 | VS Code extension | Syntax highlighting, lint diagnostics at the flagged line, `fmt` formatting and the data-book preview — the CLI is the language server ([editors/vscode](editors/vscode)) | ✅ |
 

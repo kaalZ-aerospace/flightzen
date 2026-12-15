@@ -61,6 +61,14 @@ flightzen \- spacecraft packet dictionaries as code
 .RI [ \-o " " OUT ]
 .br
 .B flightzen
+.BR keygen " " <KEYFILE>
+.br
+.B flightzen
+.BR sign " " <DICT>
+.RI [ \-\-key " " KEYFILE ]
+.RI [ \-o " " OUT ]
+.br
+.B flightzen
 .BR completions " " bash|zsh|fish|powershell
 .br
 .B flightzen
@@ -146,6 +154,25 @@ pipelines directly) or raw bytes with
 packs the telemetry into TM transfer frames per
 .IR [mission].tm_frame .
 .PP
+.B keygen
+writes a 32-byte Ed25519 seed file (keep it secret) and prints the
+public key. With
+.BR \-\-key ,
+.B sign
+embeds a
+.BR [signature]
+table in the dictionary — an Ed25519 signature over the file's canonical
+form, so
+.B fmt
+runs and comment edits stay valid while any semantic change breaks it.
+Without
+.BR \-\-key ,
+.B sign
+verifies the embedded signature. Every dictionary-reading command
+refuses a signed file that fails verification;
+.B lint
+reports it as FZ022.
+.PP
 .B \-\-format github
 prints GitHub Actions annotations;
 .B \-\-format gitlab
@@ -159,7 +186,8 @@ ok
 .B 1
 findings: lint errors, breaking or under-versioned diff, anomalies with
 \fB\-\-fail\-on\-anomaly\fR, fmt \-\-check differences, verify
-differences
+differences, an invalid signature under
+.B sign
 .TP
 .B 2
 usage or input error
