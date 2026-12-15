@@ -313,6 +313,85 @@ fn xtce_reads_back_to_the_same_dictionary() {
 }
 
 #[test]
+fn xtce13_emits_native_dynamic_sizes() {
+    let d = dict::from_str(
+        "[mission]\nname = \"x\"\nversion = \"1.0.0\"\n\n\
+         [[packet]]\nname = \"P\"\napid = 1\n\n\
+         \u{20} [[packet.field]]\n\u{20} name = \"n\"\n\u{20} offset_bits = 0\n\u{20} type = \"u8\"\n\n\
+         \u{20} [[packet.field]]\n\u{20} name = \"blob\"\n\u{20} offset_bits = 8\n\u{20} type = \"u8[16]\"\n\u{20} length = \"n\"\n\n\
+         [[packet]]\nname = \"Q\"\napid = 2\n\n\
+         \u{20} [[packet.field]]\n\u{20} name = \"k\"\n\u{20} offset_bits = 0\n\u{20} type = \"u8\"\n\n\
+         \u{20} [[packet.field]]\n\u{20} name = \"m\"\n\u{20} offset_bits = 8\n\u{20} type = \"u8\"\n\n\
+         \u{20} [[packet.field]]\n\u{20} name = \"mid\"\n\u{20} offset_bits = 16\n\u{20} type = \"u8[4]\"\n\u{20} length = \"m\"\n\n\
+         \u{20} [[packet.field]]\n\u{20} name = \"tail\"\n\u{20} offset_bits = 48\n\u{20} type = \"string[24]\"\n\u{20} length = \"k\"\n\n\
+         [[command]]\nname = \"C\"\napid = 3\n\n\
+         \u{20} [[command.arg]]\n\u{20} name = \"cnt\"\n\u{20} offset_bits = 0\n\u{20} type = \"u8\"\n\n\
+         \u{20} [[command.arg]]\n\u{20} name = \"blk\"\n\u{20} offset_bits = 8\n\u{20} type = \"u8[8]\"\n\u{20} length = \"cnt\"\n",
+    )
+    .unwrap();
+    let x = gen_xtce::generate_v13(&d);
+    assert!(x.contains("xmlns:xtce=\"http://www.omg.org/spec/XTCE/20250214\""));
+    // Member-sourced tail members state their bound natively: an array's
+    // EndingIndex is count - 1, a string's buffer is 8 * count bits.
+    assert!(x.contains("<xtce:ParameterInstanceRef parameterRef=\"n\" useCalibratedValue=\"false\"/><xtce:LinearAdjustment intercept=\"-1\"/>"), "{x}");
+    assert!(x.contains("<xtce:Variable maxSizeInBits=\"192\"><xtce:DynamicValue><xtce:ParameterInstanceRef parameterRef=\"k\" useCalibratedValue=\"false\"/><xtce:LinearAdjustment slope=\"8\"/></xtce:DynamicValue><xtce:TerminationChar>00</xtce:TerminationChar></xtce:Variable>"), "{x}");
+    assert!(
+        x.contains("<xtce:ArgumentInstanceRef argumentRef=\"cnt\" useCalibratedValue=\"false\"/>"),
+        "{x}"
+    );
+    // An interior member-sourced member keeps its fixed cap — XTCE's dynamic
+    // bound would misplace the following entry — and the cap rides as
+    // `FlightZen:cap` only where the native form can't carry it.
+    assert!(x.contains("name=\"mid_T\" numberOfDimensions=\"1\" arrayTypeRef=\"mid_E\"><xtce:DimensionList><xtce:Dimension><xtce:StartingIndex><xtce:FixedValue>0</xtce:FixedValue></xtce:StartingIndex><xtce:EndingIndex><xtce:FixedValue>3</xtce:FixedValue></xtce:EndingIndex>"), "{x}");
+    assert!(x.contains("<xtce:AncillaryData name=\"FlightZen:cap\">16</xtce:AncillaryData>"));
+    assert!(!x.contains("FlightZen:cap\">4"));
+
+    // 1.2 output stays byte-stable: attribute form, fixed caps, no dynamics.
+    let x12 = gen_xtce::generate(&d);
+    assert!(x12.contains("xmlns:xtce=\"http://www.omg.org/spec/XTCE/20180204\""));
+    assert!(x12.contains("terminationChar=\"00\""));
+    assert!(!x12.contains("<xtce:DynamicValue>"));
+    assert!(!x12.contains("<xtce:Variable "));
+
+    // Both versions reimport to the same dictionary, `length` included.
+    let member = |n: &str| Some(flightzen_core::LenSource::Member(n.to_string()));
+    for text in [&x, &x12] {
+        let back = xtce::import(text, xtce::XtceOptions::default()).unwrap();
+        let b = &back.dictionary;
+        assert_eq!(lint::error_count(&lint::lint(b)), 0, "{:?}", back.notes);
+        let blob = &b.packets[0].fields[1];
+        assert_eq!(
+            (blob.ty, blob.length.as_ref()),
+            (
+                DataType::Array(flightzen_core::Scalar::Uint(8), 16),
+                member("n").as_ref()
+            ),
+        );
+        let mid = &b.packets[1].fields[2];
+        assert_eq!(
+            (mid.ty, mid.length.as_ref()),
+            (
+                DataType::Array(flightzen_core::Scalar::Uint(8), 4),
+                member("m").as_ref()
+            ),
+        );
+        let tail = &b.packets[1].fields[3];
+        assert_eq!(
+            (tail.ty, tail.length.as_ref()),
+            (DataType::Text(24), member("k").as_ref()),
+        );
+        let blk = &b.commands[0].args[1];
+        assert_eq!(
+            (blk.ty, blk.length.as_ref()),
+            (
+                DataType::Array(flightzen_core::Scalar::Uint(8), 8),
+                member("cnt").as_ref()
+            ),
+        );
+    }
+}
+
+#[test]
 fn generators_handle_odd_names_and_empty_dictionaries() {
     let empty = dict::from_str("[mission]\nname = \"x\"\nversion = \"0.1.0\"\n").unwrap();
     for out in [

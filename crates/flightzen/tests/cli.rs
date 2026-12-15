@@ -650,6 +650,10 @@ fn gen_targets() {
     assert!(py.contains("class EpsHk:"));
     let x = stdout(&fz(&["gen", DICT, "--target=xtce"]));
     assert!(x.contains("<xtce:SpaceSystem"));
+    assert!(x.contains("XTCE/20180204"));
+    let x13 = stdout(&fz(&["gen", DICT, "--target=xtce13"]));
+    assert!(x13.contains("<xtce:SpaceSystem"));
+    assert!(x13.contains("XTCE/20250214"));
     let dir = std::env::temp_dir().join(format!("fz-gen-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let out = dir.join("kz.h");

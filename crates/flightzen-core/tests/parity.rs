@@ -488,25 +488,29 @@ fn run_case(name: &str, case: &Case) {
         eprintln!("{name}: skipped Python surface, no `python3` on PATH");
     }
 
-    // The XTCE export re-imported against the full golden.
-    let text = gen_xtce::generate(&d);
-    let back = xtce::import(
-        &text,
-        xtce::XtceOptions {
-            time_code: d.mission.time_code.clone(),
-            endianness: Some(d.mission.endianness),
-            ..xtce::XtceOptions::default()
-        },
-    )
-    .unwrap_or_else(|e| panic!("{name}: reimport: {e}"));
-    let mut dec2 = Decoder::new(&back.dictionary);
-    let events2 = dec2.decode_packets(&bytes);
-    let fresh2 = events_jsonl(&events2, &back.dictionary, false);
-    let diffs = verify::compare(case.golden, &fresh2).unwrap();
-    assert!(
-        diffs.is_empty(),
-        "{name}: XTCE reimport vs golden\n{diffs:?}\n{fresh2}"
-    );
+    // The XTCE export re-imported against the full golden — 1.2 and 1.3.
+    for (ver, text) in [
+        ("1.2", gen_xtce::generate(&d)),
+        ("1.3", gen_xtce::generate_v13(&d)),
+    ] {
+        let back = xtce::import(
+            &text,
+            xtce::XtceOptions {
+                time_code: d.mission.time_code.clone(),
+                endianness: Some(d.mission.endianness),
+                ..xtce::XtceOptions::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("{name}: XTCE {ver} reimport: {e}"));
+        let mut dec2 = Decoder::new(&back.dictionary);
+        let events2 = dec2.decode_packets(&bytes);
+        let fresh2 = events_jsonl(&events2, &back.dictionary, false);
+        let diffs = verify::compare(case.golden, &fresh2).unwrap();
+        assert!(
+            diffs.is_empty(),
+            "{name}: XTCE {ver} reimport vs golden\n{diffs:?}\n{fresh2}"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -776,40 +776,44 @@ proptest! {
             p.crc = false;
         }
 
-        let text = gen_xtce::generate(&x);
-        let back = xtce::import(
-            &text,
-            xtce::XtceOptions {
-                time_code: x.mission.time_code.clone(),
-                endianness: Some(x.mission.endianness),
-                ..xtce::XtceOptions::default()
-            },
-        )
-        .map_err(|e| TestCaseError::fail(format!("reimport: {e}\n{text}")))?;
+        // XTCE 1.2 and 1.3 exports both round-trip: the 1.3 document states
+        // member-sourced tail sizes natively, the 1.2 one leans on ancillary
+        // data — the same dictionary must come back from either.
+        for text in [gen_xtce::generate(&x), gen_xtce::generate_v13(&x)] {
+            let back = xtce::import(
+                &text,
+                xtce::XtceOptions {
+                    time_code: x.mission.time_code.clone(),
+                    endianness: Some(x.mission.endianness),
+                    ..xtce::XtceOptions::default()
+                },
+            )
+            .map_err(|e| TestCaseError::fail(format!("reimport: {e}\n{text}")))?;
 
-        // No breaking change except under `mission`, which carries the
-        // link-layer metadata XTCE cannot express.
-        let rep = diff::diff(&x, &back.dictionary);
-        for c in rep.changes.iter().filter(|c| c.class == Class::Breaking) {
-            prop_assert_eq!(c.path.as_str(), "mission", "breaking drift: {}\n{}", c, text);
-        }
-
-        // Same bytes decode the same values through the re-imported dictionary.
-        for (i, pk) in x.packets.iter().enumerate() {
-            if back.dictionary.packets.iter().all(|q| q.name != pk.name) {
-                return Err(TestCaseError::fail(format!("{} lost on export\n{text}", pk.name)));
+            // No breaking change except under `mission`, which carries the
+            // link-layer metadata XTCE cannot express.
+            let rep = diff::diff(&x, &back.dictionary);
+            for c in rep.changes.iter().filter(|c| c.class == Class::Breaking) {
+                prop_assert_eq!(c.path.as_str(), "mission", "breaking drift: {}\n{}", c, text);
             }
-            let (wire, raws) = wire_packet(&x, pk, 0xD00D + i as u64);
-            let (sp, rest) = SpacePacket::parse(&wire).unwrap();
-            prop_assert!(rest.is_empty());
-            let a = Decoder::new(&x).decode_packet(&sp, 0);
-            let b = Decoder::new(&back.dictionary).decode_packet(&sp, 0);
-            prop_assert_eq!(b.definition.map(|x| x.name().to_string()), Some(pk.name.clone()));
-            prop_assert_eq!(a.values.len(), b.values.len(), "{}", pk.name);
-            for ((v, w), (fname, ty, r)) in a.values.iter().zip(&b.values).zip(&raws) {
-                assert_raw_eq(v.raw.clone(), w.raw.clone(), *ty, &format!("{}.{fname}", pk.name))?;
-                assert_eng_eq(v.eng, w.eng, &format!("{}.{fname}", pk.name))?;
-                assert_raw_eq(v.raw.clone(), r.clone(), *ty, &format!("{}.{fname}", pk.name))?;
+
+            // Same bytes decode the same values through the re-imported dictionary.
+            for (i, pk) in x.packets.iter().enumerate() {
+                if back.dictionary.packets.iter().all(|q| q.name != pk.name) {
+                    return Err(TestCaseError::fail(format!("{} lost on export\n{text}", pk.name)));
+                }
+                let (wire, raws) = wire_packet(&x, pk, 0xD00D + i as u64);
+                let (sp, rest) = SpacePacket::parse(&wire).unwrap();
+                prop_assert!(rest.is_empty());
+                let a = Decoder::new(&x).decode_packet(&sp, 0);
+                let b = Decoder::new(&back.dictionary).decode_packet(&sp, 0);
+                prop_assert_eq!(b.definition.map(|x| x.name().to_string()), Some(pk.name.clone()));
+                prop_assert_eq!(a.values.len(), b.values.len(), "{}", pk.name);
+                for ((v, w), (fname, ty, r)) in a.values.iter().zip(&b.values).zip(&raws) {
+                    assert_raw_eq(v.raw.clone(), w.raw.clone(), *ty, &format!("{}.{fname}", pk.name))?;
+                    assert_eng_eq(v.eng, w.eng, &format!("{}.{fname}", pk.name))?;
+                    assert_raw_eq(v.raw.clone(), r.clone(), *ty, &format!("{}.{fname}", pk.name))?;
+                }
             }
         }
     }
