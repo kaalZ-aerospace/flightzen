@@ -95,9 +95,18 @@ const CASES: &[(&str, Case)] = &[
 
 /// One decoded event as the generated-code drivers see it.
 /// `(member name, type, length source, maybe-absent, calibrated,
-/// enumerated)` in dictionary order — "maybe-absent" covers both `if` and
-/// `expr` members, which generated code exposes behind a presence gate.
-type MemberRow<'d> = (&'d str, DataType, Option<&'d LenSource>, bool, bool, bool);
+/// enumerated, unit-declared)` in dictionary order — "maybe-absent"
+/// covers both `if` and `expr` members, which generated code exposes
+/// behind a presence gate.
+type MemberRow<'d> = (
+    &'d str,
+    DataType,
+    Option<&'d LenSource>,
+    bool,
+    bool,
+    bool,
+    bool,
+);
 
 struct Route<'d> {
     name: &'d str,
@@ -138,6 +147,7 @@ fn routed<'d>(d: &'d Dictionary, bytes: &[u8]) -> Vec<Route<'d>> {
                             f.if_.is_some() || f.expr.is_some(),
                             f.calibration.is_some(),
                             !f.enumeration.is_empty(),
+                            f.unit.is_some(),
                         )
                     })
                     .collect(),
@@ -155,6 +165,7 @@ fn routed<'d>(d: &'d Dictionary, bytes: &[u8]) -> Vec<Route<'d>> {
                             a.if_.is_some(),
                             a.calibration.is_some(),
                             !a.enumeration.is_empty(),
+                            a.unit.is_some(),
                         )
                     })
                     .collect(),
@@ -275,12 +286,14 @@ fn c_driver(prefix: &str, routes: &[Route<'_>]) -> String {
             bytes.join(","),
             r.name
         );
-        for (f, t, len, cond, cal, en) in r.items.iter() {
+        for (f, t, len, cond, cal, en, un) in r.items.iter() {
             // A conditional member's keys exist only when its `_present`
             // flag says the member was on the wire.
             let mut body = String::new();
             // Element access + eng call, parameterised on the index expr so
             // a variable member's runtime count can drive a C loop.
+            // `un` members get a typed `*_eng()` returning `{p}_<unit>`
+            // — `.v` unwraps the engineering value.
             let elem_io = |i: &str| -> Option<(String, String)> {
                 let DataType::Array(elem, _) = t else {
                     return None;
@@ -290,8 +303,9 @@ fn c_driver(prefix: &str, routes: &[Route<'_>]) -> String {
                     DataType::Int(_) => format!("num_i((int64_t)v.{f}[{i}])"),
                     _ => format!("jnum((double)v.{f}[{i}])"),
                 };
-                let eng = if *cal {
-                    format!("jnum({ty}_{f}_eng(&v, {i}))")
+                let eng = if *cal || (*un && !*en) {
+                    let dot = if *un { ".v" } else { "" };
+                    format!("jnum({ty}_{f}_eng(&v, {i}){dot})")
                 } else if *en {
                     "printf(\"null\")".into()
                 } else {
@@ -338,8 +352,9 @@ fn c_driver(prefix: &str, routes: &[Route<'_>]) -> String {
                                 DataType::Int(_) => format!("num_i((int64_t)v.{f})"),
                                 _ => format!("jnum((double)v.{f})"),
                             };
-                            let eng = if *cal {
-                                format!("jnum({ty}_{f}_eng(&v))")
+                            let eng = if *cal || (*un && !*en) {
+                                let dot = if *un { ".v" } else { "" };
+                                format!("jnum({ty}_{f}_eng(&v){dot})")
                             } else if *en {
                                 "printf(\"null\")".into()
                             } else {
@@ -394,7 +409,7 @@ fn python_driver(module: &str, routes: &[Route<'_>]) -> String {
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>(),
         );
-        for (f, t, len, cond, _, _) in r.items.iter() {
+        for (f, t, len, cond, _, _, _) in r.items.iter() {
             // One `f[i]` key per element — a variable member's decoded list
             // already holds exactly the runtime count. A conditional member
             // is None when absent, so its keys stay out entirely.

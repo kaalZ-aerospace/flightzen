@@ -123,8 +123,12 @@ fn c_header_decodes_like_the_rust_decoder() {
                 DataType::Int(_) => format!("printf(\" %\" PRId64, (int64_t)v.{});", f.name),
                 _ => format!("printf(\" %\" PRIu64, (uint64_t)v.{});", f.name),
             };
-            let e = if f.calibration.is_some() {
-                format!("eng({ty}_{}_eng(&v));", f.name)
+            // `_eng` exists for calibrated members and unit-declared
+            // uncalibrated ones; a declared unit makes the return a
+            // `{p}_<unit>` struct — `.v` unwraps the engineering value.
+            let e = if f.calibration.is_some() || (f.unit.is_some() && f.enumeration.is_empty()) {
+                let dot = if f.unit.is_some() { ".v" } else { "" };
+                format!("eng({ty}_{}_eng(&v){dot});", f.name)
             } else if !f.enumeration.is_empty() {
                 "noeng();".into()
             } else {
@@ -569,4 +573,89 @@ fn generators_handle_odd_names_and_empty_dictionaries() {
         assert!(!body.contains("--"), "XML comment not escaped: {body}");
     }
     xtce::import(&x, xtce::XtceOptions::default()).unwrap();
+}
+
+/// `unit` becomes a distinct type on the engineering surface of generated
+/// code — a C struct per unit, a `float` subclass per unit in Python —
+/// keyed on the literal unit string so `mV` and `V` can't be mixed up.
+#[test]
+fn units_are_types_in_generated_code() {
+    let d = dict::from_str(
+        "[mission]\nname = \"sat\"\nversion = \"1.0.0\"\n\n\
+         [[packet]]\nname = \"house\"\napid = 5\n\n\
+         [[packet.field]]\nname = \"volts\"\noffset_bits = 0\ntype = \"u16\"\n\
+         calibration = { kind = \"poly\", coeffs = [0.0, 0.001] }\nunit = \"mV\"\n\n\
+         [[packet.field]]\nname = \"rate\"\noffset_bits = 16\ntype = \"u16\"\nunit = \"Hz\"\n\n\
+         [[packet.field]]\nname = \"mode\"\noffset_bits = 32\ntype = \"u8\"\nunit = \"enum\"\n\
+         enum = { 0 = \"SAFE\", 1 = \"NOMINAL\" }\n\n\
+         [[packet.field]]\nname = \"grid\"\noffset_bits = 40\ntype = \"u8[4]\"\nunit = \"degC\"\n\n\
+         [[command]]\nname = \"set_rate\"\napid = 6\nsecondary_header = \"none\"\n\n\
+         [[command.arg]]\nname = \"rate\"\noffset_bits = 0\ntype = \"u16\"\nunit = \"Hz\"\n",
+    )
+    .unwrap();
+    assert_eq!(lint::error_count(&lint::lint(&d)), 0);
+
+    let h = c::generate(&d);
+    for (ty, def) in [
+        ("sat_mV", "SAT_MV_UNIT \"mV\""),
+        ("sat_Hz", "SAT_HZ_UNIT \"Hz\""),
+        ("sat_degC", "SAT_DEGC_UNIT \"degC\""),
+    ] {
+        assert!(
+            h.contains(&format!("typedef struct {{ double v; }} {ty};")),
+            "{ty}"
+        );
+        assert!(h.contains(&format!("#define {def}")), "{def}");
+    }
+    assert!(!h.contains("sat_enum;"), "unit `enum` has no eng value");
+    // Calibrated and uncalibrated members both get typed `_eng` accessors;
+    // the enum member (uncalibrated — its value is a label) gets none.
+    assert!(h.contains("sat_mV sat_house_volts_eng(const sat_house_t *v)"));
+    assert!(h.contains("sat_Hz sat_house_rate_eng(const sat_house_t *v)"));
+    assert!(h.contains("sat_degC sat_house_grid_eng(const sat_house_t *v, size_t i)"));
+    assert!(
+        !h.contains("mode_eng"),
+        "uncalibrated enum member has no eng"
+    );
+    assert!(h.contains("sat_Hz sat_set_rate_rate_eng(const sat_set_rate_t *v)"));
+
+    let py = python::generate(&d);
+    for cls in ["class mV(float):", "class Hz(float):", "class degC(float):"] {
+        assert!(py.contains(cls), "{cls}");
+    }
+    assert!(
+        py.contains("\"volts\": mV((lambda raw: _poly((0.0, 0.001,), raw))(float(self.volts)))")
+    );
+    assert!(py.contains("\"rate\": Hz(float(self.rate))"));
+    assert!(py.contains("\"mode\": None"));
+    assert!(py.contains("\"grid\": [degC(float(_x)) for _x in self.grid]"));
+    if have("python3", "--version") {
+        // The classes are distinct float subtypes; json prints the value.
+        let dir = scratch("units-py");
+        std::fs::write(dir.join("u.py"), &py).unwrap();
+        let out = Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                "import sys, json; sys.path.insert(0, sys.argv[1]); import u\n\
+                 p = u.House.decode(bytes(9))\n\
+                 e = p.eng()\n\
+                 assert type(e['rate']) is u.Hz and e['rate'].UNIT == 'Hz'\n\
+                 assert isinstance(e['rate'], float) and e['rate'] == 0.0\n\
+                 assert not isinstance(e['rate'], u.mV)\n\
+                 assert type(e['grid'][0]) is u.degC\n\
+                 assert e['mode'] is None\n\
+                 assert json.dumps(e['rate']) == '0.0'\n\
+                 print('ok')",
+                dir.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
