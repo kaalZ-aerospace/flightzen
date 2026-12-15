@@ -162,8 +162,62 @@ static inline double {p}_table(const double (*pt)[2], size_t n, double raw) {{
     // Engineering-unit types: one distinct struct per declared unit, so a
     // `Hz` value can't be passed where a `V` is expected. Keyed on the
     // literal unit string — `mV` and `V` are different types.
+    // `unit_ids` is seeded with every file-scope name the file emits, so a
+    // `unit = "get"` can't shadow the `fz_get` helper and
+    // `unit = "x_decode"` can't shadow a generated function.
+    let mut unit_ids: BTreeSet<String> = [
+        "get",
+        "put",
+        "swap",
+        "sext",
+        "f32",
+        "f64",
+        "f32_bits",
+        "f64_bits",
+        "table",
+        "sat_add",
+        "sat_sub",
+        "sat_mul",
+        "sat_div",
+        "clamp_i64",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    for (_, f) in &cal_fn {
+        if let Some(s) = f.strip_prefix(&format!("{p}_")) {
+            unit_ids.insert(s.to_string());
+        }
+    }
+    let mut replay = BTreeSet::new();
+    for def in defs(d) {
+        let id = ident(&def.name.to_ascii_lowercase(), C_KEYWORDS, &mut replay);
+        for s in ["t", "decode", "encode", "init"] {
+            unit_ids.insert(format!("{id}_{s}"));
+        }
+        let mut fids = BTreeSet::new();
+        let names: Vec<String> = def
+            .items
+            .iter()
+            .map(|it| ident(it.name, C_KEYWORDS, &mut fids))
+            .collect();
+        for f in &names {
+            for s in ["eng", "eval", "cal"] {
+                unit_ids.insert(format!("{id}_{f}_{s}"));
+            }
+        }
+        // A `*_UNIT` define shares the preprocessor namespace with the enum
+        // label defines `{M}_{F}_{L}`: a label `unit` on `{id}.{f}` collides
+        // with the unit `u` whose define is `{up}_{u}_UNIT`.
+        for (it, f) in def.items.iter().zip(&names) {
+            for e in it.enumeration {
+                if ident(&e.label.to_ascii_uppercase(), &[], &mut BTreeSet::new()) == "UNIT" {
+                    unit_ids.insert(format!("{id}_{f}"));
+                }
+            }
+        }
+    }
     let mut unit_ty: BTreeMap<String, String> = BTreeMap::new();
-    let mut unit_ids = BTreeSet::new();
     for def in defs(d) {
         for it in &def.items {
             if it.ty.is_text() {
@@ -553,7 +607,9 @@ fn write_def(
         if let Some(u) = it.unit {
             notes.push(format!("[{}]", comment(u)));
         }
-        if it.calibration.is_some() || it.unit.is_some_and(|u| unit_ty.contains_key(u)) {
+        let has_eng = !it.ty.is_text()
+            && (it.calibration.is_some() || (it.unit.is_some() && it.enumeration.is_empty()));
+        if has_eng {
             notes.push(format!("raw; engineering via {t}_{f}_eng()"));
         }
         if let Some(desc) = it.description {
@@ -825,8 +881,17 @@ fn write_def(
             continue;
         }
         // A declared unit makes the engineering value a distinct type —
-        // see the unit typedefs above. Members without one keep `double`.
-        let ut = it.unit.and_then(|u| unit_ty.get(u));
+        // see the unit typedefs above. The predicate matches the typedef
+        // collection: an uncalibrated *enumerated* member stays untyped
+        // even when another member shares its unit (its value is a
+        // label, not a number).
+        let ut = it.unit.and_then(|u| {
+            if it.calibration.is_some() || it.enumeration.is_empty() {
+                unit_ty.get(u)
+            } else {
+                None
+            }
+        });
         let eng_ty = match ut {
             Some(u) => format!("{p}_{u}"),
             None => "double".to_string(),

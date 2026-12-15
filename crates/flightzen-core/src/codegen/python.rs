@@ -235,12 +235,134 @@ def _fzdiv(a: int, b: int) -> int:
         );
     }
 
+    // Packet class names are allocated first — a packet keeps its name and
+    // a colliding unit gets `_2`.
+    let defs = defs(d);
+    let mut classes = BTreeSet::new();
+    let cls_names: Vec<String> = defs
+        .iter()
+        .map(|def| class_name(def.name, &mut classes))
+        .collect();
+
     // Engineering-unit types: each declared unit is a distinct `float`
     // subclass, so a value of one unit is not silently interchangeable
     // with another (isinstance / static checkers see through it).
+    // `unit_ids` is seeded with every module-scope name the file emits —
+    // imports, constants, helpers, keywords and builtins — so a
+    // `unit = "struct"` can't shadow the import or `unit = "class"`
+    // emit a syntax error.
+    let mut unit_ids: BTreeSet<String> = PY_KEYWORDS.iter().map(|s| s.to_string()).collect();
+    for s in [
+        "MISSION",
+        "DICTIONARY_VERSION",
+        "PACKETS",
+        "COMMANDS",
+        "struct",
+        "dataclass",
+        "field",
+        "Dict",
+        "Optional",
+        "Union",
+        "get",
+        "put",
+        "swap",
+        "sext",
+        "f32",
+        "f64",
+        "f32_bits",
+        "f64_bits",
+        "poly",
+        "table",
+        "fzsat",
+        "fzdiv",
+        // builtins a generated class would shadow
+        "float",
+        "int",
+        "str",
+        "bytes",
+        "bytearray",
+        "bool",
+        "list",
+        "dict",
+        "tuple",
+        "set",
+        "frozenset",
+        "len",
+        "min",
+        "max",
+        "abs",
+        "sum",
+        "all",
+        "any",
+        "range",
+        "type",
+        "isinstance",
+        "issubclass",
+        "print",
+        "open",
+        "super",
+        "object",
+        "hash",
+        "id",
+        "input",
+        "ord",
+        "chr",
+        "repr",
+        "format",
+        "getattr",
+        "setattr",
+        "hasattr",
+        "vars",
+        "dir",
+        "map",
+        "filter",
+        "zip",
+        "enumerate",
+        "sorted",
+        "reversed",
+        "iter",
+        "next",
+        "pow",
+        "round",
+        "divmod",
+        "hex",
+        "oct",
+        "bin",
+        "ascii",
+        "callable",
+        "classmethod",
+        "staticmethod",
+        "property",
+        "memoryview",
+        "slice",
+        "complex",
+        "Exception",
+        "ValueError",
+        "TypeError",
+        "KeyError",
+        "IndexError",
+        "RuntimeError",
+        "AssertionError",
+        "AttributeError",
+        "ImportError",
+        "StopIteration",
+        "ZeroDivisionError",
+        "OverflowError",
+        "ArithmeticError",
+        "BaseException",
+        "SystemExit",
+        "KeyboardInterrupt",
+        "NotImplementedError",
+        "NameError",
+        "LookupError",
+        "OSError",
+        "Warning",
+    ] {
+        unit_ids.insert(s.to_string());
+    }
+    unit_ids.extend(classes.iter().cloned());
     let mut unit_ty: BTreeMap<String, String> = BTreeMap::new();
-    let mut unit_ids = BTreeSet::new();
-    for def in defs(d) {
+    for def in &defs {
         for it in &def.items {
             if it.ty.is_text() {
                 continue;
@@ -262,17 +384,15 @@ def _fzdiv(a: int, b: int) -> int:
         );
     }
 
-    let mut classes = BTreeSet::new();
     classes.extend(unit_ty.values().cloned());
     let mut tm = Vec::new();
     let mut tc = Vec::new();
-    for def in defs(d) {
-        let cls = class_name(def.name, &mut classes);
-        write_class(&mut o, &cls, &def, &unit_ty);
+    for (def, cls) in defs.iter().zip(&cls_names) {
+        write_class(&mut o, cls, def, &unit_ty);
         if def.command {
-            tc.push(cls);
+            tc.push(cls.clone());
         } else {
-            tm.push(cls);
+            tm.push(cls.clone());
         }
     }
     let _ = writeln!(
@@ -747,7 +867,15 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>, unit_ty: &BTreeMap<Stri
     for (it, f) in def.items.iter().zip(&names) {
         // A declared unit wraps each engineering value in its `float`
         // subclass — applied to the per-element expression for arrays.
-        let ut = it.unit.and_then(|u| unit_ty.get(u));
+        // An uncalibrated enumerated member stays untyped even when
+        // another member shares its unit (its eng is `None` below).
+        let ut = it.unit.and_then(|u| {
+            if it.calibration.is_some() || it.enumeration.is_empty() {
+                unit_ty.get(u)
+            } else {
+                None
+            }
+        });
         let at = |e: String| match ut {
             Some(u) => format!("{u}({e})"),
             None => e,
