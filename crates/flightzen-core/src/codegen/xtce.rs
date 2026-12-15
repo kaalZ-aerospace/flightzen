@@ -188,6 +188,13 @@ fn item_ancillary(xtce_name: &str, it: &Item<'_>, cap: Option<u16>) -> Option<St
         }
         None => {}
     }
+    if let Some(c) = it.cond {
+        let _ = write!(
+            s,
+            "<xtce:AncillaryData name=\"FlightZen:if\">{}</xtce:AncillaryData>",
+            esc(&c.to_string())
+        );
+    }
     // A native `DynamicValue` array bound carries no maximum, so the cap
     // needs its own ancillary for the round-trip back to `u8[N]`-style types.
     if let Some(c) = cap {
@@ -364,6 +371,7 @@ fn type_elems(
                 ty: elem.dtype(),
                 endianness: it.endianness,
                 length: None,
+                cond: None,
                 tail: false,
                 calibration: it.calibration,
                 calibration_name: it.calibration_name,
@@ -500,6 +508,32 @@ fn inst_ref(arg: bool, name: &str) -> String {
         "<xtce:{el} {attr}=\"{}\" useCalibratedValue=\"false\"/>",
         esc(name)
     )
+}
+
+/// `<xtce:IncludeCondition>` for an entry gated by `cond`: a single raw-value
+/// `Comparison` on the source member's emitted name. TM entries hold the
+/// `parameterRef` form; the TC `Comparison` takes an `ArgumentInstanceRef`
+/// child instead. Valid on an entry that is last on the wire only — an
+/// interior conditional member keeps its wire span, which no XTCE form
+/// states, so interior members carry `FlightZen:if` ancillary only.
+fn include_cond(arg: bool, src: &str, cond: &Cond) -> String {
+    let op = match cond.op {
+        CmpOp::Eq => String::new(),
+        op => format!(" comparisonOperator=\"{}\"", esc(op.as_str())),
+    };
+    if arg {
+        format!(
+            "<xtce:IncludeCondition><xtce:Comparison{op} value=\"{}\">{}</xtce:Comparison></xtce:IncludeCondition>",
+            cond.value,
+            inst_ref(true, src)
+        )
+    } else {
+        format!(
+            "<xtce:IncludeCondition><xtce:Comparison parameterRef=\"{}\"{op} value=\"{}\" useCalibratedValue=\"false\"/></xtce:IncludeCondition>",
+            esc(src),
+            cond.value
+        )
+    }
 }
 
 /// The XTCE document for a dictionary.
@@ -668,6 +702,7 @@ fn gen(d: &Dictionary, v13: bool) -> String {
         o.push_str("        <xtce:EntryList>\n");
         let mut order: Vec<usize> = (0..p.items.len()).collect();
         order.sort_by_key(|&i| (p.items[i].offset_bits, i));
+        let wire_last = order.last().copied().unwrap_or(usize::MAX);
         let mut cursor = 0u32;
         for i in order {
             let it = &p.items[i];
@@ -677,14 +712,33 @@ fn gen(d: &Dictionary, v13: bool) -> String {
             } else {
                 "ParameterRefEntry"
             };
+            // A conditional member that is last on the wire is XTCE's
+            // IncludeCondition: absent, its span is not in the container.
+            let inc = (i == wire_last).then(|| {
+                it.cond.and_then(|c| {
+                    p.items
+                        .iter()
+                        .position(|x| x.name == c.member)
+                        .map(|si| include_cond(false, &pnames[&(di, si)], c))
+                })
+            });
             let gap = i64::from(it.offset_bits) - i64::from(cursor);
-            if gap == 0 {
-                let _ = writeln!(o, "          <xtce:{entry} parameterRef=\"{n}\"/>");
-            } else {
-                let _ = writeln!(
-                    o,
-                    "          <xtce:{entry} parameterRef=\"{n}\"><xtce:LocationInContainerInBits referenceLocation=\"previousEntry\"><xtce:FixedValue>{gap}</xtce:FixedValue></xtce:LocationInContainerInBits></xtce:{entry}>"
-                );
+            match (gap == 0, inc.flatten()) {
+                (true, None) => {
+                    let _ = writeln!(o, "          <xtce:{entry} parameterRef=\"{n}\"/>");
+                }
+                (g, inc) => {
+                    let loc = if !g {
+                        format!("<xtce:LocationInContainerInBits referenceLocation=\"previousEntry\"><xtce:FixedValue>{gap}</xtce:FixedValue></xtce:LocationInContainerInBits>")
+                    } else {
+                        String::new()
+                    };
+                    let _ = writeln!(
+                        o,
+                        "          <xtce:{entry} parameterRef=\"{n}\">{loc}{}</xtce:{entry}>",
+                        inc.unwrap_or_default()
+                    );
+                }
             }
             cursor = it.offset_bits + it.ty.bits();
         }
@@ -883,6 +937,7 @@ fn gen(d: &Dictionary, v13: bool) -> String {
             );
             let mut order: Vec<usize> = (0..c.items.len()).collect();
             order.sort_by_key(|&i| (c.items[i].offset_bits, i));
+            let wire_last = order.last().copied().unwrap_or(usize::MAX);
             let mut cursor = 0u32;
             for i in order {
                 let it = &c.items[i];
@@ -892,14 +947,31 @@ fn gen(d: &Dictionary, v13: bool) -> String {
                 } else {
                     "ArgumentRefEntry"
                 };
+                let inc = (i == wire_last).then(|| {
+                    it.cond.and_then(|cond| {
+                        c.items
+                            .iter()
+                            .position(|x| x.name == cond.member)
+                            .map(|si| include_cond(true, &lnames[si], cond))
+                    })
+                });
                 let gap = i64::from(it.offset_bits) - i64::from(cursor);
-                if gap == 0 {
-                    let _ = writeln!(o, "            <xtce:{entry} argumentRef=\"{n}\"/>");
-                } else {
-                    let _ = writeln!(
-                        o,
-                        "            <xtce:{entry} argumentRef=\"{n}\"><xtce:LocationInContainerInBits referenceLocation=\"previousEntry\"><xtce:FixedValue>{gap}</xtce:FixedValue></xtce:LocationInContainerInBits></xtce:{entry}>"
-                    );
+                match (gap == 0, inc.flatten()) {
+                    (true, None) => {
+                        let _ = writeln!(o, "            <xtce:{entry} argumentRef=\"{n}\"/>");
+                    }
+                    (g, inc) => {
+                        let loc = if !g {
+                            format!("<xtce:LocationInContainerInBits referenceLocation=\"previousEntry\"><xtce:FixedValue>{gap}</xtce:FixedValue></xtce:LocationInContainerInBits>")
+                        } else {
+                            String::new()
+                        };
+                        let _ = writeln!(
+                            o,
+                            "            <xtce:{entry} argumentRef=\"{n}\">{loc}{}</xtce:{entry}>",
+                            inc.unwrap_or_default()
+                        );
+                    }
                 }
                 cursor = it.offset_bits + it.ty.bits();
             }

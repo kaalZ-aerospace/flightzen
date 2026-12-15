@@ -207,6 +207,34 @@ fn var_cap(ty: DataType) -> u32 {
     }
 }
 
+/// C expression evaluating `cond` against member `src` (`out->`/`in->`
+/// prefix): lint makes the source an integer member, so the compare is a
+/// literal `op` — folded statically for a u64 source against a negative
+/// value, where C's usual conversions would mislead.
+fn cond_expr(def: &Def<'_>, names: &[String], at: &str, c: &Cond) -> String {
+    let (si, src_ty) = def
+        .items
+        .iter()
+        .enumerate()
+        .find(|(_, x)| x.name == c.member)
+        .map(|(i, x)| (i, x.ty))
+        .unwrap_or((0, DataType::Uint(64)));
+    let v = c.value;
+    if src_ty == DataType::Uint(64) {
+        if v < 0 {
+            // Every unsigned value sits on the same side of a negative
+            // bound, so 0 stands in for the whole domain.
+            return if c.test(0) { "1u" } else { "0u" }.into();
+        }
+        return format!("({at}{} {} (uint64_t){v})", names[si], c.op.as_str());
+    }
+    format!(
+        "((int64_t){at}{} {} (int64_t){v})",
+        names[si],
+        c.op.as_str()
+    )
+}
+
 /// Emits `uint32_t <f>_n` while decoding: source value, cap, and the octets
 /// actually present are all bounds. `len` is the packet buffer length.
 fn decode_count(o: &mut String, def: &Def<'_>, names: &[String], it: &super::Item<'_>, f: &str) {
@@ -271,6 +299,14 @@ fn encode_count(
         o,
         "    uint64_t {f}_raw_n = {raw};\n    if ({f}_raw_n > {cap}u) return -1;\n    uint32_t {f}_n = (uint32_t){f}_raw_n;"
     );
+}
+
+/// Index of `it` in `def.items` (pointer identity — items are `&` refs).
+fn it_idx(def: &Def<'_>, it: &super::Item<'_>) -> usize {
+    def.items
+        .iter()
+        .position(|x| core::ptr::eq(x, it))
+        .unwrap_or(0)
 }
 
 fn write_def(
@@ -377,6 +413,12 @@ fn write_def(
                 let _ = writeln!(o, "    {} {f};{c}", c_type(it.ty));
             }
         }
+        if it.cond.is_some() {
+            let _ = writeln!(
+                o,
+                "    uint8_t {f}_present; /* {f} was present on the wire */"
+            );
+        }
         if let Some(n) = &count_names[i] {
             let _ = writeln!(o, "    uint32_t {n}; /* decoded octet count for {f} */");
         }
@@ -398,21 +440,22 @@ fn write_def(
     if def.items.is_empty() {
         o.push_str("    (void)data;\n    memset(out, 0, sizeof *out);\n");
     }
-    for (i, (it, f)) in def.items.iter().zip(&names).enumerate() {
+    for (it, f) in def.items.iter().zip(&names) {
         decode_count(o, def, &names, it, f);
+        let mut body = String::new();
         match it.ty {
             DataType::Array(elem, n) => {
                 let ebits = elem.dtype().bits() as u64;
                 if it.length.is_some() {
                     let _ = writeln!(
-                        o,
+                        body,
                         "    memset(out->{f}, 0, sizeof out->{f});\n    for (uint32_t i = 0; i < {f}_n; i++) {{ out->{f}[i] = (uint8_t){p}_get(data, {}u + i * {ebits}u, {ebits}u); }}",
                         it.offset_bits
                     );
                 } else {
                     for i in 0..n {
                         let _ = writeln!(
-                            o,
+                            body,
                             "    out->{f}[{i}] = {};",
                             read_expr(
                                 p,
@@ -432,21 +475,47 @@ fn write_def(
                     octets.to_string()
                 };
                 let _ = writeln!(
-                    o,
+                    body,
                     "    memset(out->{f}, 0, {});\n    for (uint32_t i = 0; i < ({limit}); i++) {{ out->{f}[i] = (char)data[{byte0}u + i]; if (!out->{f}[i]) break; }}",
                     octets as u32 + 1
                 );
             }
             _ => {
                 let _ = writeln!(
-                    o,
+                    body,
                     "    out->{f} = {};",
                     read_expr(p, it.endianness, it.ty, it.offset_bits as u64)
                 );
             }
         }
-        if let Some(n) = &count_names[i] {
-            let _ = writeln!(o, "    out->{n} = {f}_n;");
+        if let Some(n) = &count_names[it_idx(def, it)] {
+            let _ = writeln!(body, "    out->{n} = {f}_n;");
+        }
+        if let Some(c) = &it.cond {
+            let _ = writeln!(
+                o,
+                "    out->{f}_present = {};",
+                cond_expr(def, &names, "out->", c)
+            );
+            let _ = writeln!(o, "    if (out->{f}_present) {{");
+            for line in body.lines() {
+                let _ = writeln!(o, "    {line}");
+            }
+            let _ = writeln!(o, "    }} else {{");
+            match it.ty {
+                DataType::Array(..) | DataType::Text(_) => {
+                    let _ = writeln!(o, "        memset(out->{f}, 0, sizeof out->{f});");
+                }
+                _ => {
+                    let _ = writeln!(o, "        out->{f} = 0;");
+                }
+            }
+            if let Some(n) = &count_names[it_idx(def, it)] {
+                let _ = writeln!(o, "        out->{n} = 0;");
+            }
+            let _ = writeln!(o, "    }}");
+        } else {
+            o.push_str(&body);
         }
     }
     o.push_str("    return 0;\n}\n\n");
@@ -458,12 +527,33 @@ fn write_def(
     for (it, f) in def.items.iter().zip(&names) {
         encode_count(o, def, &names, &count_names, it, f);
     }
+    let max_end = def
+        .items
+        .iter()
+        .map(|it| it.offset_bits as u64 + it.ty.bits() as u64)
+        .max()
+        .unwrap_or(0);
     let tail_need = def
         .items
         .iter()
         .zip(&names)
-        .find(|(it, _)| it.tail && it.length.is_some())
-        .map(|(it, f)| format!("{}u + {f}_n", it.offset_bits / 8));
+        .find(|(it, _)| {
+            it.offset_bits as u64 + it.ty.bits() as u64 == max_end
+                && (it.length.is_some() || it.cond.is_some())
+        })
+        .map(|(it, f)| {
+            let absent = format!("{}u", it.offset_bits.div_ceil(8));
+            let present = if it.length.is_some() {
+                format!("{}u + {f}_n", it.offset_bits / 8)
+            } else {
+                format!("{absent} + {}u", it.ty.bits().div_ceil(8))
+            };
+            if it.cond.is_some() {
+                format!("in->{f}_present ? ({present}) : {absent}")
+            } else {
+                present
+            }
+        });
     let _ = writeln!(
         o,
         "    size_t need = {};\n    if (len < need) return -1;\n    memset(data, 0, need);",
@@ -473,18 +563,19 @@ fn write_def(
         o.push_str("    (void)in;\n");
     }
     for (it, f) in def.items.iter().zip(&names) {
+        let mut body = String::new();
         match it.ty {
             DataType::Array(elem, n) => {
                 let ebits = elem.dtype().bits() as u64;
                 if it.length.is_some() {
                     let _ = writeln!(
-                        o,
+                        body,
                         "    for (uint32_t i = 0; i < {f}_n; i++) {{ {p}_put(data, {}u + i * {ebits}u, {ebits}u, (uint64_t)in->{f}[i]); }}",
                         it.offset_bits
                     );
                 } else {
                     for i in 0..n {
-                        o.push_str(&write_expr(
+                        body.push_str(&write_expr(
                             p,
                             it.endianness,
                             elem.dtype(),
@@ -502,17 +593,26 @@ fn write_def(
                     octets.to_string()
                 };
                 let _ = writeln!(
-                    o,
+                    body,
                     "    for (uint32_t i = 0; i < ({limit}) && in->{f}[i]; i++) data[{byte0}u + i] = (uint8_t)in->{f}[i];"
                 );
             }
-            _ => o.push_str(&write_expr(
+            _ => body.push_str(&write_expr(
                 p,
                 it.endianness,
                 it.ty,
                 it.offset_bits as u64,
                 &format!("in->{f}"),
             )),
+        }
+        if it.cond.is_some() {
+            let _ = writeln!(o, "    if (in->{f}_present) {{");
+            for line in body.lines() {
+                let _ = writeln!(o, "    {line}");
+            }
+            let _ = writeln!(o, "    }}");
+        } else {
+            o.push_str(&body);
         }
     }
     let _ = writeln!(o, "    return (int)need;\n}}\n");

@@ -29,6 +29,8 @@ pub(crate) struct Item<'d> {
     pub ty: DataType,
     pub endianness: Endianness,
     pub length: Option<&'d LenSource>,
+    /// Presence condition (`if = "src op v"`), referencing an earlier item.
+    pub cond: Option<&'d Cond>,
     /// Last declared member: a variable tail may end before its cap.
     pub tail: bool,
     pub calibration: Option<&'d Calibration>,
@@ -66,12 +68,13 @@ impl Def<'_> {
     }
 
     /// Smallest legal application-data length: a last variable member may
-    /// carry zero octets even though its type declares the cap.
+    /// carry zero octets and a last conditional member may be absent even
+    /// though their types declare the cap.
     pub fn min_data_bytes(&self) -> u32 {
         self.items
             .iter()
             .map(|i| {
-                if i.tail && i.length.is_some() {
+                if i.tail && (i.length.is_some() || i.cond.is_some()) {
                     i.offset_bits as u64
                 } else {
                     i.offset_bits as u64 + i.ty.bits() as u64
@@ -112,6 +115,7 @@ pub(crate) fn defs(d: &Dictionary) -> Vec<Def<'_>> {
                     ty: f.ty,
                     endianness: f.endianness.unwrap_or(d.mission.endianness),
                     length: f.length.as_ref(),
+                    cond: f.if_.as_ref(),
                     tail: i + 1 == p.fields.len(),
                     calibration: f.calibration.as_ref().and_then(|c| d.resolve(c)),
                     calibration_name: cal_name(&f.calibration),
@@ -145,6 +149,7 @@ pub(crate) fn defs(d: &Dictionary) -> Vec<Def<'_>> {
                     ty: a.ty,
                     endianness: a.endianness.unwrap_or(d.mission.endianness),
                     length: a.length.as_ref(),
+                    cond: a.if_.as_ref(),
                     tail: i + 1 == c.args.len(),
                     calibration: a.calibration.as_ref().and_then(|c| d.resolve(c)),
                     calibration_name: cal_name(&a.calibration),

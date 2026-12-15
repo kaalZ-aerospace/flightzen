@@ -454,6 +454,12 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>) {
             },
             _ => zero,
         };
+        // Conditional members decode to None when absent.
+        let (ty, init) = if it.cond.is_some() {
+            (format!("Optional[{ty}]"), "None".into())
+        } else {
+            (ty.to_string(), init)
+        };
         let mut c = Vec::new();
         if it.name != f {
             c.push(format!("`{}`", comment(it.name)));
@@ -505,13 +511,21 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>) {
                 let _ = writeln!(o, "        {c}");
             }
             let count_expr = it.length.as_ref().map(|_| format!("_n{i}"));
-            let _ = writeln!(
-                o,
-                "        _v{i} = {}",
-                member_decode(it, count_expr.as_deref())
-            );
+            let mut d = member_decode(it, count_expr.as_deref());
+            if let Some(c) = &it.cond {
+                let j = def
+                    .items
+                    .iter()
+                    .position(|x| x.name == c.member)
+                    .unwrap_or(0);
+                d = format!("({d}) if (_v{j} {} {}) else None", c.op.as_str(), c.value);
+            }
+            let _ = writeln!(o, "        _v{i} = {d}");
             if let Some(n) = &count_names[i] {
-                let _ = writeln!(o, "        _v{i}len = _n{i}  # {n}");
+                let _ = writeln!(
+                    o,
+                    "        _v{i}len = _n{i} if _v{i} is not None else 0  # {n}"
+                );
             }
         }
         o.push_str("        return cls(\n");
@@ -549,12 +563,36 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>) {
             );
         }
     }
+    let max_end = def
+        .items
+        .iter()
+        .map(|it| it.offset_bits as u64 + it.ty.bits() as u64)
+        .max()
+        .unwrap_or(0);
     let tail_need = def
         .items
         .iter()
         .enumerate()
-        .find(|(_, it)| it.tail && it.length.is_some())
-        .map(|(i, it)| format!("{} + _n{i}", it.offset_bits / 8));
+        .find(|(_, it)| {
+            it.offset_bits as u64 + it.ty.bits() as u64 == max_end
+                && (it.length.is_some() || it.cond.is_some())
+        })
+        .map(|(i, it)| {
+            let absent = format!("{}", it.offset_bits.div_ceil(8));
+            let present = if it.length.is_some() {
+                format!("{} + _n{i}", it.offset_bits / 8)
+            } else {
+                format!("{absent} + {}", it.ty.bits().div_ceil(8))
+            };
+            if it.cond.is_some() {
+                format!(
+                    "(({present}) if self.{} is not None else {absent})",
+                    names[i]
+                )
+            } else {
+                present
+            }
+        });
     let _ = writeln!(
         o,
         "        _need = {}\n        buf = bytearray(_need)",
@@ -562,7 +600,15 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>) {
     );
     for (i, (it, f)) in def.items.iter().zip(&names).enumerate() {
         let count = it.length.as_ref().map(|_| format!("_n{i}"));
-        o.push_str(&member_encode(it, f, count.as_deref()));
+        let body = member_encode(it, f, count.as_deref());
+        if it.cond.is_some() {
+            let _ = writeln!(o, "        if self.{f} is not None:");
+            for line in body.lines() {
+                let _ = writeln!(o, "    {line}");
+            }
+        } else {
+            o.push_str(&body);
+        }
     }
     o.push_str("        return bytes(buf)\n");
 
@@ -571,7 +617,7 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>) {
     );
     let mut eng_lines = Vec::new();
     for (it, f) in def.items.iter().zip(&names) {
-        let v = match (it.calibration, it.enumeration.is_empty()) {
+        let mut v = match (it.calibration, it.enumeration.is_empty()) {
             _ if it.ty.is_text() => "None".into(),
             (Some(c), _) if it.ty.count().is_some() => {
                 format!("[{} for _x in self.{f}]", cal_expr(c).replace("raw", "_x"))
@@ -584,17 +630,20 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>) {
             (None, false) if it.ty.count().is_some() => format!("[None] * len(self.{f})"),
             (None, false) => "None".into(),
         };
+        if it.cond.is_some() && !it.ty.is_text() {
+            v = format!("(None if self.{f} is None else {v})");
+        }
         eng_lines.push(format!("            {}: {v},", lit(f)));
     }
     let _ = writeln!(o, "        return {{\n{}\n        }}", eng_lines.join("\n"));
 
     if def.items.iter().any(|it| it.ty.count().is_some()) {
         o.push_str(
-            "\n    def states(self) -> Dict[str, Union[str, list, None]]:\n        \"\"\"Labels of enumerated fields (per element for arrays).\"\"\"\n        out = {}\n        for k in self.STATES:\n            v = getattr(self, k)\n            if isinstance(v, list):\n                out[k] = [self.STATES[k].get(int(x)) for x in v]\n            else:\n                out[k] = self.STATES[k].get(int(v))\n        return out\n",
+            "\n    def states(self) -> Dict[str, Union[str, list, None]]:\n        \"\"\"Labels of enumerated fields (per element for arrays).\"\"\"\n        out = {}\n        for k in self.STATES:\n            v = getattr(self, k)\n            if v is None:\n                out[k] = None\n            elif isinstance(v, list):\n                out[k] = [self.STATES[k].get(int(x)) for x in v]\n            else:\n                out[k] = self.STATES[k].get(int(v))\n        return out\n",
         );
     } else {
         o.push_str(
-            "\n    def states(self) -> Dict[str, Union[str, None]]:\n        \"\"\"Labels of enumerated fields (None for a value without one).\"\"\"\n        return {k: self.STATES[k].get(int(getattr(self, k))) for k in self.STATES}\n",
+            "\n    def states(self) -> Dict[str, Union[str, None]]:\n        \"\"\"Labels of enumerated fields (None for a value without one).\"\"\"\n        return {k: (None if getattr(self, k) is None else self.STATES[k].get(int(getattr(self, k)))) for k in self.STATES}\n",
         );
     }
 }
