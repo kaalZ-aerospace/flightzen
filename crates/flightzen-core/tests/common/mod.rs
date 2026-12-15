@@ -337,6 +337,7 @@ pub fn dictionary() -> impl Strategy<Value = Dictionary> {
         ),
         proptest::collection::vec(packet(), 0..4),
         proptest::collection::vec(command(), 0..3),
+        proptest::collection::vec("[a-z0-9_./-]{1,20}", 0..3),
     )
         .prop_map(
             |(
@@ -350,6 +351,7 @@ pub fn dictionary() -> impl Strategy<Value = Dictionary> {
                 calibrations,
                 packets,
                 commands,
+                imports,
             )| Dictionary {
                 mission: Mission {
                     name: mname,
@@ -367,6 +369,7 @@ pub fn dictionary() -> impl Strategy<Value = Dictionary> {
                 calibrations,
                 packets,
                 commands,
+                imports,
             },
         )
 }

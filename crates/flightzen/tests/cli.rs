@@ -81,6 +81,94 @@ fn lint_bad_toml_is_exit_2() {
 }
 
 #[test]
+fn lint_composes_imported_dictionaries() {
+    let dir = std::env::temp_dir().join(format!("fz-import-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("shared")).unwrap();
+    std::fs::write(
+        dir.join("shared").join("bus.flightzen"),
+        r#"[mission]
+name = "BUS"
+version = "1.0.0"
+endianness = "little"
+
+[[calibration]]
+name = "mv"
+kind = "poly"
+coeffs = [0.0, 0.001]
+
+[[packet]]
+name = "BUS_HK"
+apid = 0x050
+secondary_header = "none"
+  [[packet.field]]
+  name = "counter"
+  offset_bits = 0
+  type = "u16"
+  unit = "1"
+"#,
+    )
+    .unwrap();
+    let sat = dir.join("sat.flightzen");
+    std::fs::write(
+        &sat,
+        r#"import = ["shared/bus.flightzen"]
+
+[mission]
+name = "SAT"
+version = "2.0.0"
+endianness = "big"
+
+[[packet]]
+name = "SAT_HK"
+apid = 0x060
+secondary_header = "none"
+  [[packet.field]]
+  name = "voltage"
+  offset_bits = 0
+  type = "u16"
+  calibration = "mv"
+"#,
+    )
+    .unwrap();
+
+    // The merged dictionary lints as one document: the imported packet
+    // counts, and the host's reference to the imported calibration resolves.
+    let o = fz(&["lint", sat.to_str().unwrap()]);
+    let s = stdout(&o);
+    assert!(s.contains("2 packets, 2 parameters"), "{s}");
+    assert!(!s.contains("unknown calibration"), "{s}");
+
+    // decode + sim exercise the composed dictionary end to end.
+    let sim = fz(&["sim", "--dict", sat.to_str().unwrap(), "--seed", "7"]);
+    assert_eq!(sim.status.code(), Some(0), "{}", stdout(&sim));
+    let mut dec = Command::new(env!("CARGO_BIN_EXE_flightzen"))
+        .args(["decode", "--dict", sat.to_str().unwrap(), "-"])
+        .current_dir(root())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write as _;
+    dec.stdin.as_mut().unwrap().write_all(&sim.stdout).unwrap();
+    let out = dec.wait_with_output().unwrap();
+    let text = stdout(&out);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].contains("\"BUS_HK\""), "{}", lines[0]);
+    assert!(lines[1].contains("\"SAT_HK\""), "{}", lines[1]);
+
+    // A broken import is a read error, not a crash.
+    std::fs::write(
+        &sat,
+        "import = [\"missing.flightzen\"]\n[mission]\nname = \"S\"\nversion = \"1.0.0\"\nendianness = \"big\"\n",
+    )
+    .unwrap();
+    let o = fz(&["lint", sat.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(2), "{}", stdout(&o));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("missing.flightzen"));
+}
+
+#[test]
 fn decode_packets_jsonl_matches_snapshot() {
     let o = fz(&["decode", "--dict", DICT, "fixtures/packets/nominal.hex"]);
     assert_eq!(o.status.code(), Some(0));
