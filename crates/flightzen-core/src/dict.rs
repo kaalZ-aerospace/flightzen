@@ -358,6 +358,7 @@ const FIELD_KEYS: &[&str] = &[
     "endianness",
     "length",
     "if",
+    "expr",
     "calibration",
     "unit",
     "limits",
@@ -533,11 +534,44 @@ fn cond(v: Option<&Value>, path: &Obj<'_>) -> R<Option<Cond>> {
     })
 }
 
+/// Parses `expr = "a * 2 + b"` into an [`Expr`].
+fn expr(v: Option<&Value>, path: &Obj<'_>) -> R<Option<Expr>> {
+    let Some(v) = v else { return Ok(None) };
+    let bad = |message: String| DictError {
+        line: None,
+        path: path.sub("expr"),
+        message,
+    };
+    let s = v
+        .as_str()
+        .ok_or_else(|| bad("expected an integer expression like \"a * 2 + b\"".into()))?;
+    Expr::parse(s).map(Some).ok_or_else(|| {
+        bad(format!(
+            "expected an integer expression like \"a * 2 + b\"; found \"{s}\""
+        ))
+    })
+}
+
 fn field(v: &Value, path: String) -> R<Field> {
     let o = Obj::new(v, path, FIELD_KEYS)?;
+    let expr = expr(o.get("expr"), &o)?;
+    // A derived member carries no wire layout: offset, byte order and a
+    // runtime count all describe spans it does not have.
+    for wire_only in ["offset_bits", "endianness", "length"] {
+        if expr.is_some() && o.get(wire_only).is_some() {
+            return err(
+                &o.sub(wire_only),
+                format!("an `expr` member takes no `{wire_only}` — it is not on the wire"),
+            );
+        }
+    }
     Ok(Field {
         name: o.req_str("name")?,
-        offset_bits: o.req_int("offset_bits", 0, u32::MAX as i64)? as u32,
+        offset_bits: if expr.is_some() {
+            0
+        } else {
+            o.req_int("offset_bits", 0, u32::MAX as i64)? as u32
+        },
         ty: data_type(&o)?,
         endianness: o
             .str_("endianness")?
@@ -545,6 +579,7 @@ fn field(v: &Value, path: String) -> R<Field> {
             .transpose()?,
         length: len_source(o.get("length"), &o)?,
         if_: cond(o.get("if"), &o)?,
+        expr,
         calibration: calibration_ref(o.get("calibration"), &o.sub("calibration"))?,
         unit: o.str_("unit")?,
         limits: limits(o.get("limits"), o.sub("limits"))?,
@@ -1017,15 +1052,21 @@ pub fn to_string(d: &Dictionary) -> String {
             w.out.push_str("\n  [[packet.field]]\n");
             w.indent = "  ";
             w.s("name", &f.name);
-            w.kv("offset_bits", f.offset_bits);
-            w.s("type", &f.ty.to_string());
-            if let Some(e) = f.endianness {
-                w.s("endianness", e.as_str());
+            if let Some(e) = &f.expr {
+                w.s("expr", &e.to_string());
+            } else {
+                w.kv("offset_bits", f.offset_bits);
             }
-            match &f.length {
-                Some(LenSource::Member(n)) => w.s("length", n),
-                Some(LenSource::RestOfPacket) => w.s("length", "packet"),
-                None => {}
+            w.s("type", &f.ty.to_string());
+            if f.expr.is_none() {
+                if let Some(e) = f.endianness {
+                    w.s("endianness", e.as_str());
+                }
+                match &f.length {
+                    Some(LenSource::Member(n)) => w.s("length", n),
+                    Some(LenSource::RestOfPacket) => w.s("length", "packet"),
+                    None => {}
+                }
             }
             if let Some(c) = &f.if_ {
                 w.s("if", &c.to_string());
@@ -1443,6 +1484,87 @@ apid = 2
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn derived_members_parse_and_write() {
+        let src = r#"
+[mission]
+name = "T"
+version = "0.1.0"
+
+[[packet]]
+name = "P"
+apid = 1
+  [[packet.field]]
+  name = "mode"
+  offset_bits = 0
+  type = "u8"
+  [[packet.field]]
+  name = "rate"
+  offset_bits = 8
+  type = "u16"
+  [[packet.field]]
+  name = "volume"
+  type = "u32"
+  expr = "rate*2+mode"
+  [[packet.field]]
+  name = "half"
+  type = "i16"
+  expr = "(rate - mode) / 2"
+"#;
+        let d = from_str(src).unwrap();
+        let f = &d.packets[0].fields;
+        assert_eq!(
+            f[2].expr.as_ref().map(Expr::to_string).as_deref(),
+            Some("rate * 2 + mode")
+        );
+        assert_eq!(
+            f[3].expr.as_ref().map(Expr::to_string).as_deref(),
+            Some("(rate - mode) / 2")
+        );
+        // A derived member writes `expr` instead of `offset_bits`, and no
+        // `endianness`/`length`.
+        let text = to_string(&d);
+        let vol = text.split("name = \"volume\"").nth(1).unwrap();
+        let vol = vol.split("[[packet.field]]").next().unwrap();
+        assert!(vol.contains("expr = \"rate * 2 + mode\""), "{vol}");
+        assert!(!vol.contains("offset_bits"), "{vol}");
+        assert!(!vol.contains("endianness"), "{vol}");
+        assert_eq!(from_str(&text).unwrap(), d);
+        // Canonicalisation is a fixed point on the second write too.
+        assert_eq!(to_string(&from_str(&text).unwrap()), text);
+        // Wire-only keys are rejected alongside `expr`.
+        for bad in [
+            "offset_bits = 0",
+            "endianness = \"little\"",
+            "length = \"packet\"",
+        ] {
+            assert!(
+                from_str(&src.replace(
+                    "expr = \"rate*2+mode\"",
+                    &alloc::format!("expr = \"rate*2+mode\"\n  {bad}")
+                ))
+                .is_err(),
+                "{bad}"
+            );
+        }
+        // And `expr` is not an argument key.
+        let cmd = r#"
+[mission]
+name = "T"
+version = "0.1.0"
+
+[[command]]
+name = "C"
+apid = 2
+  [[command.arg]]
+  name = "a"
+  offset_bits = 0
+  type = "u8"
+  expr = "a + 1"
+"#;
+        assert!(from_str(cmd).is_err());
     }
 
     #[test]

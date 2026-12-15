@@ -298,6 +298,22 @@ fn var_count(
     wanted.min(cap as u64).min(room) as u16
 }
 
+/// Saturates an `i64` into a member type's raw domain — the derived-member
+/// result representation.
+fn sat_raw(v: i64, ty: DataType) -> Raw {
+    match ty {
+        // `max_unsigned` exceeds i64 for 64-bit members; i64 inputs never
+        // reach it, so only the zero bound can bite there.
+        DataType::Uint(64) => Raw::Uint(v.max(0) as u64),
+        DataType::Uint(n) => Raw::Uint(v.clamp(0, max_unsigned(n) as i64) as u64),
+        DataType::Int(n) => {
+            let half = 1i64 << (n - 1);
+            Raw::Int(v.clamp(-half, half - 1))
+        }
+        _ => unreachable!("lint restricts expr members to integers"),
+    }
+}
+
 /// Reads one field/argument: one [`Value`] per element for array fields,
 /// otherwise a single value. `None` when the member lies (partly) beyond
 /// the buffer; `Some(empty)` is a legitimately empty variable member.
@@ -505,6 +521,31 @@ impl<'d> Decoder<'d> {
                     if f.if_.as_ref().is_some_and(|c| !cond_met(c, &out.values)) {
                         continue;
                     }
+                    // A derived member computes from the values decoded so
+                    // far; an absent operand or a zero divisor leaves it
+                    // absent too.
+                    if let Some(e) = &f.expr {
+                        let v = e.eval(&mut |n| {
+                            out.values
+                                .iter()
+                                .find(|v| v.name == n && v.index.is_none())
+                                .and_then(|v| v.raw.as_i128())
+                                .and_then(|v| i64::try_from(v).ok())
+                        });
+                        if let Some(v) = v {
+                            out.values.push(one_value(
+                                dict,
+                                &f.name,
+                                None,
+                                sat_raw(v, f.ty),
+                                &f.calibration,
+                                &f.unit,
+                                &f.enumeration,
+                                f.limits.as_ref(),
+                            ));
+                        }
+                        continue;
+                    }
                     let vs = read_values(
                         dict,
                         user,
@@ -570,11 +611,13 @@ impl<'d> Decoder<'d> {
                     let max = pk
                         .fields
                         .iter()
+                        .filter(|f| f.expr.is_none())
                         .map(|f| f.offset_bits as u64 + f.ty.bits() as u64)
                         .max()
                         .unwrap_or(0);
                     pk.fields
                         .iter()
+                        .filter(|f| f.expr.is_none())
                         .map(|f| {
                             min_bits(
                                 max,

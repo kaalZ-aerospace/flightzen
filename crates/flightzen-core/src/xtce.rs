@@ -143,6 +143,9 @@ struct Item {
     /// Presence condition from `FlightZen:if` ancillary (authoritative over
     /// an entry's `IncludeCondition`, which carries XTCE names).
     fz_cond: Option<Cond>,
+    /// Derived expression from `FlightZen:expr` ancillary (dictionary-name
+    /// space — the ancillary carries member names as written).
+    fz_expr: Option<Expr>,
 }
 
 /// The `FlightZen:name` ancillary payload on a parameter or argument.
@@ -222,6 +225,18 @@ fn fz_cond(e: &Element) -> Option<Cond> {
         .trim()
         .to_string();
     Cond::parse(&s)
+}
+
+/// The `FlightZen:expr` ancillary payload on a parameter or argument.
+fn fz_expr(e: &Element) -> Option<Expr> {
+    let s = e
+        .child("AncillaryDataSet")?
+        .children_named("AncillaryData")
+        .find(|a| a.attr("name") == Some("FlightZen:expr"))?
+        .text
+        .trim()
+        .to_string();
+    Expr::parse(&s)
 }
 
 /// The `FlightZen:cap` ancillary payload on a parameter or argument.
@@ -874,6 +889,7 @@ fn collect<'a>(ss: &'a Element, d: &mut Defs<'a>, cx: &mut Ctx) {
                     length: fz_length(p),
                     cap: fz_cap(p),
                     fz_cond: fz_cond(p),
+                    fz_expr: fz_expr(p),
                 };
                 insert_unique(&mut d.params, n, item, "parameter", cx);
             }
@@ -1104,6 +1120,7 @@ fn field_from(p: &Placed, origin: u32, item: &Item, raw: DataType, ty: &Ty) -> F
         endianness: ty.endianness,
         length: item.length.clone(),
         if_: None,
+        expr: None,
         calibration: ty.calibration.clone().map(CalibrationRef::Inline),
         unit: ty.unit.clone(),
         limits: ty.limits,
@@ -1291,6 +1308,60 @@ fn import_packets(
                 format!("container `{name}`: an entry straddles the primary header"),
             ));
         }
+        // Derived members have no entries — the container's
+        // `FlightZen:derived` ancillary lists them as
+        // `{declaration index}\t{parameter name}` lines.
+        if let Some(list) = c
+            .child("AncillaryDataSet")
+            .and_then(|s| {
+                s.children_named("AncillaryData")
+                    .find(|a| a.attr("name") == Some("FlightZen:derived"))
+            })
+            .map(|a| a.text.clone())
+        {
+            for line in list.lines() {
+                let Some((idx, pname)) = line.split_once('\t') else {
+                    continue;
+                };
+                let (Ok(idx), Some(item)) =
+                    (idx.trim().parse::<usize>(), d.params.get(pname.trim()))
+                else {
+                    cx.note(format!(
+                        "container `{name}`: `FlightZen:derived` line `{line}` dropped (bad index or unknown parameter)"
+                    ));
+                    continue;
+                };
+                let (Some(e), Some(ty)) = (item.fz_expr.clone(), d.types.get(&item.ty)) else {
+                    cx.note(format!(
+                        "container `{name}`: `FlightZen:derived` parameter `{pname}` dropped (no expression or type)"
+                    ));
+                    continue;
+                };
+                let Some((raw, atty)) = resolved(ty, item, d) else {
+                    continue;
+                };
+                fields.insert(
+                    idx.min(fields.len()),
+                    Field {
+                        name: item
+                            .fz_name
+                            .clone()
+                            .unwrap_or_else(|| pname.trim().to_string()),
+                        offset_bits: 0,
+                        ty: raw,
+                        endianness: None,
+                        length: None,
+                        if_: item.fz_cond.clone(),
+                        expr: Some(e),
+                        calibration: atty.calibration.clone().map(CalibrationRef::Inline),
+                        unit: atty.unit.clone(),
+                        limits: atty.limits,
+                        enumeration: atty.enumeration.clone(),
+                        description: item.description.clone(),
+                    },
+                );
+            }
+        }
         packets.push(Packet {
             name: name.clone(),
             apid: apid as u16,
@@ -1377,6 +1448,7 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
                                 length: fz_length(a),
                                 cap: fz_cap(a),
                                 fz_cond: fz_cond(a),
+                                fz_expr: None,
                             },
                             a.line,
                         ));

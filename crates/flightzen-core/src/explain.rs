@@ -264,7 +264,7 @@ impl<'d> Ctx<'d> {
 
         let Some(dict) = self.dict else { return };
         let time_code = dict.mission.time_code.as_ref();
-        /// `(member index, name, bit offset, type, length source, condition)`.
+        /// `(member index, name, bit offset, type, length source, condition, expr)`.
         type MemberRow<'a> = (
             usize,
             &'a str,
@@ -272,6 +272,7 @@ impl<'d> Ctx<'d> {
             DataType,
             Option<&'a LenSource>,
             Option<&'a Cond>,
+            Option<&'a Expr>,
         );
         let (sh, crc, fields): (SecondaryHeader, bool, Vec<MemberRow<'_>>) = match def {
             Some(Definition::Telemetry(pk)) => (
@@ -288,6 +289,7 @@ impl<'d> Ctx<'d> {
                             f.ty,
                             f.length.as_ref(),
                             f.if_.as_ref(),
+                            f.expr.as_ref(),
                         )
                     })
                     .collect(),
@@ -306,6 +308,7 @@ impl<'d> Ctx<'d> {
                             a.ty,
                             a.length.as_ref(),
                             a.if_.as_ref(),
+                            None,
                         )
                     })
                     .collect(),
@@ -444,9 +447,58 @@ impl<'d> Ctx<'d> {
         if !fields.is_empty() {
             let mut rows = Vec::new();
             let mut order = fields.clone();
-            order.sort_by_key(|f| f.2);
+            // Wire members by offset; derived members (no span) last, in
+            // declaration order.
+            order.sort_by_key(|f| (f.6.is_some(), f.2));
             let mut cursor: u64 = 0;
-            for (i, name, off, ty, length, cond) in order {
+            for (i, name, off, ty, length, cond, expr) in order {
+                if let Some(e) = expr {
+                    let v = decoded.values.iter().find(|v| v.name == name);
+                    let (value, problem) = match v {
+                        Some(v) => {
+                            let mut s = format!("{} {} ← {e}", raw_text(&v.raw), ty);
+                            if let Some(st) = v.state {
+                                let _ = write!(s, " → {st}");
+                            }
+                            if let Some(eng) = v.eng {
+                                if eng != v.raw.as_f64() {
+                                    let _ = write!(s, " → {}", eng_text(eng));
+                                }
+                                if let Some(u) = v.unit {
+                                    let _ = write!(s, " {u}");
+                                }
+                            }
+                            if let Some(l) = v.limit {
+                                let _ = write!(s, " [{}]", l.as_str());
+                            }
+                            (s, None)
+                        }
+                        None => {
+                            let unmet = cond.and_then(|c| {
+                                decoded
+                                    .values
+                                    .iter()
+                                    .find(|v| v.name == c.member.as_str() && v.index.is_none())
+                                    .and_then(|v| v.raw.as_i128())
+                                    .filter(|&v| !c.test(v))
+                                    .map(|_| c)
+                            });
+                            match unmet {
+                                Some(c) => (format!("(not present — if {c})"), None),
+                                None => (format!("(absent — expr {e})"), None),
+                            }
+                        }
+                    };
+                    rows.push(Row {
+                        bit: cursor,
+                        width: 0,
+                        bits: String::new(),
+                        name: name.into(),
+                        value,
+                        problem,
+                    });
+                    continue;
+                }
                 let off = off as u64;
                 if off > cursor {
                     let gap = (off - cursor) as u32;

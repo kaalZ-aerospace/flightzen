@@ -484,6 +484,7 @@ pub fn import_rows(rows: &[Vec<String>], mission: MissionInfo) -> Result<Importe
                 endianness,
                 length: None,
                 if_: None,
+                expr: None,
                 calibration,
                 unit,
                 limits: if warn.is_some() || alarm.is_some() {

@@ -294,6 +294,7 @@ type MemberAttrs<'a> = (
     Endianness,
     &'a Option<LenSource>,
     &'a Option<Cond>,
+    Option<&'a Expr>,
     String,
     &'a Option<String>,
     &'a [EnumEntry],
@@ -301,8 +302,8 @@ type MemberAttrs<'a> = (
 
 #[allow(clippy::too_many_arguments)]
 fn value_changes(cx: &mut Cx<'_>, path: &str, o: MemberAttrs<'_>, n: MemberAttrs<'_>) {
-    let (oo, ot, oe, ol, oi, oc, ou, oen) = o;
-    let (no, nt, ne, nl, ni, nc, nu, nen) = n;
+    let (oo, ot, oe, ol, oi, ox, oc, ou, oen) = o;
+    let (no, nt, ne, nl, ni, nx, nc, nu, nen) = n;
     if oo != no {
         cx.push(Class::Breaking, path, format!("offset_bits {oo} -> {no}"));
     }
@@ -330,6 +331,17 @@ fn value_changes(cx: &mut Cx<'_>, path: &str, o: MemberAttrs<'_>, n: MemberAttrs
             Class::Breaking,
             path,
             format!("{} -> {}", show(oi), show(ni)),
+        );
+    }
+    if ox != nx {
+        let show = |e: Option<&Expr>| match e {
+            Some(e) => format!("expr `{e}`"),
+            None => "on the wire".into(),
+        };
+        cx.push(
+            Class::Breaking,
+            path,
+            format!("{} -> {}", show(ox), show(nx)),
         );
     }
     if oe != ne {
@@ -462,6 +474,7 @@ fn packets(cx: &mut Cx<'_>) {
                     of.endianness.unwrap_or(old.mission.endianness),
                     &of.length,
                     &of.if_,
+                    of.expr.as_ref(),
                     cal_text(old, &of.calibration),
                     &of.unit,
                     &of.enumeration,
@@ -472,6 +485,7 @@ fn packets(cx: &mut Cx<'_>) {
                     nf.endianness.unwrap_or(new.mission.endianness),
                     &nf.length,
                     &nf.if_,
+                    nf.expr.as_ref(),
                     cal_text(new, &nf.calibration),
                     &nf.unit,
                     &nf.enumeration,
@@ -499,10 +513,14 @@ fn packets(cx: &mut Cx<'_>) {
         }
         for nf in &np.fields {
             if !op.fields.iter().any(|f| f.name == nf.name) {
+                let where_ = match &nf.expr {
+                    Some(e) => format!("derived ({e})"),
+                    None => format!("at bit {}", nf.offset_bits),
+                };
                 cx.push(
                     Class::Minor,
                     &format!("{path}.field[{}]", nf.name),
-                    format!("added at bit {} ({})", nf.offset_bits, nf.ty),
+                    format!("added {where_} ({})", nf.ty),
                 );
             }
         }
@@ -563,6 +581,7 @@ fn commands(cx: &mut Cx<'_>) {
                     oa.endianness.unwrap_or(old.mission.endianness),
                     &oa.length,
                     &oa.if_,
+                    None,
                     cal_text(old, &oa.calibration),
                     &oa.unit,
                     &oa.enumeration,
@@ -573,6 +592,7 @@ fn commands(cx: &mut Cx<'_>) {
                     na.endianness.unwrap_or(new.mission.endianness),
                     &na.length,
                     &na.if_,
+                    None,
                     cal_text(new, &na.calibration),
                     &na.unit,
                     &na.enumeration,

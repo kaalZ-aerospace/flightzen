@@ -253,23 +253,33 @@ impl<'d> Sim<'d> {
                 }
             }
         }
+        // The last *wire* member (derived members carry no span).
+        let last_wire = p.fields.iter().rposition(|f| f.expr.is_none());
         let user_len = p.length_bytes.unwrap_or_else(|| {
-            span(p.fields.iter().enumerate().map(|(i, f)| {
-                (
+            span(p.fields.iter().enumerate().filter_map(|(i, f)| {
+                (f.expr.is_none()).then_some((
                     f.offset_bits,
                     wire_bits(
                         f.ty,
-                        f.length.is_some() && i + 1 == p.fields.len(),
+                        f.length.is_some() && Some(i) == last_wire,
                         counts.get(&f.name).copied(),
                     ),
-                )
+                ))
             }))
         });
         let mut user = vec![0u8; user_len as usize];
-        // Scalar member values already written — condition sources.
+        // Scalar member values already written — condition sources and
+        // derived-member operands (a derived member's evaluated raw is
+        // recorded too, so a condition or later expr can read it).
         let mut drawn: BTreeMap<&str, i128> = BTreeMap::new();
         let end = |f: &Field| f.offset_bits as u64 + f.ty.bits() as u64;
-        let max_end = p.fields.iter().map(&end).max().unwrap_or(0);
+        let max_end = p
+            .fields
+            .iter()
+            .filter(|f| f.expr.is_none())
+            .map(&end)
+            .max()
+            .unwrap_or(0);
         let mut shorten = None;
         for f in &p.fields {
             if let Some(c) = &f.if_ {
@@ -277,11 +287,20 @@ impl<'d> Sim<'d> {
                 if !present {
                     // The span of an absent interior member stays (zeros);
                     // an absent last member shrinks the packet.
-                    if end(f) == max_end {
+                    if f.expr.is_none() && end(f) == max_end {
                         shorten = Some(f.offset_bits.div_ceil(8) as usize);
                     }
                     continue;
                 }
+            }
+            // A derived member writes nothing; its evaluated raw is
+            // recorded so later conditions and expressions can read it.
+            if let Some(e) = &f.expr {
+                if let Some(v) = e.eval(&mut |n| drawn.get(n).and_then(|&v| i64::try_from(v).ok()))
+                {
+                    drawn.insert(f.name.as_str(), v as i128);
+                }
+                continue;
             }
             let forced = len_values
                 .get(&f.name)

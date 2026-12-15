@@ -314,6 +314,7 @@ impl Layout<'_, '_> {
             endianness: endian,
             length: None,
             if_: None,
+            expr: None,
             calibration: None,
             unit: None,
             limits: None,

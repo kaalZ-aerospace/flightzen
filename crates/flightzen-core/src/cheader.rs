@@ -1821,6 +1821,7 @@ pub fn import(files: &[Source<'_>], opts: CHeaderOptions) -> Result<Imported, CH
                     endianness: None,
                     length: None,
                     if_: None,
+                    expr: None,
                     calibration: None,
                     unit: s.unit,
                     limits: None,

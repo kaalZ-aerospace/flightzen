@@ -234,6 +234,7 @@ fn ty_cell(
     endianness: Option<Endianness>,
     length: Option<&LenSource>,
     cond: Option<&Cond>,
+    expr: Option<&Expr>,
 ) -> String {
     let base = match endianness {
         Some(e) if e != d.mission.endianness => {
@@ -247,6 +248,10 @@ fn ty_cell(
     let base = match length {
         Some(LenSource::Member(n)) => format!("{base}, len `{n}`"),
         Some(LenSource::RestOfPacket) => format!("{base}, len packet"),
+        None => base,
+    };
+    let base = match expr {
+        Some(e) => format!("{base} ← `{e}`"),
         None => base,
     };
     match cond {
@@ -284,6 +289,7 @@ fn packet(o: &mut String, d: &Dictionary, p: &Packet) {
     let span = p
         .fields
         .iter()
+        .filter(|f| f.expr.is_none())
         .map(|f| (f.offset_bits + f.ty.bits()).div_ceil(8))
         .max()
         .unwrap_or(0);
@@ -311,8 +317,19 @@ fn packet(o: &mut String, d: &Dictionary, p: &Packet) {
             o,
             "| `{}` | {} | {} | {} | {} | {} | {} | {} |",
             esc(&f.name),
-            bits_cell(f.offset_bits, f.ty),
-            ty_cell(d, f.ty, f.endianness, f.length.as_ref(), f.if_.as_ref()),
+            if f.expr.is_some() {
+                "—".into()
+            } else {
+                bits_cell(f.offset_bits, f.ty)
+            },
+            ty_cell(
+                d,
+                f.ty,
+                f.endianness,
+                f.length.as_ref(),
+                f.if_.as_ref(),
+                f.expr.as_ref()
+            ),
             f.unit.as_deref().unwrap_or(""),
             cal_cell(&f.calibration),
             limits_cell(&f.limits),
@@ -351,7 +368,14 @@ fn command(o: &mut String, d: &Dictionary, c: &Command) {
             "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} |",
             esc(&a.name),
             bits_cell(a.offset_bits, a.ty),
-            ty_cell(d, a.ty, a.endianness, a.length.as_ref(), a.if_.as_ref()),
+            ty_cell(
+                d,
+                a.ty,
+                a.endianness,
+                a.length.as_ref(),
+                a.if_.as_ref(),
+                None
+            ),
             a.unit.as_deref().unwrap_or(""),
             cal_cell(&a.calibration),
             a.default.map(|v| v.to_string()).unwrap_or_default(),

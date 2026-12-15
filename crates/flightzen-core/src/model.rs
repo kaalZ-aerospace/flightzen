@@ -17,6 +17,7 @@
 //! * Engineering values are `f64`; raw values are kept separately and never
 //!   overwritten.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -303,6 +304,9 @@ pub struct Field {
     /// when the named earlier member's raw value satisfies it. `None` =
     /// always present.
     pub if_: Option<Cond>,
+    /// Derived member (`expr = "rate * count"`): no wire span — the value
+    /// is computed from earlier members' raws after they decode.
+    pub expr: Option<Expr>,
     pub calibration: Option<CalibrationRef>,
     pub unit: Option<String>,
     pub limits: Option<Limits>,
@@ -436,6 +440,266 @@ impl Cond {
 impl fmt::Display for Cond {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} {} {}", self.member, self.op.as_str(), self.value)
+    }
+}
+
+/// An arithmetic operator of a member `expr` expression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArithOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+impl ArithOp {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Add => "+",
+            Self::Sub => "-",
+            Self::Mul => "*",
+            Self::Div => "/",
+        }
+    }
+
+    /// Precedence level (`*`/`/` bind tighter than `+`/`-`).
+    fn level(self) -> u8 {
+        match self {
+            Self::Mul | Self::Div => 2,
+            Self::Add | Self::Sub => 1,
+        }
+    }
+
+    /// `a <op> b` in saturating `i64` arithmetic; `None` on a zero divisor
+    /// (the derived member is then absent).
+    fn apply(self, a: i64, b: i64) -> Option<i64> {
+        match self {
+            Self::Add => Some(a.saturating_add(b)),
+            Self::Sub => Some(a.saturating_sub(b)),
+            Self::Mul => Some(a.saturating_mul(b)),
+            Self::Div => (b != 0).then(|| a.saturating_div(b)),
+        }
+    }
+}
+
+/// A derived-member expression (`expr = "rate * count + 1"`): integer
+/// `+ - * /`, member operands and integer literals, parentheses. Every
+/// operation saturates at `i64` and division truncates toward zero, so the
+/// result is identical on every generated surface.
+///
+/// Operands are earlier members' *raw* values — a member that may be
+/// absent (conditional, or itself a maybe-absent derived member) makes the
+/// whole expression absent when it is. The result saturates into the
+/// member's declared `type`, which must be an integer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Expr {
+    Lit(i64),
+    /// Earlier member's raw value.
+    Member(String),
+    Bin(ArithOp, Box<Expr>, Box<Expr>),
+}
+
+impl Expr {
+    /// Parses `expr` text: `a + b * (c - 2)`, operands `[A-Za-z_][\w]*` or
+    /// integers in decimal, `0x` hex or `0b` binary, `*`/`/` binding
+    /// tighter than `+`/`-`, unary `-` allowed on any operand.
+    pub fn parse(s: &str) -> Option<Self> {
+        let toks = lex_expr(s)?;
+        let mut p = toks.as_slice();
+        let e = expr_prec(&mut p, 1);
+        (p.is_empty()).then_some(e).flatten()
+    }
+
+    /// Every member operand's name.
+    pub fn members(&self) -> Vec<&str> {
+        let mut v = Vec::new();
+        self.collect(&mut |e| {
+            if let Self::Member(n) = e {
+                v.push(n.as_str());
+            }
+        });
+        v
+    }
+
+    /// Every member operand's name, mutably (for rename chasing).
+    pub fn members_mut(&mut self, f: impl Fn(&mut String)) {
+        self.walk_mut(&mut |e| {
+            if let Self::Member(n) = e {
+                f(n);
+            }
+        });
+    }
+
+    fn collect<'a>(&'a self, f: &mut impl FnMut(&'a Self)) {
+        f(self);
+        if let Self::Bin(_, a, b) = self {
+            a.collect(f);
+            b.collect(f);
+        }
+    }
+
+    fn walk_mut(&mut self, f: &mut impl FnMut(&mut Self)) {
+        f(self);
+        if let Self::Bin(_, a, b) = self {
+            a.walk_mut(f);
+            b.walk_mut(f);
+        }
+    }
+
+    /// Whether any `/` occurs — the member can go absent on a zero divisor.
+    pub fn has_div(&self) -> bool {
+        let mut found = false;
+        self.collect(&mut |e| {
+            found |= matches!(e, Self::Bin(ArithOp::Div, _, _));
+        });
+        found
+    }
+
+    /// Evaluates over earlier members' raws (`get` by name; `None` = the
+    /// member is absent). `None` when an operand is absent or a divisor is
+    /// zero — the member decodes to no value then.
+    pub fn eval(&self, get: &mut impl FnMut(&str) -> Option<i64>) -> Option<i64> {
+        match self {
+            Self::Lit(v) => Some(*v),
+            Self::Member(n) => get(n),
+            Self::Bin(op, a, b) => op.apply(a.eval(get)?, b.eval(get)?),
+        }
+    }
+}
+
+/// Expression tokens: names, integer literals (sign left to the parser),
+/// operators and parentheses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Tok {
+    Name(String),
+    Int(i64),
+    Op(ArithOp),
+    LParen,
+    RParen,
+}
+
+fn lex_expr(s: &str) -> Option<Vec<Tok>> {
+    let b = s.as_bytes();
+    let mut toks = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            c if c.is_ascii_whitespace() => i += 1,
+            b'+' => {
+                toks.push(Tok::Op(ArithOp::Add));
+                i += 1;
+            }
+            b'-' => {
+                toks.push(Tok::Op(ArithOp::Sub));
+                i += 1;
+            }
+            b'*' => {
+                toks.push(Tok::Op(ArithOp::Mul));
+                i += 1;
+            }
+            b'/' => {
+                toks.push(Tok::Op(ArithOp::Div));
+                i += 1;
+            }
+            b'(' => {
+                toks.push(Tok::LParen);
+                i += 1;
+            }
+            b')' => {
+                toks.push(Tok::RParen);
+                i += 1;
+            }
+            c if c.is_ascii_alphabetic() || c == b'_' => {
+                let start = i;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                    i += 1;
+                }
+                toks.push(Tok::Name(s[start..i].into()));
+            }
+            c if c.is_ascii_digit() => {
+                let start = i;
+                if s[i..].starts_with("0x") || s[i..].starts_with("0b") {
+                    i += 2;
+                    while i < b.len() && b[i].is_ascii_alphanumeric() {
+                        i += 1;
+                    }
+                } else {
+                    while i < b.len() && b[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+                toks.push(Tok::Int(parse_int(&s[start..i])?));
+            }
+            _ => return None,
+        }
+    }
+    Some(toks)
+}
+
+/// Precedence-climbing parse; `p` advances past the consumed tokens.
+fn expr_prec(p: &mut &[Tok], min: u8) -> Option<Expr> {
+    let mut lhs = expr_atom(p)?;
+    while let Some(Tok::Op(op)) = p.first() {
+        if op.level() < min {
+            break;
+        }
+        *p = &p[1..];
+        let rhs = expr_prec(p, op.level() + 1)?;
+        lhs = Expr::Bin(*op, Box::new(lhs), Box::new(rhs));
+    }
+    Some(lhs)
+}
+
+fn expr_atom(p: &mut &[Tok]) -> Option<Expr> {
+    let e = match p.first()? {
+        Tok::Name(n) => Expr::Member(n.clone()),
+        Tok::Int(v) => Expr::Lit(*v),
+        Tok::Op(ArithOp::Sub) => {
+            *p = &p[1..];
+            return expr_atom(p)
+                .map(|e| Expr::Bin(ArithOp::Sub, Box::new(Expr::Lit(0)), Box::new(e)));
+        }
+        Tok::LParen => {
+            *p = &p[1..];
+            let e = expr_prec(p, 1)?;
+            match p.first() {
+                Some(Tok::RParen) => e,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    *p = &p[1..];
+    Some(e)
+}
+
+impl fmt::Display for Expr {
+    /// Canonical text: `a + b * (c - 2)` — parentheses only where
+    /// precedence or associativity needs them. Each child parenthesises
+    /// when its level is below `min`: the left-associative parse means a
+    /// right child at the *same* level would regroup (`a - b - c` parses
+    /// as `(a - b) - c`), so its `min` is one higher than the left's.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn show(e: &Expr, f: &mut fmt::Formatter<'_>, min: u8) -> fmt::Result {
+            match e {
+                Expr::Lit(v) => write!(f, "{v}"),
+                Expr::Member(n) => f.write_str(n),
+                Expr::Bin(op, a, b) => {
+                    let parens = op.level() < min;
+                    if parens {
+                        write!(f, "(")?;
+                    }
+                    show(a, f, op.level())?;
+                    write!(f, " {} ", op.as_str())?;
+                    show(b, f, op.level() + 1)?;
+                    if parens {
+                        write!(f, ")")?;
+                    }
+                    Ok(())
+                }
+            }
+        }
+        show(self, f, 0)
     }
 }
 
@@ -826,6 +1090,7 @@ pub struct EnumEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::ToString;
     use alloc::vec;
 
     #[test]
@@ -906,5 +1171,81 @@ mod tests {
         assert_eq!(l.check(7.4), LimitState::Nominal);
         assert_eq!(l.check(6.5), LimitState::WarnLow);
         assert_eq!(l.check(8.7), LimitState::AlarmHigh);
+    }
+
+    #[test]
+    fn expr_parse_display_roundtrip() {
+        // Parse → canonical Display → reparse is the identity.
+        for s in [
+            "a",
+            "42",
+            "0x10",
+            "0b101",
+            "-3",
+            "a + b",
+            "a + b * c",
+            "(a + b) * c",
+            "a - b - c",
+            "a * (b - c) / 2",
+            "rate * 2 + mode",
+        ] {
+            let e = Expr::parse(s).unwrap();
+            assert_eq!(Expr::parse(&e.to_string()).unwrap(), e, "{s}");
+        }
+        // Canonical form: minimal spacing, parentheses only where
+        // precedence or associativity needs them — a right child at the
+        // same level regroups under left-associative parse, so it keeps
+        // its parens.
+        assert_eq!(Expr::parse("a+b").unwrap().to_string(), "a + b");
+        assert_eq!(
+            Expr::parse("(a + b) * (c - d)").unwrap().to_string(),
+            "(a + b) * (c - d)"
+        );
+        assert_eq!(
+            Expr::parse("a * (b * c)").unwrap().to_string(),
+            "a * (b * c)"
+        );
+        assert_eq!(Expr::parse("(a * b) * c").unwrap().to_string(), "a * b * c");
+        assert_eq!(
+            Expr::parse("a - (b - c)").unwrap().to_string(),
+            "a - (b - c)"
+        );
+        // Unary minus parses as `0 - x`.
+        assert_eq!(Expr::parse("-a").unwrap().to_string(), "0 - a");
+        assert_eq!(Expr::parse("a + -3").unwrap().to_string(), "a + (0 - 3)");
+        for bad in [
+            "", "a +", "+ a", "a b", "a ++ b", "1.5", "a()", "(", ")", "(a", "a - -", "0x", "a.b",
+            "9x",
+        ] {
+            assert_eq!(Expr::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn expr_eval_is_saturating_and_ordered() {
+        let e = |s: &str| Expr::parse(s).unwrap();
+        let mut m = |n: &str| -> Option<i64> {
+            match n {
+                "a" => Some(10),
+                "b" => Some(4),
+                "big" => Some(i64::MAX),
+                "neg" => Some(i64::MIN + 1),
+                _ => None,
+            }
+        };
+        assert_eq!(e("a + b").eval(&mut m), Some(14));
+        assert_eq!(e("a - b * 2").eval(&mut m), Some(2));
+        // Saturating at i64 on every operator.
+        assert_eq!(e("big + 1").eval(&mut m), Some(i64::MAX));
+        assert_eq!(e("big * 2").eval(&mut m), Some(i64::MAX));
+        assert_eq!(e("neg - 1").eval(&mut m), Some(i64::MIN));
+        // Division truncates toward zero, both ways.
+        assert_eq!(e("a / b").eval(&mut m), Some(2));
+        assert_eq!(e("(0 - a) / b").eval(&mut m), Some(-2));
+        // Zero divisor or absent operand → the member is absent.
+        assert_eq!(e("a / 0").eval(&mut m), None);
+        assert_eq!(e("a / (b - b)").eval(&mut m), None);
+        assert_eq!(e("a + missing").eval(&mut m), None);
+        assert_eq!(e("missing + a").eval(&mut m), None);
     }
 }

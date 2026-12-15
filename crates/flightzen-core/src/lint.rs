@@ -99,6 +99,10 @@ pub const RULES: &[(&str, &str)] = &[
         "FZ019",
         "invalid conditional member: `if` needs an earlier integer source, never on the id member, and a conditional tail precludes a declared packet length",
     ),
+    (
+        "FZ020",
+        "invalid derived member: `expr` needs an integer type and earlier integer operands (u64 excluded), takes no wire keys, and the id member cannot be derived",
+    ),
 ];
 
 /// FZ016: `id` must name an unsigned integer field/argument of the same
@@ -502,6 +506,29 @@ struct MemberSpec<'a> {
     ty: DataType,
     length: Option<&'a LenSource>,
     if_: Option<&'a Cond>,
+    expr: Option<&'a Expr>,
+}
+
+/// Whether member `i` always produces a value: unconditional, and either a
+/// wire member or a derived one whose expression divides by nothing and
+/// whose operands are all always-present themselves.
+fn always_present(items: &[MemberSpec<'_>], i: usize) -> bool {
+    let m = &items[i];
+    if m.if_.is_some() {
+        return false;
+    }
+    match m.expr {
+        None => true,
+        Some(e) => {
+            !e.has_div()
+                && e.members().iter().all(|n| {
+                    items[..i]
+                        .iter()
+                        .position(|s| s.name == *n)
+                        .is_some_and(|j| always_present(items, j))
+                })
+        }
+    }
 }
 
 /// FZ018: capped variable members (`u8[N]`/`string[N]` plus `length`) have
@@ -529,9 +556,10 @@ fn length_checks(cx: &mut Ctx<'_>, owner: &str, kind: &str, items: &[MemberSpec<
         }
         match length {
             LenSource::RestOfPacket => {
-                if i + 1 != items.len()
+                if items[i + 1..].iter().any(|m| m.expr.is_none())
                     || items[..i].iter().any(|m| {
-                        m.offset_bits as u64 + m.ty.bits() as u64 > item.offset_bits as u64
+                        m.expr.is_none()
+                            && m.offset_bits as u64 + m.ty.bits() as u64 > item.offset_bits as u64
                     })
                 {
                     cx.error(
@@ -548,6 +576,7 @@ fn length_checks(cx: &mut Ctx<'_>, owner: &str, kind: &str, items: &[MemberSpec<
                         if matches!(src.ty, DataType::Uint(_))
                             && src.length.is_none()
                             && src.if_.is_none()
+                            && src.expr.is_none()
                             && src.offset_bits as u64 + src.ty.bits() as u64
                                 <= item.offset_bits as u64 => {}
                     Some(_) => cx.error(
@@ -589,14 +618,20 @@ fn cond_checks(
     length_bytes: Option<u32>,
 ) {
     let end = |m: &MemberSpec<'_>| m.offset_bits as u64 + m.ty.bits() as u64;
-    let wire_end = items.iter().map(&end).max().unwrap_or(0);
+    // Derived members have no wire end — only wire members close the span.
+    let wire_end = items
+        .iter()
+        .filter(|m| m.expr.is_none())
+        .map(&end)
+        .max()
+        .unwrap_or(0);
     for (i, item) in items.iter().enumerate() {
         let Some(cond) = item.if_ else { continue };
         let path = format!("{owner}.{kind}[{}]", item.name);
         if id.is_some_and(|id| id.field == item.name) {
             cx.error("FZ019", &path, "the id member cannot be conditional".into());
         }
-        if length_bytes.is_some() && end(item) == wire_end {
+        if length_bytes.is_some() && item.expr.is_none() && end(item) == wire_end {
             cx.error(
                 "FZ019",
                 &path,
@@ -604,9 +639,29 @@ fn cond_checks(
                     .into(),
             );
         }
-        let src = items[..i].iter().find(|m| m.name == cond.member.as_str());
+        let src = items[..i]
+            .iter()
+            .enumerate()
+            .find(|(_, m)| m.name == cond.member.as_str());
         match src {
-            Some(src) if end(src) <= item.offset_bits as u64 => {
+            // The source's span must end before a *wire* member's span; a
+            // derived member has no wire position — declaration order is
+            // its ordering, which `items[..i]` already enforced.
+            Some((_, src))
+                if item.expr.is_none()
+                    && src.expr.is_none()
+                    && end(src) > item.offset_bits as u64 =>
+            {
+                cx.error(
+                    "FZ019",
+                    &path,
+                    format!(
+                        "condition source `{}` must end before this member on the wire",
+                        cond.member
+                    ),
+                );
+            }
+            Some((j, src)) => {
                 if !matches!(src.ty, DataType::Uint(_) | DataType::Int(_)) {
                     cx.error(
                         "FZ019",
@@ -623,6 +678,15 @@ fn cond_checks(
                         &path,
                         format!("condition source `{}` is itself conditional", cond.member),
                     );
+                } else if !always_present(items, j) {
+                    cx.error(
+                        "FZ019",
+                        &path,
+                        format!(
+                            "condition source `{}` is derived and can be absent",
+                            cond.member
+                        ),
+                    );
                 } else {
                     let (lo, hi) = src.ty.raw_range();
                     let v = cond.value as f64;
@@ -635,14 +699,6 @@ fn cond_checks(
                     }
                 }
             }
-            Some(_) => cx.error(
-                "FZ019",
-                &path,
-                format!(
-                    "condition source `{}` must end before this member on the wire",
-                    cond.member
-                ),
-            ),
             None => cx.error(
                 "FZ019",
                 &path,
@@ -651,6 +707,68 @@ fn cond_checks(
                     cond.member
                 ),
             ),
+        }
+    }
+}
+
+/// FZ020: a derived member (`expr = "rate * count"`) computes an integer
+/// from earlier members' raws — its own type is integer (the result
+/// saturates into it), every operand names an earlier integer member
+/// (`u64` excluded — its domain overflows the i64 arithmetic), and the
+/// dispatch `id` member cannot be derived.
+fn expr_checks(
+    cx: &mut Ctx<'_>,
+    owner: &str,
+    kind: &str,
+    items: &[MemberSpec<'_>],
+    id: Option<&IdMatch>,
+) {
+    for (i, item) in items.iter().enumerate() {
+        let Some(e) = item.expr else { continue };
+        let path = format!("{owner}.{kind}[{}]", item.name);
+        if !matches!(item.ty, DataType::Uint(_) | DataType::Int(_)) {
+            cx.error(
+                "FZ020",
+                &path,
+                format!(
+                    "a derived member's type must be an integer; found {}",
+                    item.ty
+                ),
+            );
+        }
+        if item.length.is_some() {
+            cx.error(
+                "FZ020",
+                &path,
+                "a derived member takes no `length` — it is not on the wire".into(),
+            );
+        }
+        if id.is_some_and(|id| id.field == item.name) {
+            cx.error("FZ020", &path, "the id member cannot be derived".into());
+        }
+        for n in e.members() {
+            match items[..i].iter().find(|m| m.name == n) {
+                Some(src) => match src.ty {
+                    DataType::Uint(64) => cx.error(
+                        "FZ020",
+                        &path,
+                        format!(
+                            "operand `{n}` is u64 — its domain exceeds the i64 derived arithmetic"
+                        ),
+                    ),
+                    DataType::Uint(_) | DataType::Int(_) => {}
+                    _ => cx.error(
+                        "FZ020",
+                        &path,
+                        format!("operand `{n}` is {}; it must be an integer member", src.ty),
+                    ),
+                },
+                None => cx.error(
+                    "FZ020",
+                    &path,
+                    format!("operand `{n}` is not an earlier member"),
+                ),
+            }
         }
     }
 }
@@ -751,8 +869,11 @@ fn packets(cx: &mut Ctx<'_>) {
                 );
             }
             let end = f.offset_bits as u64 + f.ty.bits() as u64;
-            max_end = max_end.max(end);
-            if let Some(len) = p.length_bytes {
+            // A derived member carries no wire span.
+            if f.expr.is_none() {
+                max_end = max_end.max(end);
+            }
+            if let (Some(len), true) = (p.length_bytes, f.expr.is_none()) {
                 if end > len as u64 * 8 {
                     cx.error(
                         "FZ004",
@@ -850,16 +971,19 @@ fn packets(cx: &mut Ctx<'_>) {
                 ty: f.ty,
                 length: f.length.as_ref(),
                 if_: f.if_.as_ref(),
+                expr: f.expr.as_ref(),
             })
             .collect();
         length_checks(cx, &path, "field", &specs);
         cond_checks(cx, &path, "field", &specs, p.id.as_ref(), p.length_bytes);
+        expr_checks(cx, &path, "field", &specs, p.id.as_ref());
         overlap_checks(
             cx,
             &path,
             "field",
             p.fields
                 .iter()
+                .filter(|f| f.expr.is_none())
                 .map(|f| (f.name.as_str(), f.offset_bits, f.ty.bits())),
         );
     }
@@ -992,6 +1116,7 @@ fn commands(cx: &mut Ctx<'_>) {
                 ty: a.ty,
                 length: a.length.as_ref(),
                 if_: a.if_.as_ref(),
+                expr: None,
             })
             .collect();
         length_checks(cx, &path, "arg", &specs);
@@ -1190,6 +1315,144 @@ length_bytes = 3
         assert!(
             got.iter()
                 .any(|(c, sev, _)| *c == "FZ019" && *sev == Severity::Warning),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn derived_members() {
+        let pkt = |fields: &str| {
+            alloc::format!(
+                "{HEAD}
+[[packet]]
+name = \"P\"
+apid = 0x40
+{fields}"
+            )
+        };
+        // Derived members over earlier integer members — incl. a chain and
+        // a derived condition source — are clean.
+        let got = codes(&pkt(r#"  [[packet.field]]
+  name = "mode"
+  offset_bits = 0
+  type = "u8"
+  [[packet.field]]
+  name = "rate"
+  offset_bits = 8
+  type = "u16"
+  [[packet.field]]
+  name = "volume"
+  type = "u32"
+  expr = "rate * 2 + mode"
+  [[packet.field]]
+  name = "half"
+  type = "i16"
+  expr = "(rate - mode) / 2"
+  [[packet.field]]
+  name = "double"
+  type = "u16"
+  expr = "volume - rate"
+  [[packet.field]]
+  name = "tail"
+  offset_bits = 24
+  type = "u8"
+  if = "volume > 0"
+"#));
+        assert_eq!(got, [], "{got:?}");
+
+        let bad = |fields: &str| codes(&pkt(fields));
+        // A float member cannot be derived.
+        let got = bad(r#"  [[packet.field]]
+  name = "a"
+  offset_bits = 0
+  type = "u8"
+  [[packet.field]]
+  name = "x"
+  type = "f32"
+  expr = "a * 2"
+"#);
+        assert!(got.iter().any(|(c, _, _)| *c == "FZ020"), "{got:?}");
+        // Operands must be earlier members.
+        let got = bad(r#"  [[packet.field]]
+  name = "x"
+  type = "u16"
+  expr = "later * 2"
+  [[packet.field]]
+  name = "later"
+  offset_bits = 0
+  type = "u8"
+"#);
+        assert!(got.iter().any(|(c, _, _)| *c == "FZ020"), "{got:?}");
+        // …integer members.
+        let got = bad(r#"  [[packet.field]]
+  name = "s"
+  offset_bits = 0
+  type = "f32"
+  [[packet.field]]
+  name = "x"
+  type = "u16"
+  expr = "s * 2"
+"#);
+        assert!(got.iter().any(|(c, _, _)| *c == "FZ020"), "{got:?}");
+        // …and within the i64 domain (u64 is excluded).
+        let got = bad(r#"  [[packet.field]]
+  name = "wide"
+  offset_bits = 0
+  type = "u64"
+  [[packet.field]]
+  name = "x"
+  type = "u16"
+  expr = "wide + 1"
+"#);
+        assert!(got.iter().any(|(c, _, _)| *c == "FZ020"), "{got:?}");
+        // The id member cannot be derived.
+        let got = codes(&alloc::format!(
+            "{HEAD}
+[[packet]]
+name = \"P\"
+apid = 0x41
+id = {{ field = \"x\", value = 1 }}
+  [[packet.field]]
+  name = \"s\"
+  offset_bits = 0
+  type = \"u8\"
+  [[packet.field]]
+  name = \"x\"
+  type = \"u8\"
+  expr = \"s + 1\"
+"
+        ));
+        assert!(got.iter().any(|(c, _, _)| *c == "FZ020"), "{got:?}");
+        // A maybe-absent derived member cannot source a condition.
+        let got = bad(r#"  [[packet.field]]
+  name = "a"
+  offset_bits = 0
+  type = "u8"
+  [[packet.field]]
+  name = "d"
+  type = "u8"
+  expr = "a / a"
+  [[packet.field]]
+  name = "x"
+  offset_bits = 8
+  type = "u8"
+  if = "d == 1"
+"#);
+        assert!(got.iter().any(|(c, _, _)| *c == "FZ019"), "{got:?}");
+        // A conditional derived member is legal; its condition still
+        // validates (FZ019 covers the source).
+        let got = bad(r#"  [[packet.field]]
+  name = "a"
+  offset_bits = 0
+  type = "u8"
+  [[packet.field]]
+  name = "d"
+  type = "i16"
+  expr = "a - 4"
+  if = "a != 0"
+"#);
+        assert!(
+            !got.iter().any(|(c, _, _)| *c == "FZ019" || *c == "FZ020"),
             "{got:?}"
         );
     }
