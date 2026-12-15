@@ -43,6 +43,7 @@ pub mod lint;
 pub mod locate;
 pub mod model;
 pub mod report;
+pub mod sig;
 pub mod sim;
 pub mod spp;
 pub mod time;

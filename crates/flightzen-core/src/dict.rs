@@ -679,7 +679,44 @@ fn command(v: &Value, i: usize) -> R<Command> {
     })
 }
 
-const ROOT_KEYS: &[&str] = &["mission", "calibration", "packet", "command", "import"];
+const ROOT_KEYS: &[&str] = &[
+    "mission",
+    "calibration",
+    "packet",
+    "command",
+    "import",
+    "signature",
+];
+
+/// `[signature]` — Ed25519 provenance over the dictionary's canonical form
+/// (everything but this table, as `to_string` emits it). `signer` and
+/// `value` are lowercase hex, 64 and 128 characters.
+fn signature(v: Option<&Value>, path: &str) -> R<Option<Signature>> {
+    let Some(v) = v else { return Ok(None) };
+    let o = Obj::new(v, path.into(), &["signer", "value"])?;
+    let take = |key: &str, want: usize| -> R<[u8; 64]> {
+        let s = o.req_str(key)?;
+        let b = crate::hex::decode(&s).map_err(|e| DictError {
+            line: None,
+            path: o.path.clone(),
+            message: e.message.into(),
+        })?;
+        if b.len() != want {
+            return err(
+                &o.path,
+                format!("`{key}` must be {want} bytes of hex ({} found)", b.len()),
+            );
+        }
+        let mut out = [0u8; 64];
+        out[..want].copy_from_slice(&b);
+        Ok(out)
+    };
+    let signer = take("signer", 32)?;
+    let value = take("value", 64)?;
+    let mut s = [0u8; 32];
+    s.copy_from_slice(&signer[..32]);
+    Ok(Some(Signature { signer: s, value }))
+}
 
 /// Converts a parsed TOML root table into a [`Dictionary`].
 ///
@@ -744,6 +781,7 @@ pub fn from_table(root: &Table) -> R<Dictionary> {
         calibrations,
         packets,
         commands,
+        signature: signature(root.get("signature"), "signature")?,
     })
 }
 
@@ -844,6 +882,7 @@ fn compose_at(
         calibrations: Vec::new(),
         packets: Vec::new(),
         commands: Vec::new(),
+        signature: None, // each file signs itself; the merged view is unsigned
     };
     let imports = core::mem::take(&mut d.imports);
     for imp in &imports {
@@ -1138,6 +1177,12 @@ pub fn to_string(d: &Dictionary) -> String {
             w.opt_s("description", &a.description);
         }
     }
+    if let Some(s) = &d.signature {
+        w.indent = "";
+        w.out.push_str("\n[signature]\n");
+        w.s("signer", &crate::hex::encode(&s.signer));
+        w.s("value", &crate::hex::encode(&s.value));
+    }
     w.out
 }
 
@@ -1157,6 +1202,12 @@ pub fn to_string(d: &Dictionary) -> String {
 pub fn reformat(src: &str) -> R<String> {
     let d = from_str(src)?;
     Ok(merge_comments(src, &to_string(&d)))
+}
+
+/// Canonical text of `d` with `src`'s comments merged back — the variant of
+/// [`reformat`] for a model the caller changed (e.g. signing).
+pub fn reformat_model(src: &str, d: &Dictionary) -> String {
+    merge_comments(src, &to_string(d))
 }
 
 /// Which TOML string mode the scanner is in after each line.
@@ -1765,5 +1816,36 @@ apid = 0x060
         let e = compose(SAT, "sat.flightzen", &mut fs(&[])).unwrap_err();
         assert!(e.path.contains("import"), "{e}");
         assert!(e.message.contains("not found"), "{e}");
+    }
+
+    #[test]
+    fn signature_table_parses_and_validates() {
+        let signer = "00".repeat(32);
+        let value = "11".repeat(64);
+        let src = format!(
+            "[mission]\nname = \"S\"\nversion = \"1.0.0\"\nendianness = \"big\"\n\
+             \n[signature]\nsigner = \"{signer}\"\nvalue = \"{value}\"\n"
+        );
+        let d = from_str(&src).unwrap();
+        let s = d.signature.unwrap();
+        assert_eq!(s.signer[0], 0);
+        assert_eq!(s.value[63], 0x11);
+        // the writer emits it last, exactly once
+        let text = to_string(&d);
+        assert_eq!(text.matches("[signature]").count(), 1);
+        assert!(text.trim_end().ends_with(&format!("\"{value}\"")));
+
+        // malformed pieces each fail to parse
+        let cases = [
+            src.replace(&signer, "zz"),
+            src.replace(&value, "zz"),
+            src.replace(&signer, &"00".repeat(31)),
+            src.replace(&value, &"11".repeat(63)),
+            format!("{src}\n[signature.extra]\nnope = 1\n"),
+            src.replace("signer", "signer_extra"),
+        ];
+        for (i, c) in cases.iter().enumerate() {
+            assert!(from_str(c).is_err(), "case {i} must fail");
+        }
     }
 }

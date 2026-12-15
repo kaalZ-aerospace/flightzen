@@ -108,6 +108,10 @@ pub const RULES: &[(&str, &str)] = &[
         "FZ021",
         "dimensional warning: `unit` outside the vocabulary, a dimensioned `length` source, or `expr` units inconsistent with the declared member unit",
     ),
+    (
+        "FZ022",
+        "invalid `[signature]`: the dictionary's canonical form does not verify under the embedded Ed25519 signature",
+    ),
 ];
 
 /// FZ016: `id` must name an unsigned integer field/argument of the same
@@ -176,6 +180,7 @@ impl Ctx<'_> {
 /// output is deterministic.
 pub fn lint(d: &Dictionary) -> Vec<Diagnostic> {
     let mut cx = Ctx { d, out: Vec::new() };
+    signature(&mut cx);
     mission(&mut cx);
     calibrations(&mut cx);
     packets(&mut cx);
@@ -184,6 +189,16 @@ pub fn lint(d: &Dictionary) -> Vec<Diagnostic> {
         (a.severity, &a.path, a.code, &a.message).cmp(&(b.severity, &b.path, b.code, &b.message))
     });
     cx.out
+}
+
+/// FZ022: an embedded `[signature]` that does not verify means the file was
+/// edited after signing — an error, not a warning.
+fn signature(cx: &mut Ctx<'_>) {
+    if cx.d.signature.is_some() {
+        if let Err(msg) = crate::sig::verify_dictionary(cx.d) {
+            cx.error("FZ022", "signature", msg.into());
+        }
+    }
 }
 
 fn mission(cx: &mut Ctx<'_>) {
@@ -1237,6 +1252,7 @@ pub fn error_count(diags: &[Diagnostic]) -> usize {
 mod tests {
     use super::*;
     use crate::dict::from_str;
+    use alloc::string::ToString as _;
 
     fn codes(src: &str) -> Vec<(&'static str, Severity, String)> {
         let d = from_str(src).unwrap();
@@ -1753,5 +1769,31 @@ apid = 0x10
         // Errors sort before warnings.
         let first_warn = got.iter().position(|x| x.1 == Severity::Warning).unwrap();
         assert!(got[first_warn..].iter().all(|x| x.1 == Severity::Warning));
+    }
+
+    #[test]
+    fn signature_findings() {
+        let src = alloc::format!(
+            "{HEAD}
+[[packet]]
+name = \"A\"
+apid = 0x10
+  [[packet.field]]
+  name = \"v\"
+  offset_bits = 0
+  type = \"u8\"
+"
+        );
+        let mut d = from_str(&src).unwrap();
+        crate::sig::sign_dictionary(&mut d, &[9u8; 32]);
+        // a valid signature is silent
+        assert_eq!(lint(&d), []);
+        // any semantic edit after signing is an FZ022 error
+        d.packets[0].fields[0].offset_bits = 8;
+        let got: Vec<(&'static str, Severity, String)> = lint(&d)
+            .into_iter()
+            .map(|x| (x.code, x.severity, x.path))
+            .collect();
+        assert_eq!(got, [("FZ022", Severity::Error, "signature".to_string())]);
     }
 }

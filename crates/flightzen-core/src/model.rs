@@ -25,6 +25,18 @@ use core::fmt;
 /// Version of the dictionary model in this crate.
 pub const MODEL_VERSION: &str = "0";
 
+/// An embedded Ed25519 signature — the `[signature]` top-level table. The
+/// signature covers the dictionary's canonical form (everything but this
+/// table, as the writer emits it), so `fmt` and comment edits stay valid
+/// while any semantic change breaks it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Signature {
+    /// The Ed25519 public key of whoever signed.
+    pub signer: [u8; 32],
+    /// The 64-byte signature (`R || s`).
+    pub value: [u8; 64],
+}
+
 /// A complete dictionary: one mission, its telemetry packets, its commands and
 /// its shared calibrations.
 #[derive(Debug, Clone, PartialEq)]
@@ -39,6 +51,9 @@ pub struct Dictionary {
     pub calibrations: Vec<NamedCalibration>,
     pub packets: Vec<Packet>,
     pub commands: Vec<Command>,
+    /// Provenance signature (`sig::sign_dictionary`); dropped on `compose` —
+    /// each file signs itself.
+    pub signature: Option<Signature>,
 }
 
 impl Dictionary {

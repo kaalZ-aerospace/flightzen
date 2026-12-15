@@ -517,6 +517,7 @@ pub fn dictionary() -> impl Strategy<Value = Dictionary> {
                 packets,
                 commands,
                 imports,
+                signature: None,
             },
         )
 }

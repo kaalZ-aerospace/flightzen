@@ -1834,6 +1834,7 @@ pub fn import(text: &str, opts: XtceOptions) -> Result<Imported, XtceError> {
             calibrations: Vec::new(),
             packets,
             commands,
+            signature: None,
         },
         notes: cx.notes,
     })

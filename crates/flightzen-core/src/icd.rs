@@ -512,6 +512,7 @@ pub fn import_rows(rows: &[Vec<String>], mission: MissionInfo) -> Result<Importe
             calibrations: Vec::new(),
             packets,
             commands,
+            signature: None,
         },
         notes,
     })

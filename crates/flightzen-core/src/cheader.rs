@@ -1864,6 +1864,7 @@ pub fn import(files: &[Source<'_>], opts: CHeaderOptions) -> Result<Imported, CH
             calibrations: Vec::new(),
             packets,
             commands,
+            signature: None,
         },
         notes,
     })

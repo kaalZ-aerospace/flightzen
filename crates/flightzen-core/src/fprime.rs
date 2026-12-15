@@ -746,6 +746,7 @@ pub fn import(text: &str, opts: FprimeOptions) -> Result<Imported, FprimeError> 
             calibrations: Vec::new(),
             packets,
             commands,
+            signature: None,
         },
         notes: cx.notes,
     })

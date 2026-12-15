@@ -810,6 +810,7 @@ pub fn import(sources: &[Source<'_>], opts: EdsOptions) -> Result<Imported, EdsE
             calibrations: Vec::new(),
             packets,
             commands: Vec::new(),
+            signature: None,
         },
         notes: cx.notes,
     })
