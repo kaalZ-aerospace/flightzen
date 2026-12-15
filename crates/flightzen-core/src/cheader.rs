@@ -1846,6 +1846,7 @@ pub fn import(files: &[Source<'_>], opts: CHeaderOptions) -> Result<Imported, CH
     }
     Ok(Imported {
         dictionary: Dictionary {
+            imports: Vec::new(),
             mission: Mission {
                 name: opts.name,
                 version: opts.version,

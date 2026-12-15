@@ -29,6 +29,11 @@ pub const MODEL_VERSION: &str = "0";
 #[derive(Debug, Clone, PartialEq)]
 pub struct Dictionary {
     pub mission: Mission,
+    /// Other `.flightzen` files this one imports (`import = […]` at the top
+    /// level) — paths as written, relative to this file. Their calibrations,
+    /// packets and commands merge before this file's own; `dict::compose`
+    /// performs the merge.
+    pub imports: Vec<String>,
     /// Named calibrations, referenced from fields and arguments by name.
     pub calibrations: Vec<NamedCalibration>,
     pub packets: Vec<Packet>,

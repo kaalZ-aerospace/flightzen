@@ -494,6 +494,7 @@ pub fn import_rows(rows: &[Vec<String>], mission: MissionInfo) -> Result<Importe
     }
     Ok(Imported {
         dictionary: Dictionary {
+            imports: Vec::new(),
             mission: Mission {
                 name: mission.name,
                 version: mission.version,

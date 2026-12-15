@@ -604,9 +604,12 @@ fn command(v: &Value, i: usize) -> R<Command> {
     })
 }
 
-const ROOT_KEYS: &[&str] = &["mission", "calibration", "packet", "command"];
+const ROOT_KEYS: &[&str] = &["mission", "calibration", "packet", "command", "import"];
 
 /// Converts a parsed TOML root table into a [`Dictionary`].
+///
+/// The `import` list lands in [`Dictionary::imports`] without resolving —
+/// members here are only the file's own. [`compose`] performs the merge.
 pub fn from_table(root: &Table) -> R<Dictionary> {
     for k in root.keys() {
         if !ROOT_KEYS.contains(&k) {
@@ -615,6 +618,25 @@ pub fn from_table(root: &Table) -> R<Dictionary> {
     }
     let Some(m) = root.get("mission") else {
         return err("", "missing [mission] table");
+    };
+    let imports = match root.get("import") {
+        None => Vec::new(),
+        Some(Value::Array(a)) => {
+            let mut v = Vec::with_capacity(a.len());
+            for (i, e) in a.iter().enumerate() {
+                match e.as_str() {
+                    Some(s) if !s.is_empty() => v.push(s.to_string()),
+                    _ => return err(&format!("import[{i}]"), "expected a dictionary path string"),
+                }
+            }
+            v
+        }
+        Some(_) => {
+            return err(
+                "import",
+                "expected an array of paths (`import = [\"shared/base.flightzen\"]`)",
+            )
+        }
     };
     let mission = mission(m)?;
     let arr = |k: &str| -> R<&[Value]> {
@@ -643,10 +665,141 @@ pub fn from_table(root: &Table) -> R<Dictionary> {
     }
     Ok(Dictionary {
         mission,
+        imports,
         calibrations,
         packets,
         commands,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Composition: `import = ["other.flightzen", …]`
+
+/// One component already merged via `import`, for cycle and duplicate checks.
+fn norm_path(p: &str) -> String {
+    // Textual only — `.`/`..` segments collapse, `\` is a separator, and a
+    // `C:` drive prefix counts as absolute. Not a filesystem canonicalization.
+    let abs = p.starts_with('/')
+        || (p.len() >= 2 && p.as_bytes()[1] == b':' && p[2..].starts_with(['/', '\\']));
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in p.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    format!("{}{}", if abs { "/" } else { "" }, parts.join("/"))
+}
+
+/// Parent directory of a normalized path (`""` when it has none).
+fn dir_of(p: &str) -> String {
+    match p.rfind('/') {
+        Some(i) => p[..i].to_string(),
+        None => String::new(),
+    }
+}
+
+/// `base` joined with an import path (absolute imports win).
+fn join_path(base: &str, imp: &str) -> String {
+    let is_abs = imp.starts_with('/')
+        || (imp.len() >= 2 && imp.as_bytes()[1] == b':' && imp[2..].starts_with(['/', '\\']));
+    if is_abs || base.is_empty() {
+        norm_path(imp)
+    } else {
+        norm_path(&format!("{base}/{imp}"))
+    }
+}
+
+/// Materializes the fragment's mission endianness on members that did not
+/// spell one — imported bytes keep the meaning the fragment's author gave
+/// them, whatever the host mission's default is. Members ≤ 8 bits per element
+/// and strings have no endianness to preserve.
+fn fix_member_endianness(m: &mut Dictionary, endian: Endianness) {
+    let fix = |e: &mut Option<Endianness>, ty: DataType| {
+        if e.is_none() && !ty.is_text() && ty.elem_dtype().bits() > 8 {
+            *e = Some(endian);
+        }
+    };
+    for f in m.packets.iter_mut().flat_map(|p| p.fields.iter_mut()) {
+        fix(&mut f.endianness, f.ty);
+    }
+    for a in m.commands.iter_mut().flat_map(|c| c.args.iter_mut()) {
+        fix(&mut a.endianness, a.ty);
+    }
+}
+
+/// Parses `src` and merges its `import` list, transitively: each imported
+/// file's calibrations, packets and commands land before the importing
+/// file's own, in `import` order. `path` is where `src` came from — relative
+/// imports resolve against its directory — and `read` maps a resolved path
+/// to file text or an error message.
+///
+/// A file imported twice (a diamond) merges once; a file that imports itself
+/// through a cycle is a load error naming the cycle. Imported members keep
+/// their declared semantics — endianness defaults from their own file's
+/// mission, not the host's. Lint then checks the merged dictionary, so
+/// duplicate names and APID collisions across files are findings like any
+/// other.
+pub fn compose(
+    src: &str,
+    path: &str,
+    read: &mut dyn FnMut(&str) -> Result<String, String>,
+) -> R<Dictionary> {
+    let mut seen = alloc::collections::BTreeSet::new();
+    let mut stack = Vec::new();
+    compose_at(src, path, read, &mut seen, &mut stack)
+}
+
+fn compose_at(
+    src: &str,
+    path: &str,
+    read: &mut dyn FnMut(&str) -> Result<String, String>,
+    seen: &mut alloc::collections::BTreeSet<String>,
+    stack: &mut Vec<String>,
+) -> R<Dictionary> {
+    let mut d = from_str(src)?;
+    stack.push(norm_path(path));
+    let base = dir_of(&norm_path(path));
+    let mut merged = Dictionary {
+        mission: d.mission.clone(),
+        imports: Vec::new(),
+        calibrations: Vec::new(),
+        packets: Vec::new(),
+        commands: Vec::new(),
+    };
+    let imports = core::mem::take(&mut d.imports);
+    for imp in &imports {
+        let sub_path = join_path(&base, imp);
+        if stack.iter().any(|p| p == &sub_path) {
+            let mut cyc = stack.clone();
+            cyc.push(sub_path);
+            return err("import", format!("import cycle: {}", cyc.join(" -> ")));
+        }
+        if !seen.insert(sub_path.clone()) {
+            continue; // merged already through another route
+        }
+        let text = read(&sub_path).map_err(|e| DictError {
+            line: None,
+            path: format!("import[{imp}]"),
+            message: e,
+        })?;
+        let mut sub = compose_at(&text, &sub_path, read, seen, stack)?;
+        let sub_endian = sub.mission.endianness;
+        fix_member_endianness(&mut sub, sub_endian);
+        merged.calibrations.append(&mut sub.calibrations);
+        merged.packets.append(&mut sub.packets);
+        merged.commands.append(&mut sub.commands);
+    }
+    stack.pop();
+    merged.calibrations.append(&mut d.calibrations);
+    merged.packets.append(&mut d.packets);
+    merged.commands.append(&mut d.commands);
+    // The merged result is self-contained: its members are already inlined,
+    // so it must not re-import on a future load.
+    Ok(merged)
 }
 
 // ---------------------------------------------------------------------------
@@ -728,6 +881,10 @@ pub fn to_string(d: &Dictionary) -> String {
         out: String::new(),
         indent: "",
     };
+    if !d.imports.is_empty() {
+        let paths: Vec<String> = d.imports.iter().map(|p| toml::quote(p)).collect();
+        let _ = writeln!(w.out, "import = [{}]\n", paths.join(", "));
+    }
     w.out.push_str("[mission]\n");
     let m = &d.mission;
     w.s("name", &m.name);
@@ -1235,5 +1392,140 @@ apid = 0x064
         assert!(from_str(&bad).is_err());
         let bad = SPEC.replace("1.4.0", "1.4");
         assert!(from_str(&bad).is_err());
+    }
+
+    // ---- composition: `import = [...]` ------------------------------------
+
+    fn fs<'a>(files: &'a [(&'a str, &'a str)]) -> impl FnMut(&str) -> Result<String, String> + 'a {
+        move |p| {
+            files
+                .iter()
+                .find(|(n, _)| *n == p)
+                .map(|(_, t)| t.to_string())
+                .ok_or_else(|| format!("{p}: not found"))
+        }
+    }
+
+    const CALS: &str = r#"
+[mission]
+name = "SHARED"
+version = "1.0.0"
+endianness = "big"
+
+[[calibration]]
+name = "volts"
+kind = "poly"
+coeffs = [0.0, 0.001]
+"#;
+
+    const BUS: &str = r#"
+[mission]
+name = "BUS"
+version = "1.0.0"
+endianness = "little"
+
+[[packet]]
+name = "BUS_HK"
+apid = 0x050
+  [[packet.field]]
+  name = "counter"
+  offset_bits = 0
+  type = "u16"
+  [[packet.field]]
+  name = "raw"
+  offset_bits = 16
+  type = "u8"
+"#;
+
+    const SAT: &str = r#"
+import = ["shared/cals.flightzen", "bus.flightzen"]
+
+[mission]
+name = "SAT"
+version = "2.0.0"
+endianness = "big"
+
+[[packet]]
+name = "SAT_HK"
+apid = 0x060
+  [[packet.field]]
+  name = "voltage"
+  offset_bits = 0
+  type = "u16"
+  calibration = "volts"
+"#;
+
+    #[test]
+    fn import_parses_without_merging() {
+        let d = from_str(SAT).unwrap();
+        assert_eq!(d.imports, ["shared/cals.flightzen", "bus.flightzen"]);
+        // from_str alone is file-local: the imported packet is not here.
+        assert_eq!(d.packets.len(), 1);
+        // Round-trips through canonical text.
+        assert!(
+            to_string(&d).starts_with("import = [\"shared/cals.flightzen\", \"bus.flightzen\"]")
+        );
+        assert_eq!(from_str(&to_string(&d)).unwrap(), d);
+    }
+
+    #[test]
+    fn compose_merges_in_import_order() {
+        let files = [
+            ("shared/cals.flightzen", CALS),
+            ("bus.flightzen", BUS),
+            ("sat.flightzen", SAT),
+        ];
+        let d = compose(SAT, "sat.flightzen", &mut fs(&files)).unwrap();
+        assert_eq!(d.mission.name, "SAT");
+        assert_eq!(d.calibrations.len(), 1);
+        assert_eq!(
+            d.packets
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            ["BUS_HK", "SAT_HK"]
+        );
+        // The imported calibration is visible to the host's own fields.
+        assert!(d.calibration("volts").is_some());
+    }
+
+    #[test]
+    fn compose_keeps_fragment_endianness() {
+        let files = [
+            ("shared/cals.flightzen", CALS),
+            ("bus.flightzen", BUS),
+            ("sat.flightzen", SAT),
+        ];
+        let d = compose(SAT, "sat.flightzen", &mut fs(&files)).unwrap();
+        let bus = &d.packets[0];
+        assert_eq!(bus.name, "BUS_HK");
+        // The little-endian fragment's multi-octet member is materialized;
+        // the u8 member needs none.
+        assert_eq!(bus.fields[0].endianness, Some(Endianness::Little));
+        assert_eq!(bus.fields[1].endianness, None);
+        // The host's own member stays untouched.
+        assert_eq!(d.packets[1].fields[0].endianness, None);
+    }
+
+    #[test]
+    fn compose_dedups_diamonds_and_reports_cycles() {
+        let a = "import = [\"b\", \"c\"]\n[mission]\nname = \"A\"\nversion = \"1.0.0\"\nendianness = \"big\"\n";
+        let d = "[mission]\nname = \"D\"\nversion = \"1.0.0\"\nendianness = \"big\"\n[[packet]]\nname = \"P\"\napid = 1\n";
+        let b = "import = [\"d\"]\n[mission]\nname = \"B\"\nversion = \"1.0.0\"\nendianness = \"big\"\n";
+        let c = "import = [\"d\"]\n[mission]\nname = \"C\"\nversion = \"1.0.0\"\nendianness = \"big\"\n";
+        let files = [("a", a), ("b", b), ("c", c), ("d", d)];
+        let d2 = compose(a, "a", &mut fs(&files)).unwrap();
+        assert_eq!(d2.packets.len(), 1, "diamond import merged `d` twice");
+
+        // Cycle: a -> b -> a.
+        let b2 = b.replace("[\"d\"]", "[\"a\"]");
+        let files = [("a", a), ("b", &b2), ("c", c), ("d", d)];
+        let e = compose(a, "a", &mut fs(&files)).unwrap_err();
+        assert!(e.message.contains("cycle"), "{e}");
+
+        // Missing file names the import that failed.
+        let e = compose(SAT, "sat.flightzen", &mut fs(&[])).unwrap_err();
+        assert!(e.path.contains("import"), "{e}");
+        assert!(e.message.contains("not found"), "{e}");
     }
 }

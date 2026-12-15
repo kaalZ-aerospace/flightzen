@@ -1319,6 +1319,7 @@ pub fn import(text: &str, opts: XtceOptions) -> Result<Imported, XtceError> {
     }
     Ok(Imported {
         dictionary: Dictionary {
+            imports: Vec::new(),
             mission: Mission {
                 name,
                 version,

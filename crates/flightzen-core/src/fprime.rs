@@ -728,6 +728,7 @@ pub fn import(text: &str, opts: FprimeOptions) -> Result<Imported, FprimeError> 
 
     Ok(Imported {
         dictionary: Dictionary {
+            imports: Vec::new(),
             mission: Mission {
                 name,
                 version,
