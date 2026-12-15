@@ -41,9 +41,13 @@ Ordered by dependency; each item must keep the harness green.
    member's span may be absent entirely.~~ *shipped* — `if = "<member> <op>
    <int>"`; a wire-last conditional member also emits XTCE's native
    `IncludeCondition`, everything else rides `FlightZen:if` ancillary.
-2. **Derived parameters** — values computed from other members: integer
+2. ~~**Derived parameters** — values computed from other members: integer
    `+ − × ÷` with fixed evaluation order. No floats, no transcendentals —
-   bit-determinism on every surface.
+   bit-determinism on every surface.~~ *shipped* — `expr = "<arithmetic>"`
+   on fields: saturating `i64` `+ - * /` (division truncates toward zero)
+   over earlier members' raws; absent on a zero divisor or absent operand.
+   XTCE rides `FlightZen:expr` + `FlightZen:derived` ancillaries and
+   restores both.
 
 ## Phase 2 — differentiation + credibility
 

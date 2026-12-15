@@ -78,10 +78,11 @@ The same `{ kind = ..., coeffs/points = ... }` shape can be written inline on a 
 | Key | Type | Required | Meaning |
 | :--- | :--- | :-: | :--- |
 | `name` | string | ✓ | Unique within the packet |
-| `offset_bits` | integer | ✓ | Bit offset from the start of application data, MSB-first |
+| `offset_bits` | integer | ✓* | Bit offset from the start of application data, MSB-first — *absent on `expr` members* |
 | `type` | string | ✓ | `u1`–`u64`, `i2`–`i64`, `f32`, `f64`, a fixed array `u8[16]`/`f32[4]` or a fixed string `string[32]` |
 | `length` | string | | Variable member length: `"packet"` or the name of an earlier unsigned-integer member — see below |
 | `if` | string | | Presence condition: `"<member> <op> <int>"` — see below |
+| `expr` | string | | Derived member: `"<arithmetic>"` over earlier members' raws — see below |
 | `endianness` | string | | Override; little-endian fields must be octet-aligned whole octets |
 | `calibration` | string or inline table | | Named or inline calibration |
 | `unit` | string | | Engineering unit |
@@ -140,6 +141,24 @@ wire.
   contradicts `length_bytes` (FZ019). A condition that can never hold —
   `if = "mode == 9"` on a `u2` — lints as a warning.
 
+**Derived members** — `expr = "rate * 2 + mode"` computes a member from
+earlier members' **raw** values instead of reading the wire: the member
+takes no `offset_bits`, `endianness` or `length`, and `type` must be an
+integer (`u1`–`u64`, `i2`–`i64`) that the result saturates into. The
+expression is integer `+ - * /` over member names and integer literals
+(decimal, `0x` hex, `0b` binary), parentheses and unary `-`; `*`/`/` bind
+tighter than `+`/`-` and every operator saturates at `i64` so results are
+bit-identical on every surface — there are no floats, transcendentals or
+NaNs to vary. Division truncates toward zero; a **zero divisor** or an
+**absent operand** makes the member absent (it emits no value, like a
+failed `if`). Operands must be declared earlier and may themselves be
+derived — chains are fine — but a `u64` member cannot be an operand
+(its domain exceeds `i64`). A derived member may carry `if`, `calibration`,
+`unit`, `limits`, `enum` and `description` like any other member, and an
+always-present derived member (no `/`, always-present operands) may serve
+as an `if` source. The `id` member cannot be derived (FZ020). Commands
+have no derived arguments.
+
 ## `[[command]]` (telecommands)
 
 | Key | Required | Meaning |
@@ -151,7 +170,7 @@ wire.
 | `id` | | `{ field = "opcode", value = 512 }`: as for packets, naming one of the command's own arguments |
 | `description` | | Free text |
 
-`[[command.arg]]` takes the same keys as a field except `limits`, plus `range = [min, max]` (engineering) and `default` (engineering).
+`[[command.arg]]` takes the same keys as a field except `limits` and `expr`, plus `range = [min, max]` (engineering) and `default` (engineering).
 
 ## Decode output
 
@@ -198,6 +217,7 @@ Run `flightzen rules` for the list. Codes are stable.
 | FZ017 | Calibration, enum, limits, range, default, endianness or misalignment misused on an array or string member |
 | FZ018 | `length` on a non-octet type, off an octet boundary, `"packet"` not last, or an invalid/ambiguous source member |
 | FZ019 | `if` source is not an earlier always-present integer member, the gated member is the `id`, or a conditional last member contradicts `length_bytes` |
+| FZ020 | `expr` on a non-integer type, an operand that is not an earlier integer member (or is `u64`), or a derived `id` member |
 
 ## Versioning: `flightzen diff`
 

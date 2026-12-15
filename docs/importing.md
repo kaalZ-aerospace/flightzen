@@ -20,6 +20,8 @@ An XTCE 1.3 `DynamicValue` array bound or `Variable` string size becomes `length
 
 An entry's `IncludeCondition` becomes `if = "<member> <op> <int>"` when it is a single raw-value `Comparison` on an earlier member (`useCalibratedValue` unset or false). A calibrated comparison, a `ComparisonList`, a `BooleanExpression` or a `CustomAlgorithm` reports a note instead. The `FlightZen:if` ancillary (which FlightZen writes on every conditional member) carries the same condition for members whose span is occupied regardless — XTCE's `IncludeCondition` only models the last entry's span being absent, and entries after a conditional last entry report a note since their offsets cannot be resolved.
 
+A parameter's `FlightZen:expr` ancillary becomes a derived member (`expr = "…"`, parsed as integer `+ - * /` over earlier members' raws) when its container's `FlightZen:derived` ancillary names it with a declaration index — the splice restores the member at its original position so operand ordering holds. XTCE documents from other tools carry neither ancillary, so a foreign "derived parameter" does not map and no guess is made.
+
 ## C headers
 
 C structs carry the layout but not the APID, so you say which structs are packets. Either put a `@flightzen` line in the comment right before the struct:

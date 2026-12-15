@@ -72,7 +72,9 @@ counts, entries after a dynamically-sized member and multi-dimensional
 arrays report a `note:` instead of importing. Conditional members ride `FlightZen:if` ancillary data, and a conditional
 last member also emits XTCE's native `IncludeCondition` — both restore on
 import, while calibrated or compound match criteria report a `note:`
-instead. A CUC `fine_octets` past 8 implies a time field wider than 64
+instead. Derived members (`expr`) ride a `FlightZen:expr` ancillary on
+the parameter plus `FlightZen:derived` placement lines on the container —
+FlightZen reads them back; other tools see an ordinary parameter. A CUC `fine_octets` past 8 implies a time field wider than 64
 bits, which the model cannot represent and does not round-trip.
 
 ## Interoperability parity
