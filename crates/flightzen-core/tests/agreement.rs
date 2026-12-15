@@ -19,6 +19,7 @@ mod common;
 use common::*;
 use flightzen_core::bits::{self, Raw};
 use flightzen_core::codegen::xtce as gen_xtce;
+use flightzen_core::codegen::{c as gen_c, python as gen_py};
 use flightzen_core::crc::crc16_ccitt;
 use flightzen_core::decode::{Decoder, Event};
 use flightzen_core::diff::{self, Class};
@@ -890,6 +891,34 @@ proptest! {
             p.length_bytes = None;
             p.crc = false;
         }
+
+        // Generated code is total: any lint-clean dictionary generates, and
+        // every distinct unit on an eng-valued member yields exactly one
+        // typedef / `float` subclass (mangle collisions only ever suffix).
+        let h = gen_c::generate(&x);
+        let py = gen_py::generate(&x);
+        let mut units = BTreeSet::new();
+        let mut seen = |unit: &Option<String>, cal: bool, en: bool, ty: DataType| {
+            if unit.is_some() && (cal || !en) && !ty.is_text() {
+                units.insert(unit.clone().unwrap());
+            }
+        };
+        for p in &x.packets {
+            for f in &p.fields {
+                seen(&f.unit, f.calibration.is_some(), !f.enumeration.is_empty(), f.ty);
+            }
+        }
+        for c in &x.commands {
+            for a in &c.args {
+                seen(&a.unit, a.calibration.is_some(), !a.enumeration.is_empty(), a.ty);
+            }
+        }
+        prop_assert_eq!(
+            h.matches("typedef struct { double v; }").count(),
+            units.len(),
+            "C unit typedefs"
+        );
+        prop_assert_eq!(py.matches("(float):").count(), units.len(), "py unit classes");
 
         // XTCE 1.2 and 1.3 exports both round-trip: the 1.3 document states
         // member-sourced tail sizes natively, the 1.2 one leans on ancillary

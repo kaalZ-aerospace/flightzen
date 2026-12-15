@@ -774,3 +774,43 @@ fn lint_and_fmt_take_several_files() {
     assert_eq!(fz(&["fmt", "--write", a, b]).status.code(), Some(0));
     assert_eq!(fz(&["fmt", "--check", a, b]).status.code(), Some(0));
 }
+
+#[test]
+fn sign_keygen_verify_tamper_end_to_end() {
+    let dir = std::env::temp_dir().join(format!("fz-sign-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dict = dir.join("m.flightzen");
+    std::fs::write(
+        &dict,
+        "# mission dictionary — provenance matters\n[mission]\nname = \"sat\"\nversion = \"1.0.0\"\n\n[[packet]]\nname = \"hk\"\napid = 1\nsecondary_header = \"none\"\n  [[packet.field]]\n  name = \"rate\"\n  offset_bits = 0\n  type = \"u16\"\n",
+    )
+    .unwrap();
+    let key_path = dir.join("m.key");
+    let (dict, key) = (dict.to_str().unwrap(), key_path.to_str().unwrap());
+
+    // keygen → sign → verify round trip; comments and fmt survive.
+    let o = fz(&["keygen", key]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert!(stdout(&o).contains("signer = "), "{:?}", stdout(&o));
+    let o = fz(&["sign", dict, "--key", key]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    let signed = std::fs::read_to_string(dict).unwrap();
+    assert!(signed.contains("[signature]"), "{signed}");
+    assert!(signed.contains("# mission dictionary"), "{signed}");
+    let o = fz(&["sign", dict]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert!(stdout(&o).contains("valid signature"), "{}", stdout(&o));
+    assert_eq!(fz(&["fmt", "--write", dict]).status.code(), Some(0));
+    assert_eq!(fz(&["sign", dict]).status.code(), Some(0));
+
+    // Tamper: every dictionary-reading command refuses; lint says FZ022.
+    std::fs::write(dict, signed.replace("u16", "u32")).unwrap();
+    let o = fz(&["sign", dict]);
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    let o = fz(&["lint", dict]);
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    assert!(stdout(&o).contains("FZ022"), "{}", stdout(&o));
+    let o = fz(&["book", dict, "-o", dir.join("b.md").to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(2), "{}", stdout(&o));
+    let _ = std::fs::remove_dir_all(&dir);
+}

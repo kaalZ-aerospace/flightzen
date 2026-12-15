@@ -586,9 +586,10 @@ fn units_are_types_in_generated_code() {
          [[packet.field]]\nname = \"volts\"\noffset_bits = 0\ntype = \"u16\"\n\
          calibration = { kind = \"poly\", coeffs = [0.0, 0.001] }\nunit = \"mV\"\n\n\
          [[packet.field]]\nname = \"rate\"\noffset_bits = 16\ntype = \"u16\"\nunit = \"Hz\"\n\n\
-         [[packet.field]]\nname = \"mode\"\noffset_bits = 32\ntype = \"u8\"\nunit = \"enum\"\n\
+         [[packet.field]]\nname = \"mode\"\noffset_bits = 32\ntype = \"u8\"\nunit = \"Hz\"\n\
          enum = { 0 = \"SAFE\", 1 = \"NOMINAL\" }\n\n\
          [[packet.field]]\nname = \"grid\"\noffset_bits = 40\ntype = \"u8[4]\"\nunit = \"degC\"\n\n\
+         [[packet.field]]\nname = \"reader\"\noffset_bits = 72\ntype = \"u8\"\nunit = \"get\"\n\n\
          [[command]]\nname = \"set_rate\"\napid = 6\nsecondary_header = \"none\"\n\n\
          [[command.arg]]\nname = \"rate\"\noffset_bits = 0\ntype = \"u16\"\nunit = \"Hz\"\n",
     )
@@ -607,9 +608,14 @@ fn units_are_types_in_generated_code() {
         );
         assert!(h.contains(&format!("#define {def}")), "{def}");
     }
-    assert!(!h.contains("sat_enum;"), "unit `enum` has no eng value");
+    // `unit = "get"` collides with the `sat_get` bit-helper: the unit type
+    // is suffixed rather than shadowing it.
+    assert!(h.contains("typedef struct { double v; } sat_get_2;"));
+    assert!(h.contains("sat_get_2 sat_house_reader_eng(const sat_house_t *v)"));
+    assert!(h.contains("static inline uint64_t sat_get("));
     // Calibrated and uncalibrated members both get typed `_eng` accessors;
-    // the enum member (uncalibrated — its value is a label) gets none.
+    // the enum member (uncalibrated — its value is a label) gets none,
+    // even though it shares `Hz` with `rate`.
     assert!(h.contains("sat_mV sat_house_volts_eng(const sat_house_t *v)"));
     assert!(h.contains("sat_Hz sat_house_rate_eng(const sat_house_t *v)"));
     assert!(h.contains("sat_degC sat_house_grid_eng(const sat_house_t *v, size_t i)"));
@@ -638,7 +644,7 @@ fn units_are_types_in_generated_code() {
                 "-I",
                 "-c",
                 "import sys, json; sys.path.insert(0, sys.argv[1]); import u\n\
-                 p = u.House.decode(bytes(9))\n\
+                 p = u.House.decode(bytes(10))\n\
                  e = p.eng()\n\
                  assert type(e['rate']) is u.Hz and e['rate'].UNIT == 'Hz'\n\
                  assert isinstance(e['rate'], float) and e['rate'] == 0.0\n\
@@ -655,6 +661,80 @@ fn units_are_types_in_generated_code() {
             out.status.success(),
             "{}",
             String::from_utf8_lossy(&out.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Adversarial unit names: keywords, imports and module constants get
+    // `_2` suffixes rather than breaking the module — the whole file must
+    // still parse.
+    let nasty = dict::from_str(
+        "[mission]\nname = \"sat\"\nversion = \"1.0.0\"\n\n\
+         [[packet]]\nname = \"p\"\napid = 1\n\n\
+         [[packet.field]]\nname = \"a\"\noffset_bits = 0\ntype = \"u16\"\nunit = \"PACKETS\"\n\n\
+         [[packet.field]]\nname = \"b\"\noffset_bits = 16\ntype = \"u16\"\nunit = \"struct\"\n\n\
+         [[packet.field]]\nname = \"c\"\noffset_bits = 32\ntype = \"u16\"\nunit = \"class\"\n\n\
+         [[packet]]\nname = \"Hz\"\napid = 2\n\n\
+         [[packet.field]]\nname = \"d\"\noffset_bits = 0\ntype = \"u8\"\nunit = \"Hz\"\n",
+    )
+    .unwrap();
+    let py = python::generate(&nasty);
+    for cls in [
+        "class PACKETS_2(float):",
+        "class struct_2(float):",
+        "class class_2(float):",
+        "class Hz_2(float):",
+    ] {
+        assert!(py.contains(cls), "{cls}");
+    }
+    assert!(py.contains("\nclass Hz:"), "packet keeps its class name");
+    // The same names are legal C once mission-prefixed — no suffix needed.
+    let h = c::generate(&nasty);
+    assert!(h.contains("typedef struct { double v; } sat_PACKETS;"));
+    assert!(h.contains("typedef struct { double v; } sat_Hz;"));
+    if have("cc", "--version") {
+        let dir = scratch("units-nasty-c");
+        std::fs::write(dir.join("n.h"), &h).unwrap();
+        std::fs::write(
+            dir.join("n.c"),
+            "#include \"n.h\"\nint main(void) { return 0; }\n",
+        )
+        .unwrap();
+        let ok = Command::new("cc")
+            .args([
+                "-std=c99",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-pedantic",
+                "-fsyntax-only",
+                dir.join("n.c").to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            ok.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    if have("python3", "--version") {
+        let dir = scratch("units-nasty");
+        std::fs::write(dir.join("n.py"), &py).unwrap();
+        let ok = Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                "import ast, sys; ast.parse(open(sys.argv[1]).read())",
+                dir.join("n.py").to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            ok.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ok.stderr)
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
