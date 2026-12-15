@@ -51,8 +51,12 @@ Ordered by dependency; each item must keep the harness green.
 
 ## Phase 2 — differentiation + credibility
 
-- **Units**: warn-level dimensional lint first → typed codegen second.
-  First-mover: no tool in this space does dimensional analysis.
+- **Units**: ~~warn-level dimensional lint~~ *shipped* — FZ021 parses
+  `unit` against a closed SI-anchored vocabulary (`A.m2`, `kg*m/s^2`,
+  `nT`, `deg2`…), flags physical units on `length` counts and checks
+  that a derived member's declared unit matches the dimensions its
+  `expr` computes. → typed codegen second. First-mover: no tool in this
+  space does dimensional analysis.
 - **Parity-certified XTCE**: a published coverage boundary — what the
   exporter writes and the importer reads, stated, not implied.
 - **MISRA-friendly C**: "not qualified" guardrails — a documented C subset

@@ -85,7 +85,7 @@ The same `{ kind = ..., coeffs/points = ... }` shape can be written inline on a 
 | `expr` | string | | Derived member: `"<arithmetic>"` over earlier members' raws — see below |
 | `endianness` | string | | Override; little-endian fields must be octet-aligned whole octets |
 | `calibration` | string or inline table | | Named or inline calibration |
-| `unit` | string | | Engineering unit |
+| `unit` | string | | Engineering unit — checked against the unit vocabulary, see below |
 | `limits` | inline table | | `{ warn = [lo, hi], alarm = [lo, hi] }` in engineering units |
 | `enum` | inline table | | `{ 0 = "OFF", 1 = "ON" }` raw value to label |
 | `description` | string | | Free text |
@@ -159,6 +159,35 @@ always-present derived member (no `/`, always-present operands) may serve
 as an `if` source. The `id` member cannot be derived (FZ020). Commands
 have no derived arguments.
 
+**Units** — `unit` accepts a closed, SI-anchored vocabulary that `lint`
+checks dimensionally (FZ021, warning-level): the base units
+(`kg m s A K mol cd`), the usual derived units (`Hz N Pa J W C V F Ohm
+S Wb T H`), data units (`bit`, `B`…`TB`, `bps`…`Gbps`), common non-SI
+forms (`min h d`, `degC degF`, `AU`, `bar psi atm`, `rpm`, `dBm`,
+`gee`) and dimensionless labels (`1`, `count`, `dn`, `raw`, `LSB`,
+`step`, `fr`, `enum`, `%`, `ppm`, `deg`, `rad`, `arcmin`, `px`…).
+Powers compose through `*`, `·`, `.` or whitespace (`kg*m/s^2`,
+`A.m2`, `N m`), exponents ride `^n` or a digit suffix (`cm3`, `deg2`),
+and `/` inverts the factor that follows it. SI prefixes resolve by
+longest match (`mV`, `kHz`, `nT`, `kWh`). Scale is ignored — `mV` and
+`V` share dimensions, `degC` and `K` share temperature; the check sees
+dimensions, not conversions.
+
+Three findings ride it, all warnings:
+
+- a `unit` outside the vocabulary — the mission can still use it, it
+  just is not dimensioned;
+- a `length` count carrying a physical unit — a count of `s` is suspect
+  (a count of `B` is fine: it counts octets);
+- dimensional disagreement on a derived member — `+`/`-` operands must
+  share dimensions (a bare literal adopts the other side's, so
+  `rate + 5` keeps `rate`'s), and a declared `unit` must equal the
+  dimensions the expression computes (`expr = "rate * volts"` with
+  `unit = "Hz"` warns that `Hz*V` is not `Hz`).
+
+`decode` and `gen` still treat `unit` as a label — the analysis lives
+entirely in `lint`, so warnings never change a decoded value.
+
 ## `[[command]]` (telecommands)
 
 | Key | Required | Meaning |
@@ -218,6 +247,7 @@ Run `flightzen rules` for the list. Codes are stable.
 | FZ018 | `length` on a non-octet type, off an octet boundary, `"packet"` not last, or an invalid/ambiguous source member |
 | FZ019 | `if` source is not an earlier always-present integer member, the gated member is the `id`, or a conditional last member contradicts `length_bytes` |
 | FZ020 | `expr` on a non-integer type, an operand that is not an earlier integer member (or is `u64`), or a derived `id` member |
+| FZ021 | Unit outside the vocabulary, a `length` count with a physical unit, or a derived member whose declared unit or `+`/`-` operands disagree dimensionally |
 
 ## Versioning: `flightzen diff`
 

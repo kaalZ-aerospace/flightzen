@@ -106,8 +106,19 @@ assets like any web page.
 
 ## Units
 
-**Today.** `unit` is a label: `flightzen lint` checks presence (FZ006), not
-dimensional consistency.
+**Today.** `unit` is a label on decode surfaces, but `lint` checks it
+dimensionally (FZ021, warning-level): units parse against a closed
+SI-anchored vocabulary, a `length` count carrying a physical unit warns,
+and a derived member's declared `unit` must match the dimensions its
+`expr` computes (`+`/`-` operands must share dimensions). Scale is
+ignored — `mV` and `V` are the same dimensions — so the check catches
+unit *kind* errors, not conversion errors, and it never changes a
+decoded value.
+
+**Boundary.** Approved phrasing: *"dimensional lint over a closed unit
+vocabulary — `expr = "rate * volts"` declared `Hz` warns."* Do not claim
+unit *typing*: the vocabulary is advisory (unknown units warn, they do
+not error), and values carry the declared label unchecked.
 
 **When unit typing ships,** the approved phrasing is: *"units as
 machine-checked types, not comments — the class of failure Mars Climate
