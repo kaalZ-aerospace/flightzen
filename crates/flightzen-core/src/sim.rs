@@ -66,12 +66,13 @@ impl Rng {
 }
 
 /// `v` masked into `ty`'s integer domain (sign-extended for `i*`).
+/// `ty` is always scalar — callers decompose arrays element by element.
 fn masked_int(v: u64, ty: DataType) -> Raw {
     match ty {
         DataType::Uint(n) => Raw::Uint(if n == 64 { v } else { v & ((1u64 << n) - 1) }),
         DataType::Int(n) => Raw::Int(((v << (64 - n)) as i64) >> (64 - n)),
         // Enumerations and `id` never target float fields (FZ010).
-        DataType::F32 | DataType::F64 => Raw::Uint(v),
+        _ => Raw::Uint(v),
     }
 }
 
@@ -99,7 +100,8 @@ fn masked_float(v: f64, ty: DataType) -> Raw {
             Raw::Int(r.clamp(lo, hi) as i64)
         }
         DataType::F32 => Raw::Float(v as f32 as f64),
-        DataType::F64 => Raw::Float(v),
+        // F64 and unreachable composite types (callers decompose them).
+        _ => Raw::Float(v),
     }
 }
 
@@ -168,14 +170,9 @@ impl<'d> Sim<'d> {
             .unwrap_or_else(|| span(p.fields.iter().map(|f| (f.offset_bits, f.ty))));
         let mut user = vec![0u8; user_len as usize];
         for f in &p.fields {
-            let raw = self.field_raw(f, p);
-            bits::write(
-                &mut user,
-                f.offset_bits as u64,
-                f.ty,
-                f.endianness.unwrap_or(self.dict.mission.endianness),
-                raw,
-            )?;
+            self.write_member(&mut user, f.offset_bits, f.ty, f.endianness, |s, ty| {
+                s.field_raw(f, p, ty)
+            })?;
         }
         data.extend_from_slice(&user);
         if p.crc {
@@ -220,14 +217,9 @@ impl<'d> Sim<'d> {
         }
         let mut user = vec![0u8; span(c.args.iter().map(|a| (a.offset_bits, a.ty))) as usize];
         for a in &c.args {
-            let raw = self.arg_raw(a, c);
-            bits::write(
-                &mut user,
-                a.offset_bits as u64,
-                a.ty,
-                a.endianness.unwrap_or(self.dict.mission.endianness),
-                raw,
-            )?;
+            self.write_member(&mut user, a.offset_bits, a.ty, a.endianness, |s, ty| {
+                s.arg_raw(a, c, ty)
+            })?;
         }
         data.extend_from_slice(&user);
         Ok(primary(
@@ -246,6 +238,53 @@ impl<'d> Sim<'d> {
         v
     }
 
+    /// Writes one member: element by element for arrays, padded text for
+    /// strings, one scalar otherwise. `draw` produces one scalar value.
+    fn write_member(
+        &mut self,
+        buf: &mut [u8],
+        offset_bits: u32,
+        ty: DataType,
+        endianness: Option<crate::model::Endianness>,
+        draw: impl Fn(&mut Self, DataType) -> Raw,
+    ) -> Result<(), bits::BitError> {
+        let endian = endianness.unwrap_or(self.dict.mission.endianness);
+        match ty {
+            DataType::Array(elem, count) => {
+                let ebits = elem.dtype().bits() as u64;
+                for i in 0..count {
+                    let raw = draw(self, elem.dtype());
+                    bits::write(
+                        buf,
+                        offset_bits as u64 + i as u64 * ebits,
+                        elem.dtype(),
+                        endian,
+                        raw,
+                    )?;
+                }
+                Ok(())
+            }
+            DataType::Text(octets) => bits::write(
+                buf,
+                offset_bits as u64,
+                ty,
+                endian,
+                Raw::Text(self.text(octets)),
+            ),
+            scalar => bits::write(buf, offset_bits as u64, scalar, endian, draw(self, scalar)),
+        }
+    }
+
+    /// Printable ASCII text for a `string[N]` field (shorter than the field,
+    /// so decoders see NUL padding after it).
+    fn text(&mut self, octets: u16) -> alloc::string::String {
+        const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-";
+        let n = self.rng.below(octets.max(1) as u64) as usize;
+        (0..n)
+            .map(|_| ABC[self.rng.below(ABC.len() as u64) as usize] as char)
+            .collect()
+    }
+
     /// A draw from the type's domain: unsigned is masked to the width,
     /// signed sign-extends, floats get a believable spread (a raw uniform
     /// f64 is never realistic telemetry).
@@ -253,7 +292,8 @@ impl<'d> Sim<'d> {
         match ty {
             DataType::Uint(_) | DataType::Int(_) => masked_int(self.rng.next(), ty),
             DataType::F32 => Raw::Float(self.rng.between(-1e4, 1e4) as f32 as f64),
-            DataType::F64 => Raw::Float(self.rng.between(-1e4, 1e4)),
+            // F64; composites are decomposed before a draw.
+            _ => Raw::Float(self.rng.between(-1e4, 1e4)),
         }
     }
 
@@ -298,10 +338,11 @@ impl<'d> Sim<'d> {
         self.domain(ty)
     }
 
-    fn field_raw(&mut self, f: &Field, p: &Packet) -> Raw {
+    /// One scalar element for a field (`ty` is the element type for arrays).
+    fn field_raw(&mut self, f: &Field, p: &Packet, ty: DataType) -> Raw {
         let fixed =
             p.id.as_ref()
-                .filter(|id| id.field == f.name)
+                .filter(|id| id.field == f.name && matches!(f.ty, DataType::Uint(_)))
                 .map(|id| id.value);
         let band = f
             .limits
@@ -309,27 +350,28 @@ impl<'d> Sim<'d> {
             .and_then(|l| l.warn.or(l.alarm))
             .map(|[lo, hi]| (lo, hi));
         let cal = f.calibration.as_ref().and_then(|c| self.dict.resolve(c));
-        self.member_raw(f.ty, &f.enumeration, cal, band, fixed)
+        self.member_raw(ty, &f.enumeration, cal, band, fixed)
     }
 
-    fn arg_raw(&mut self, a: &Argument, c: &Command) -> Raw {
+    /// One scalar element for an argument (`ty` is the element type for arrays).
+    fn arg_raw(&mut self, a: &Argument, c: &Command, ty: DataType) -> Raw {
         let fixed =
             c.id.as_ref()
-                .filter(|id| id.field == a.name)
+                .filter(|id| id.field == a.name && matches!(a.ty, DataType::Uint(_)))
                 .map(|id| id.value);
         // A declared default without a calibration is already the raw value.
         if fixed.is_none() && a.calibration.is_none() && a.enumeration.is_empty() {
-            if let Some(d) = a.default {
+            if let (Some(d), true) = (a.default, a.ty.count().is_none() && !a.ty.is_text()) {
                 return match a.ty {
                     DataType::Uint(_) | DataType::Int(_) => masked_int(d as i64 as u64, a.ty),
                     DataType::F32 => Raw::Float(d as f32 as f64),
-                    DataType::F64 => Raw::Float(d),
+                    _ => Raw::Float(d),
                 };
             }
         }
         let band = a.range.map(|[lo, hi]| (lo, hi));
         let cal = a.calibration.as_ref().and_then(|r| self.dict.resolve(r));
-        self.member_raw(a.ty, &a.enumeration, cal, band, fixed)
+        self.member_raw(ty, &a.enumeration, cal, band, fixed)
     }
 }
 

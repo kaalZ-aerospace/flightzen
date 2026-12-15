@@ -70,13 +70,16 @@ pub struct PusInfo {
     pub counter_or_source: u16,
 }
 
-/// One decoded parameter or argument.
+/// One decoded parameter or argument — one per array element too
+/// (`index` set, name shared).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Value<'d> {
     pub name: &'d str,
+    /// Element index when the field is a fixed array.
+    pub index: Option<u16>,
     pub raw: Raw,
     /// Engineering value after calibration (`None` for pure enums without
-    /// calibration, where `state` carries the meaning).
+    /// calibration, where `state` carries the meaning, and for text).
     pub eng: Option<f64>,
     pub unit: Option<&'d str>,
     /// Enumeration label, if the raw value has one.
@@ -225,9 +228,49 @@ fn find_command<'d>(
     select(it, apid, pus)
 }
 
-/// Reads one field/argument and applies calibration, enum and limits.
+/// One wire value with calibration, enum and limits applied.
 #[allow(clippy::too_many_arguments)]
-fn read_value<'d>(
+fn one_value<'d>(
+    dict: &'d Dictionary,
+    name: &'d str,
+    index: Option<u16>,
+    raw: Raw,
+    calibration: &'d Option<CalibrationRef>,
+    unit: &'d Option<String>,
+    enumeration: &'d [EnumEntry],
+    limits: Option<&Limits>,
+) -> Value<'d> {
+    let state = raw.as_i128().and_then(|r| {
+        enumeration
+            .iter()
+            .find(|e| e.raw as i128 == r)
+            .map(|e| e.label.as_str())
+    });
+    let eng = match calibration.as_ref().and_then(|c| dict.resolve(c)) {
+        _ if matches!(raw, Raw::Text(_)) => None,
+        Some(c) => Some(c.apply(raw.as_f64())),
+        None if enumeration.is_empty() => Some(raw.as_f64()),
+        None => None,
+    };
+    let limit = match (limits, eng) {
+        (Some(l), Some(e)) => Some(l.check(e)),
+        _ => None,
+    };
+    Value {
+        name,
+        index,
+        raw,
+        eng,
+        unit: unit.as_deref(),
+        state,
+        limit,
+    }
+}
+
+/// Reads one field/argument: one [`Value`] per element for array fields,
+/// otherwise a single value. Empty when any element is out of bounds.
+#[allow(clippy::too_many_arguments)]
+fn read_values<'d>(
     dict: &'d Dictionary,
     buf: &[u8],
     name: &'d str,
@@ -238,32 +281,47 @@ fn read_value<'d>(
     unit: &'d Option<String>,
     enumeration: &'d [EnumEntry],
     limits: Option<&Limits>,
-) -> Option<Value<'d>> {
+) -> Vec<Value<'d>> {
     let endian = endianness.unwrap_or(dict.mission.endianness);
-    let raw = bits::read(buf, offset_bits as u64, ty, endian).ok()?;
-    let state = raw.as_i128().and_then(|r| {
-        enumeration
-            .iter()
-            .find(|e| e.raw as i128 == r)
-            .map(|e| e.label.as_str())
-    });
-    let eng = match calibration.as_ref().and_then(|c| dict.resolve(c)) {
-        Some(c) => Some(c.apply(raw.as_f64())),
-        None if enumeration.is_empty() => Some(raw.as_f64()),
-        None => None,
-    };
-    let limit = match (limits, eng) {
-        (Some(l), Some(e)) => Some(l.check(e)),
-        _ => None,
-    };
-    Some(Value {
-        name,
-        raw,
-        eng,
-        unit: unit.as_deref(),
-        state,
-        limit,
-    })
+    let mut out = Vec::new();
+    if let DataType::Array(elem, count) = ty {
+        let ebits = elem.dtype().bits() as u64;
+        for i in 0..count {
+            let Ok(raw) = bits::read(
+                buf,
+                offset_bits as u64 + i as u64 * ebits,
+                elem.dtype(),
+                endian,
+            ) else {
+                return Vec::new();
+            };
+            out.push(one_value(
+                dict,
+                name,
+                Some(i),
+                raw,
+                calibration,
+                unit,
+                enumeration,
+                limits,
+            ));
+        }
+        return out;
+    }
+    match bits::read(buf, offset_bits as u64, ty, endian) {
+        Ok(raw) => out.push(one_value(
+            dict,
+            name,
+            None,
+            raw,
+            calibration,
+            unit,
+            enumeration,
+            limits,
+        )),
+        Err(_) => out.clear(),
+    }
+    out
 }
 
 use alloc::string::String;
@@ -402,7 +460,7 @@ impl<'d> Decoder<'d> {
         match def {
             Some(Definition::Telemetry(pk)) => {
                 for (i, f) in pk.fields.iter().enumerate() {
-                    match read_value(
+                    let vs = read_values(
                         dict,
                         user,
                         &f.name,
@@ -413,15 +471,16 @@ impl<'d> Decoder<'d> {
                         &f.unit,
                         &f.enumeration,
                         f.limits.as_ref(),
-                    ) {
-                        Some(v) => out.values.push(v),
-                        None => anomalies.push(Anomaly::FieldOutOfBounds { field: i }),
+                    );
+                    if vs.is_empty() {
+                        anomalies.push(Anomaly::FieldOutOfBounds { field: i });
                     }
+                    out.values.extend(vs);
                 }
             }
             Some(Definition::Command(c)) => {
                 for (i, a) in c.args.iter().enumerate() {
-                    match read_value(
+                    let vs = read_values(
                         dict,
                         user,
                         &a.name,
@@ -432,10 +491,11 @@ impl<'d> Decoder<'d> {
                         &a.unit,
                         &a.enumeration,
                         None,
-                    ) {
-                        Some(v) => out.values.push(v),
-                        None => anomalies.push(Anomaly::FieldOutOfBounds { field: i }),
+                    );
+                    if vs.is_empty() {
+                        anomalies.push(Anomaly::FieldOutOfBounds { field: i });
                     }
+                    out.values.extend(vs);
                 }
             }
             None => {}

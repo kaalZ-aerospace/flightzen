@@ -5,29 +5,34 @@
 //! of octets wide; the octets are reversed, then read MSB-first.
 
 use crate::model::{DataType, Endianness};
+use alloc::string::String;
 
 /// A raw value read from the wire.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Raw {
     Uint(u64),
     Int(i64),
     Float(f64),
+    /// Decoded text of a `string[N]` field (content up to the first NUL).
+    Text(String),
 }
 
 impl Raw {
-    pub fn as_f64(self) -> f64 {
+    /// Numeric view; `NaN` for text (which never calibrates).
+    pub fn as_f64(&self) -> f64 {
         match self {
-            Self::Uint(u) => u as f64,
-            Self::Int(i) => i as f64,
-            Self::Float(f) => f,
+            Self::Uint(u) => *u as f64,
+            Self::Int(i) => *i as f64,
+            Self::Float(f) => *f,
+            Self::Text(_) => f64::NAN,
         }
     }
     /// Integer view used for enum lookup.
-    pub fn as_i128(self) -> Option<i128> {
+    pub fn as_i128(&self) -> Option<i128> {
         match self {
-            Self::Uint(u) => Some(u as i128),
-            Self::Int(i) => Some(i as i128),
-            Self::Float(_) => None,
+            Self::Uint(u) => Some(*u as i128),
+            Self::Int(i) => Some(*i as i128),
+            Self::Float(_) | Self::Text(_) => None,
         }
     }
 }
@@ -117,8 +122,13 @@ fn check_le(offset: u64, width: u32) -> Result<(), BitError> {
     Ok(())
 }
 
-/// Reads a typed value.
+/// Reads a typed value. Arrays are not readable as a whole — callers read
+/// element by element — and text fields must be octet-aligned.
 pub fn read(buf: &[u8], offset: u64, ty: DataType, endian: Endianness) -> Result<Raw, BitError> {
+    if let DataType::Text(octets) = ty {
+        check_le(offset, octets as u32 * 8)?;
+        return Ok(Raw::Text(decode_text(octets_at(buf, offset, octets)?)));
+    }
     let width = ty.bits();
     let mut v = read_bits(buf, offset, width)?;
     if endian == Endianness::Little && width > 8 {
@@ -133,10 +143,26 @@ pub fn read(buf: &[u8], offset: u64, ty: DataType, endian: Endianness) -> Result
         }
         DataType::F32 => Raw::Float(f32::from_bits(v as u32) as f64),
         DataType::F64 => Raw::Float(f64::from_bits(v)),
+        DataType::Array(..) | DataType::Text(_) => return Err(BitError::BadWidth),
     })
 }
 
+/// The `octets` bytes at bit `offset` (must be octet-aligned).
+fn octets_at(buf: &[u8], offset: u64, octets: u16) -> Result<&[u8], BitError> {
+    let start = (offset / 8) as usize;
+    buf.get(start..start + octets as usize)
+        .ok_or(BitError::OutOfBounds)
+}
+
+/// Field octets as text: up to the first NUL, lossy UTF-8.
+fn decode_text(octets: &[u8]) -> String {
+    let end = octets.iter().position(|&b| b == 0).unwrap_or(octets.len());
+    String::from_utf8_lossy(&octets[..end]).into_owned()
+}
+
 /// Writes a typed value. Integers must fit the field; floats are stored as-is.
+/// Text is written as its bytes truncated or NUL-padded to the field length;
+/// arrays are written element by element by the caller.
 pub fn write(
     buf: &mut [u8],
     offset: u64,
@@ -144,6 +170,19 @@ pub fn write(
     endian: Endianness,
     raw: Raw,
 ) -> Result<(), BitError> {
+    if let DataType::Text(octets) = ty {
+        check_le(offset, octets as u32 * 8)?;
+        let Raw::Text(s) = raw else {
+            return Err(BitError::Overflow);
+        };
+        let n = (s.len()).min(octets as usize);
+        let dst = buf
+            .get_mut((offset / 8) as usize..(offset / 8) as usize + octets as usize)
+            .ok_or(BitError::OutOfBounds)?;
+        dst.fill(0);
+        dst[..n].copy_from_slice(&s.as_bytes()[..n]);
+        return Ok(());
+    }
     let width = ty.bits();
     let mut v = match (ty, raw) {
         (DataType::Uint(_), Raw::Uint(u)) => u,

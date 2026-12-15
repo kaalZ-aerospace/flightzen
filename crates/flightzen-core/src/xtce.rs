@@ -101,8 +101,12 @@ pub struct XtceOptions {
 /// A resolved parameter or argument type.
 #[derive(Debug, Clone)]
 struct Ty {
-    /// Raw encoding; `None` = unsupported type (reason in `unsupported`).
+    /// Raw encoding; `None` = unsupported type (reason in `unsupported`) or
+    /// an array (resolved lazily via `array`, since element types may be
+    /// declared after the array that references them).
     raw: Option<DataType>,
+    /// Array element: `(arrayTypeRef, count)` for a 1-D fixed array.
+    array: Option<(String, u16)>,
     /// Size in bits even when the type is unsupported, if XTCE gives it.
     bits: Option<u32>,
     unsupported: Option<String>,
@@ -210,6 +214,26 @@ fn description(e: &Element) -> Option<String> {
 
 fn is_apid(name: &str) -> bool {
     name.to_ascii_lowercase().contains("apid")
+}
+
+/// The wire type a [`Ty`] describes: for arrays the element type is looked up
+/// (calibration/unit/limits/enum live on it, so it is also the attribute
+/// source); for scalars `ty` itself carries them.
+fn resolved<'a>(ty: &'a Ty, d: &'a Defs<'a>) -> Option<(DataType, &'a Ty)> {
+    match &ty.array {
+        Some((elem, count)) => {
+            let e = d.arg_types.get(elem).or_else(|| d.types.get(elem))?;
+            e.raw
+                .and_then(DataType::scalar)
+                .map(|s| (DataType::Array(s, *count), e))
+        }
+        None => ty.raw.map(|r| (r, ty)),
+    }
+}
+
+/// Fixed size in bits, resolving arrays through their element type.
+fn fixed_bits(ty: &Ty, d: &Defs<'_>) -> Option<u32> {
+    resolved(ty, d).map(|(t, _)| t.bits()).or(ty.bits)
 }
 
 // ---------------------------------------------------------------------------
@@ -342,6 +366,7 @@ fn parse_type(t: &Element, cx: &mut Ctx) -> Ty {
     let what = format!("type `{name}`");
     let mut ty = Ty {
         raw: None,
+        array: None,
         bits: None,
         unsupported: None,
         endianness: None,
@@ -368,6 +393,33 @@ fn parse_type(t: &Element, cx: &mut Ctx) -> Ty {
         .name
         .trim_end_matches("ParameterType")
         .trim_end_matches("ArgumentType");
+    if kind == "Array" {
+        // Resolved lazily — the element type may be declared after this one.
+        let elem = t
+            .attr("arrayTypeRef")
+            .map(|r| short(r).to_string())
+            .unwrap_or_default();
+        let dim = t.child("DimensionList").and_then(|l| l.child("Dimension"));
+        let fixed = |path: &[&str]| {
+            dim.and_then(|d| d.path(path))
+                .and_then(|v| int_value(&v.text))
+        };
+        let dims = t.attr("numberOfDimensions").unwrap_or("1");
+        match (
+            dims,
+            fixed(&["StartingIndex", "FixedValue"]),
+            fixed(&["EndingIndex", "FixedValue"]),
+        ) {
+            ("1", Some(a), Some(b)) if b >= a && b - a < i64::from(u16::MAX) => {
+                ty.array = Some((elem, (b - a + 1) as u16));
+            }
+            ("1", _, _) => {
+                ty.unsupported = Some(format!("{what}: array needs fixed start/end indexes"))
+            }
+            _ => ty.unsupported = Some(format!("{what}: {dims}-dimensional arrays unsupported")),
+        }
+        return ty;
+    }
     let int_enc = t.child("IntegerDataEncoding");
     let float_enc = t.child("FloatDataEncoding");
     let result: Result<DataType, String> = match (kind, int_enc, float_enc) {
@@ -391,6 +443,27 @@ fn parse_type(t: &Element, cx: &mut Ctx) -> Ty {
             }
         }
         ("Boolean", None, None) => Ok(DataType::Uint(8)),
+        ("String", _, _) => {
+            let e = t.child("StringDataEncoding");
+            let bits = e
+                .and_then(|e| {
+                    e.path(&["SizeInBits", "Fixed", "FixedValue"])
+                        .and_then(|v| num(&v.text))
+                })
+                .or_else(|| e.and_then(|e| e.attr("sizeInBits").and_then(num)));
+            match bits {
+                Some(b)
+                    if b > 0.0
+                        && is_int(b)
+                        && (b as u64).is_multiple_of(8)
+                        && b / 8.0 <= u16::MAX as f64 =>
+                {
+                    Ok(DataType::Text((b / 8.0) as u16))
+                }
+                Some(b) => Err(format!("{what}: string size {b} bits unsupported")),
+                None => Err(format!("{what}: string size is not fixed")),
+            }
+        }
         ("Integer" | "Enumerated", None, None) => {
             let bits = t.attr("sizeInBits").and_then(num).unwrap_or(32.0);
             let signed = t.attr("signed") != Some("false") && kind == "Integer";
@@ -709,7 +782,7 @@ fn layout_entries(
             ));
         }
         match e.name.as_str() {
-            "ParameterRefEntry" => {
+            "ParameterRefEntry" | "ArrayParameterRefEntry" => {
                 let p = e.attr("parameterRef").map(short).unwrap_or("");
                 let item = d
                     .params
@@ -721,7 +794,7 @@ fn layout_entries(
                         format!("parameter `{p}`: type `{}` not found", item.ty),
                     )
                 })?;
-                let bits = ty.bits.ok_or_else(|| {
+                let bits = fixed_bits(ty, d).ok_or_else(|| {
                     err(
                         e.line,
                         format!("{what}: parameter `{p}` has no fixed size, so later fields cannot be placed"),
@@ -777,11 +850,11 @@ fn restricted_octet<'a>(
     })
 }
 
-fn field_from(p: &Placed, origin: u32, item: &Item, ty: &Ty) -> Field {
+fn field_from(p: &Placed, origin: u32, item: &Item, raw: DataType, ty: &Ty) -> Field {
     Field {
         name: item.fz_name.clone().unwrap_or_else(|| p.name.clone()),
         offset_bits: p.start - origin,
-        ty: ty.raw.unwrap_or(DataType::Uint(8)),
+        ty: raw,
         endianness: ty.endianness,
         calibration: ty.calibration.clone().map(CalibrationRef::Inline),
         unit: ty.unit.clone(),
@@ -906,7 +979,13 @@ fn import_packets(
                 ));
                 continue;
             }
-            fields.push(field_from(p, origin, item, ty));
+            match resolved(ty, d) {
+                Some((raw, atty)) => fields.push(field_from(p, origin, item, raw, atty)),
+                None => cx.note(format!(
+                    "packet `{name}`: field `{}` skipped (array element type unresolved)",
+                    p.name
+                )),
+            }
         }
         if placed
             .iter()
@@ -1032,7 +1111,7 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
             for e in &list.children {
                 let what = format!("command `{name}`");
                 match e.name.as_str() {
-                    "ArgumentRefEntry" => {
+                    "ArgumentRefEntry" | "ArrayArgumentRefEntry" => {
                         let a = e.attr("argumentRef").map(short).unwrap_or("");
                         let (item, _) = args_decl.get(a).ok_or_else(|| {
                             err(e.line, format!("{what}: argument `{a}` not declared"))
@@ -1047,7 +1126,7 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
                                     format!("argument `{a}`: type `{}` not found", item.ty),
                                 )
                             })?;
-                        let bits = ty.bits.ok_or_else(|| {
+                        let bits = fixed_bits(ty, d).ok_or_else(|| {
                             err(e.line, format!("{what}: argument `{a}` has no fixed size"))
                         })?;
                         let start = locate(e, cursor, 0, &what)?;
@@ -1072,7 +1151,7 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
                             ));
                         }
                     }
-                    "ParameterRefEntry" | "ArrayArgumentRefEntry" | "ContainerRefEntry" => {
+                    "ParameterRefEntry" | "ContainerRefEntry" => {
                         return Err(err(
                             e.line,
                             format!("{what}: `{}` entries are not supported", e.name),
@@ -1145,6 +1224,13 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
                 ));
                 continue;
             }
+            let Some((raw, atty)) = resolved(&ty, d) else {
+                cx.note(format!(
+                    "command `{name}`: argument `{}` skipped (array element type unresolved)",
+                    p.name
+                ));
+                continue;
+            };
             let fixed = p.fixed;
             // `id` takes the integer-exact assignment; fractional assignments
             // can only be defaults, never a dispatch value.
@@ -1160,12 +1246,12 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
             args.push(Argument {
                 name: arg_name,
                 offset_bits: p.start - origin,
-                ty: ty.raw.unwrap_or(DataType::Uint(8)),
-                endianness: ty.endianness,
-                calibration: ty.calibration.clone().map(CalibrationRef::Inline),
-                unit: ty.unit.clone(),
-                range: ty.range,
-                enumeration: ty.enumeration.clone(),
+                ty: raw,
+                endianness: atty.endianness,
+                calibration: atty.calibration.clone().map(CalibrationRef::Inline),
+                unit: atty.unit.clone(),
+                range: atty.range,
+                enumeration: atty.enumeration.clone(),
                 default: if is_id {
                     item.initial
                 } else {

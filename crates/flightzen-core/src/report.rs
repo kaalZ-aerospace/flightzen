@@ -67,19 +67,29 @@ pub fn parse_issue_json(path: &str, e: &DictError) -> String {
 // ---------------------------------------------------------------------------
 // decode
 
-fn raw_json(r: Raw) -> String {
+fn raw_json(r: &Raw) -> String {
     match r {
         Raw::Uint(u) => u.to_string(),
         Raw::Int(i) => i.to_string(),
-        Raw::Float(f) => json::float(f),
+        Raw::Float(f) => json::float(*f),
+        Raw::Text(s) => json::string(s),
     }
 }
 
-fn raw_text(r: Raw) -> String {
+fn raw_text(r: &Raw) -> String {
     match r {
         Raw::Uint(u) => u.to_string(),
         Raw::Int(i) => i.to_string(),
         Raw::Float(f) => alloc::format!("{f:?}"),
+        Raw::Text(s) => s.clone(),
+    }
+}
+
+/// The `values` key for a value: `name` or `name[i]` for array elements.
+pub fn value_key(v: &crate::decode::Value<'_>) -> String {
+    match v.index {
+        Some(i) => alloc::format!("{}[{i}]", v.name),
+        None => v.name.into(),
     }
 }
 
@@ -150,7 +160,7 @@ pub fn packet_json(p: &DecodedPacket<'_>, d: &Dictionary, frames: bool) -> Strin
     let mut vals = json::Obj::new();
     for v in &p.values {
         let mut x = json::Obj::new();
-        x.raw("raw", &raw_json(v.raw));
+        x.raw("raw", &raw_json(&v.raw));
         match v.eng {
             Some(e) => x.raw("eng", &json::float(e)),
             None => x.raw("eng", "null"),
@@ -164,7 +174,7 @@ pub fn packet_json(p: &DecodedPacket<'_>, d: &Dictionary, frames: bool) -> Strin
         if let Some(l) = v.limit {
             x.str("limit", l.as_str());
         }
-        vals.raw(v.name, &x.finish());
+        vals.raw(&value_key(v), &x.finish());
     }
     o.raw("values", &vals.finish());
     o.finish()
@@ -226,8 +236,8 @@ fn packet_csv(p: &DecodedPacket<'_>, out: &mut String) {
         let _ = writeln!(
             out,
             "{prefix},{},{},{},{},{},{},{codes}",
-            csv_field(v.name),
-            raw_text(v.raw),
+            csv_field(&value_key(v)),
+            raw_text(&v.raw),
             v.eng.map_or(String::new(), |e| alloc::format!("{e:?}")),
             csv_field(v.unit.unwrap_or("")),
             csv_field(v.state.unwrap_or("")),

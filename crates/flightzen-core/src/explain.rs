@@ -97,11 +97,12 @@ fn row(bit: u64, width: u32, v: u64, name: &str, value: String) -> Row {
     }
 }
 
-fn raw_text(r: Raw) -> String {
+fn raw_text(r: &Raw) -> String {
     match r {
         Raw::Uint(u) => u.to_string(),
         Raw::Int(i) => i.to_string(),
         Raw::Float(f) => format!("{f:?}"),
+        Raw::Text(s) => format!("{s:?}"),
     }
 }
 
@@ -424,7 +425,9 @@ impl<'d> Ctx<'d> {
                     rows.push(row(cursor, gap, v, "(spare)", String::new()));
                 }
                 cursor = cursor.max(off + ty.bits() as u64);
-                let Some(v) = decoded.values.iter().find(|v| v.name == name) else {
+                let vals: Vec<&crate::decode::Value<'_>> =
+                    decoded.values.iter().filter(|v| v.name == name).collect();
+                if vals.is_empty() {
                     rows.push(Row {
                         bit: off,
                         width: ty.bits(),
@@ -434,36 +437,49 @@ impl<'d> Ctx<'d> {
                         problem: Some("past the end of the packet".into()),
                     });
                     continue;
-                };
-                let bits_v = crate::bits::read_bits(user, off, ty.bits()).unwrap_or(0);
-                let mut value = format!("{} {}", raw_text(v.raw), ty);
-                if let Some(s) = v.state {
-                    let _ = write!(value, " → {s}");
                 }
-                if let Some(e) = v.eng {
-                    // Only show the engineering value when calibration changed it.
-                    if e != v.raw.as_f64() {
-                        let _ = write!(value, " → {}", eng_text(e));
+                let ebits = ty.elem_dtype().bits() as u64;
+                for v in vals {
+                    let eoff = off + v.index.map_or(0, |i| i as u64) * ebits;
+                    let width = if v.index.is_some() {
+                        ebits as u32
+                    } else {
+                        ty.bits()
+                    };
+                    let shown = width.min(64);
+                    let bits_v = crate::bits::read_bits(user, eoff, shown).unwrap_or(0);
+                    let mut value = format!("{} {}", raw_text(&v.raw), ty);
+                    if let Some(s) = v.state {
+                        let _ = write!(value, " → {s}");
                     }
-                    if let Some(u) = v.unit {
-                        let _ = write!(value, " {u}");
+                    if let Some(e) = v.eng {
+                        // Only show the engineering value when calibration changed it.
+                        if e != v.raw.as_f64() {
+                            let _ = write!(value, " → {}", eng_text(e));
+                        }
+                        if let Some(u) = v.unit {
+                            let _ = write!(value, " {u}");
+                        }
                     }
+                    let problem = match v.limit {
+                        Some(LimitState::Nominal) | None => None,
+                        Some(l) => Some(l.as_str().to_string()),
+                    };
+                    if let Some(l) = v.limit {
+                        let _ = write!(value, " [{}]", l.as_str());
+                    }
+                    rows.push(Row {
+                        bit: eoff,
+                        width,
+                        bits: bit_string(bits_v, shown),
+                        name: match v.index {
+                            Some(i) => format!("{name}[{i}]"),
+                            None => name.into(),
+                        },
+                        value,
+                        problem,
+                    });
                 }
-                let problem = match v.limit {
-                    Some(LimitState::Nominal) | None => None,
-                    Some(l) => Some(l.as_str().to_string()),
-                };
-                if let Some(l) = v.limit {
-                    let _ = write!(value, " [{}]", l.as_str());
-                }
-                rows.push(Row {
-                    bit: off,
-                    width: ty.bits(),
-                    bits: bit_string(bits_v, ty.bits()),
-                    name: name.into(),
-                    value,
-                    problem,
-                });
             }
             let total = user.len() as u64 * 8;
             if total > cursor {

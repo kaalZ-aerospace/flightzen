@@ -349,19 +349,114 @@ pub enum DataType {
     F32,
     /// IEEE 754 binary64.
     F64,
+    /// Fixed-count array of a scalar element, `u8[16]`-style: `count`
+    /// contiguous elements, `offset_bits` pointing at element 0. Element
+    /// order follows the field endianness.
+    Array(Scalar, u16),
+    /// Octet-aligned text of `octets` bytes, `string[32]`-style. Decoded up
+    /// to the first NUL octet; bytes beyond are padding.
+    Text(u16),
 }
 
-impl DataType {
-    pub fn bits(self) -> u32 {
+/// Element type of an array field — every scalar wire type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Scalar {
+    Uint(u8),
+    Int(u8),
+    F32,
+    F64,
+}
+
+impl Scalar {
+    /// The scalar [`DataType`] one element decodes with.
+    pub fn dtype(self) -> DataType {
         match self {
-            Self::Uint(n) | Self::Int(n) => n as u32,
-            Self::F32 => 32,
-            Self::F64 => 64,
+            Self::Uint(n) => DataType::Uint(n),
+            Self::Int(n) => DataType::Int(n),
+            Self::F32 => DataType::F32,
+            Self::F64 => DataType::F64,
         }
     }
 
     /// Parses `u1`..`u64`, `i2`..`i64`, `f32`, `f64`.
     pub fn parse(s: &str) -> Option<Self> {
+        Some(match DataType::parse(s)? {
+            DataType::Uint(n) => Self::Uint(n),
+            DataType::Int(n) => Self::Int(n),
+            DataType::F32 => Self::F32,
+            DataType::F64 => Self::F64,
+            _ => return None,
+        })
+    }
+}
+
+impl fmt::Display for Scalar {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.dtype().fmt(f)
+    }
+}
+
+fn parse_count(s: &str) -> Option<u16> {
+    if s.is_empty() || (s.len() > 1 && s.starts_with('0')) || !s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    s.parse().ok().filter(|n: &u16| *n > 0)
+}
+
+impl DataType {
+    /// Total span in bits (all elements of an array, all octets of a string).
+    pub fn bits(self) -> u32 {
+        match self {
+            Self::Uint(n) | Self::Int(n) => n as u32,
+            Self::F32 => 32,
+            Self::F64 => 64,
+            Self::Array(e, n) => e.dtype().bits() * n as u32,
+            Self::Text(o) => o as u32 * 8,
+        }
+    }
+
+    /// The scalar type values decode with: the element type for arrays,
+    /// `u8` for strings (their octets), `self` for scalars.
+    pub fn elem_dtype(self) -> DataType {
+        match self {
+            Self::Array(e, _) => e.dtype(),
+            Self::Text(_) => Self::Uint(8),
+            scalar => scalar,
+        }
+    }
+
+    /// `Some(count)` for `ty[count]` arrays.
+    pub fn count(self) -> Option<u16> {
+        match self {
+            Self::Array(_, n) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// The `Scalar` for a scalar type; `None` for arrays and strings.
+    pub fn scalar(self) -> Option<Scalar> {
+        Some(match self {
+            Self::Uint(n) => Scalar::Uint(n),
+            Self::Int(n) => Scalar::Int(n),
+            Self::F32 => Scalar::F32,
+            Self::F64 => Scalar::F64,
+            _ => return None,
+        })
+    }
+
+    /// Parses `u1`..`u64`, `i2`..`i64`, `f32`, `f64`, a fixed array
+    /// `u8[16]`/`f32[4]` (scalar elements, count ≥ 1) or a string
+    /// `string[32]` (octets ≥ 1).
+    pub fn parse(s: &str) -> Option<Self> {
+        if let Some((head, tail)) = s.split_once('[') {
+            let n = parse_count(tail.strip_suffix(']')?)?;
+            return if head == "string" {
+                Some(Self::Text(n))
+            } else {
+                Some(Self::Array(Scalar::parse(head)?, n))
+            };
+        }
         match s {
             "f32" => return Some(Self::F32),
             "f64" => return Some(Self::F64),
@@ -379,7 +474,8 @@ impl DataType {
         }
     }
 
-    /// Smallest and largest raw values this type can hold, as `f64`.
+    /// Smallest and largest raw values one value can hold, as `f64`
+    /// (per element for arrays, per octet for strings).
     pub fn raw_range(self) -> (f64, f64) {
         match self {
             Self::Uint(n) => (0.0, max_unsigned(n) as f64),
@@ -389,11 +485,19 @@ impl DataType {
             }
             Self::F32 => (f32::MIN as f64, f32::MAX as f64),
             Self::F64 => (f64::MIN, f64::MAX),
+            Self::Array(e, _) => e.dtype().raw_range(),
+            Self::Text(_) => Self::Uint(8).raw_range(),
         }
     }
 
+    /// True for a scalar IEEE float type (arrays are containers, not floats).
     pub fn is_float(self) -> bool {
         matches!(self, Self::F32 | Self::F64)
+    }
+
+    /// True for `string[N]` text fields.
+    pub fn is_text(self) -> bool {
+        matches!(self, Self::Text(_))
     }
 }
 
@@ -404,6 +508,8 @@ impl fmt::Display for DataType {
             Self::Int(n) => write!(f, "i{n}"),
             Self::F32 => f.write_str("f32"),
             Self::F64 => f.write_str("f64"),
+            Self::Array(e, n) => write!(f, "{e}[{n}]"),
+            Self::Text(o) => write!(f, "string[{o}]"),
         }
     }
 }
@@ -593,9 +699,42 @@ mod tests {
         assert_eq!(DataType::parse("u1"), Some(DataType::Uint(1)));
         assert_eq!(DataType::parse("i64"), Some(DataType::Int(64)));
         assert_eq!(DataType::parse("f32"), Some(DataType::F32));
-        for bad in ["u0", "u65", "i1", "x8", "u", "u08", ""] {
+        assert_eq!(
+            DataType::parse("u8[16]"),
+            Some(DataType::Array(Scalar::Uint(8), 16))
+        );
+        assert_eq!(
+            DataType::parse("f32[4]"),
+            Some(DataType::Array(Scalar::F32, 4))
+        );
+        assert_eq!(DataType::parse("string[32]"), Some(DataType::Text(32)));
+        assert_eq!(DataType::Text(32).bits(), 256);
+        assert_eq!(
+            DataType::parse("u8[1]"),
+            Some(DataType::Array(Scalar::Uint(8), 1))
+        );
+        for bad in [
+            "u0",
+            "u65",
+            "i1",
+            "x8",
+            "u",
+            "u08",
+            "",
+            "u8[0]",
+            "u8[]",
+            "u8[4][2]",
+            "string[0]",
+            "string[]",
+            "u8[04]",
+            "[4]",
+            "u8[4",
+            "u8 4]",
+            "string[4294967296]",
+        ] {
             assert_eq!(DataType::parse(bad), None, "{bad}");
         }
+        assert_eq!(DataType::parse("u16[65535]").unwrap().bits(), 16 * 65535);
     }
 
     #[test]

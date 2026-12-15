@@ -87,6 +87,10 @@ pub const RULES: &[(&str, &str)] = &[
         "FZ016",
         "id does not name an unsigned integer field / argument, or its value does not fit",
     ),
+    (
+        "FZ017",
+        "non-scalar member misused: calibration, enum, limits, range, default or endianness on an array or string member",
+    ),
 ];
 
 /// FZ016: `id` must name an unsigned integer field/argument of the same
@@ -347,26 +351,53 @@ struct ValueSpec<'a> {
 /// Checks shared by fields and arguments; returns the reachable eng range.
 fn value_checks(cx: &mut Ctx<'_>, v: &ValueSpec<'_>) -> Option<(f64, f64)> {
     let endian = v.endianness.unwrap_or(cx.d.mission.endianness);
-    let bits = v.ty.bits();
-    if endian == Endianness::Little {
-        if bits <= 8 && v.endianness.is_some() {
+    // FZ017: what a non-scalar member may not carry.
+    if v.ty.is_text() {
+        if v.calibration.is_some() || !v.enumeration.is_empty() {
+            cx.error(
+                "FZ017",
+                &v.path,
+                "a string field takes no calibration or enumeration".into(),
+            );
+        }
+        if v.endianness.is_some() {
+            cx.warn(
+                "FZ017",
+                &v.path,
+                "endianness has no effect on a string field".into(),
+            );
+        }
+        if !v.offset_bits.is_multiple_of(8) {
+            cx.error(
+                "FZ017",
+                &v.path,
+                format!(
+                    "a string field must start on an octet boundary (offset {})",
+                    v.offset_bits
+                ),
+            );
+        }
+    } else if endian == Endianness::Little {
+        // For arrays the element type is what endianness works on.
+        let ebits = v.ty.elem_dtype().bits();
+        if ebits <= 8 && v.endianness.is_some() {
             cx.warn(
                 "FZ005",
                 &v.path,
-                format!("little-endian has no effect on a {bits}-bit field"),
+                format!("little-endian has no effect on a {ebits}-bit field"),
             );
-        } else if bits > 8 && (!v.offset_bits.is_multiple_of(8) || !bits.is_multiple_of(8)) {
+        } else if ebits > 8 && (!v.offset_bits.is_multiple_of(8) || !ebits.is_multiple_of(8)) {
             cx.error(
                 "FZ005",
                 &v.path,
                 format!(
-                    "little-endian field must be octet-aligned and whole octets (offset {}, {bits} bits)",
+                    "little-endian field must be octet-aligned and whole octets (offset {}, {ebits}-bit elements)",
                     v.offset_bits
                 ),
             );
         }
     }
-    if v.ty.is_float() && !v.offset_bits.is_multiple_of(8) {
+    if v.ty.elem_dtype().is_float() && !v.offset_bits.is_multiple_of(8) {
         cx.warn(
             "FZ005",
             &v.path,
@@ -389,7 +420,7 @@ fn value_checks(cx: &mut Ctx<'_>, v: &ValueSpec<'_>) -> Option<(f64, f64)> {
         }
     };
     let eng = match cal {
-        Some(c) => calibration_over_type(cx, &v.path, c, v.ty),
+        Some(c) => calibration_over_type(cx, &v.path, c, v.ty.elem_dtype()),
         None if !v.ty.is_float() => Some(v.ty.raw_range()),
         None => None,
     };
@@ -399,7 +430,7 @@ fn value_checks(cx: &mut Ctx<'_>, v: &ValueSpec<'_>) -> Option<(f64, f64)> {
     let mut raws = BTreeMap::new();
     let mut labels = BTreeMap::new();
     for e in v.enumeration {
-        if v.ty.is_float() {
+        if v.ty.elem_dtype().is_float() {
             cx.error("FZ010", &v.path, "enumerations need an integer type".into());
             break;
         }
@@ -578,7 +609,13 @@ fn packets(cx: &mut Ctx<'_>) {
                     enumeration: &f.enumeration,
                 },
             );
-            if needs_unit(&f.calibration, f.limits.is_some(), &f.enumeration) && f.unit.is_none() {
+            if f.ty.is_text() {
+                if f.limits.is_some() {
+                    cx.error("FZ017", &fpath, "a string field takes no limits".into());
+                }
+            } else if needs_unit(&f.calibration, f.limits.is_some(), &f.enumeration)
+                && f.unit.is_none()
+            {
                 cx.warn(
                     "FZ006",
                     &fpath,
@@ -735,6 +772,17 @@ fn commands(cx: &mut Ctx<'_>) {
                     enumeration: &a.enumeration,
                 },
             );
+            if a.ty.is_text() {
+                if a.range.is_some() || a.default.is_some() {
+                    cx.error(
+                        "FZ017",
+                        &apath,
+                        "a string argument takes no range or default".into(),
+                    );
+                }
+            } else if a.ty.count().is_some() && a.default.is_some() {
+                cx.error("FZ017", &apath, "an array argument takes no default".into());
+            }
             if needs_unit(&a.calibration, a.range.is_some(), &a.enumeration) && a.unit.is_none() {
                 cx.warn(
                     "FZ006",
