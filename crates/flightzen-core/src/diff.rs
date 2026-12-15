@@ -295,6 +295,7 @@ fn value_changes(
         u32,
         DataType,
         Endianness,
+        &Option<LenSource>,
         String,
         &Option<String>,
         &[EnumEntry],
@@ -303,18 +304,31 @@ fn value_changes(
         u32,
         DataType,
         Endianness,
+        &Option<LenSource>,
         String,
         &Option<String>,
         &[EnumEntry],
     ),
 ) {
-    let (oo, ot, oe, oc, ou, oen) = o;
-    let (no, nt, ne, nc, nu, nen) = n;
+    let (oo, ot, oe, ol, oc, ou, oen) = o;
+    let (no, nt, ne, nl, nc, nu, nen) = n;
     if oo != no {
         cx.push(Class::Breaking, path, format!("offset_bits {oo} -> {no}"));
     }
     if ot != nt {
         cx.push(Class::Breaking, path, format!("type {ot} -> {nt}"));
+    }
+    if ol != nl {
+        let show = |l: &Option<LenSource>| match l {
+            Some(LenSource::Member(n)) => format!("length `{n}`"),
+            Some(LenSource::RestOfPacket) => "length `packet`".into(),
+            None => "fixed length".into(),
+        };
+        cx.push(
+            Class::Breaking,
+            path,
+            format!("{} -> {}", show(ol), show(nl)),
+        );
     }
     if oe != ne {
         cx.push(
@@ -444,6 +458,7 @@ fn packets(cx: &mut Cx<'_>) {
                     of.offset_bits,
                     of.ty,
                     of.endianness.unwrap_or(old.mission.endianness),
+                    &of.length,
                     cal_text(old, &of.calibration),
                     &of.unit,
                     &of.enumeration,
@@ -452,6 +467,7 @@ fn packets(cx: &mut Cx<'_>) {
                     nf.offset_bits,
                     nf.ty,
                     nf.endianness.unwrap_or(new.mission.endianness),
+                    &nf.length,
                     cal_text(new, &nf.calibration),
                     &nf.unit,
                     &nf.enumeration,
@@ -541,6 +557,7 @@ fn commands(cx: &mut Cx<'_>) {
                     oa.offset_bits,
                     oa.ty,
                     oa.endianness.unwrap_or(old.mission.endianness),
+                    &oa.length,
                     cal_text(old, &oa.calibration),
                     &oa.unit,
                     &oa.enumeration,
@@ -549,6 +566,7 @@ fn commands(cx: &mut Cx<'_>) {
                     na.offset_bits,
                     na.ty,
                     na.endianness.unwrap_or(new.mission.endianness),
+                    &na.length,
                     cal_text(new, &na.calibration),
                     &na.unit,
                     &na.enumeration,

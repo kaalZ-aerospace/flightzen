@@ -127,6 +127,8 @@ struct Item {
     /// Dictionary name from `FlightZen:name` ancillary, when the XTCE name
     /// had to be mangled or prefixed.
     fz_name: Option<String>,
+    /// Runtime length source from `FlightZen:length` ancillary.
+    length: Option<LenSource>,
 }
 
 /// The `FlightZen:name` ancillary payload on a parameter or argument.
@@ -136,6 +138,24 @@ fn fz_name(e: &Element) -> Option<String> {
         .find(|a| a.attr("name") == Some("FlightZen:name"))
         .map(|a| a.text.clone())
         .filter(|t| !t.is_empty())
+}
+
+/// The `FlightZen:length` ancillary payload on a parameter or argument.
+fn fz_length(e: &Element) -> Option<LenSource> {
+    let s = e
+        .child("AncillaryDataSet")?
+        .children_named("AncillaryData")
+        .find(|a| a.attr("name") == Some("FlightZen:length"))?
+        .text
+        .trim()
+        .to_string();
+    (!s.is_empty()).then(|| {
+        if s == "packet" {
+            LenSource::RestOfPacket
+        } else {
+            LenSource::Member(s)
+        }
+    })
 }
 
 /// One laid-out entry of a container chain.
@@ -633,6 +653,7 @@ fn collect<'a>(ss: &'a Element, d: &mut Defs<'a>, cx: &mut Ctx) {
                     description: description(p),
                     initial: p.attr("initialValue").and_then(num),
                     fz_name: fz_name(p),
+                    length: fz_length(p),
                 };
                 insert_unique(&mut d.params, n, item, "parameter", cx);
             }
@@ -856,6 +877,7 @@ fn field_from(p: &Placed, origin: u32, item: &Item, raw: DataType, ty: &Ty) -> F
         offset_bits: p.start - origin,
         ty: raw,
         endianness: ty.endianness,
+        length: item.length.clone(),
         calibration: ty.calibration.clone().map(CalibrationRef::Inline),
         unit: ty.unit.clone(),
         limits: ty.limits,
@@ -1079,6 +1101,7 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
                                 description: description(a),
                                 initial: a.attr("initialValue").and_then(num),
                                 fz_name: fz_name(a),
+                                length: fz_length(a),
                             },
                             a.line,
                         ));
@@ -1248,6 +1271,7 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
                 offset_bits: p.start - origin,
                 ty: raw,
                 endianness: atty.endianness,
+                length: item.length.clone(),
                 calibration: atty.calibration.clone().map(CalibrationRef::Inline),
                 unit: atty.unit.clone(),
                 range: atty.range,

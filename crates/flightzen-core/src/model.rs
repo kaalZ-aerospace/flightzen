@@ -296,6 +296,9 @@ pub struct Field {
     pub ty: DataType,
     /// Overrides the mission default byte order.
     pub endianness: Option<Endianness>,
+    /// Runtime element/octet count source for a capped `u8[N]` or
+    /// `string[N]` member.
+    pub length: Option<LenSource>,
     pub calibration: Option<CalibrationRef>,
     pub unit: Option<String>,
     pub limits: Option<Limits>,
@@ -327,6 +330,20 @@ pub struct IdMatch {
     pub value: u64,
 }
 
+/// Runtime length of a capped byte field (`u8[N]` or `string[N]`).
+///
+/// The declared type always carries the hard cap. A member in the middle of
+/// a packet still reserves its whole cap on the wire; when it is last, the
+/// packet may end after the runtime count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LenSource {
+    /// Another unsigned-integer member declared earlier on the wire carries
+    /// the element/octet count.
+    Member(String),
+    /// The member occupies all remaining application-data octets.
+    RestOfPacket,
+}
+
 /// A command argument.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Argument {
@@ -334,6 +351,9 @@ pub struct Argument {
     pub offset_bits: u32,
     pub ty: DataType,
     pub endianness: Option<Endianness>,
+    /// Runtime element/octet count source for a capped `u8[N]` or
+    /// `string[N]` member.
+    pub length: Option<LenSource>,
     pub calibration: Option<CalibrationRef>,
     pub unit: Option<String>,
     /// Valid engineering range `[min, max]`.
@@ -503,6 +523,12 @@ impl DataType {
     /// True for `string[N]` text fields.
     pub fn is_text(self) -> bool {
         matches!(self, Self::Text(_))
+    }
+
+    /// True when the type can be variable-length: a capped sequence of
+    /// octets (`u8[N]` or `string[N]`).
+    pub fn is_capped_octets(self) -> bool {
+        matches!(self, Self::Array(Scalar::Uint(8), _) | Self::Text(_))
     }
 }
 

@@ -264,13 +264,16 @@ impl<'d> Ctx<'d> {
 
         let Some(dict) = self.dict else { return };
         let time_code = dict.mission.time_code.as_ref();
-        let (sh, crc, fields): (SecondaryHeader, bool, Vec<(&str, u32, DataType)>) = match def {
+        /// `(member index, name, bit offset, type, length source)`.
+        type MemberRow<'a> = (usize, &'a str, u32, DataType, Option<&'a LenSource>);
+        let (sh, crc, fields): (SecondaryHeader, bool, Vec<MemberRow<'_>>) = match def {
             Some(Definition::Telemetry(pk)) => (
                 pk.secondary_header,
                 pk.crc,
                 pk.fields
                     .iter()
-                    .map(|f| (f.name.as_str(), f.offset_bits, f.ty))
+                    .enumerate()
+                    .map(|(i, f)| (i, f.name.as_str(), f.offset_bits, f.ty, f.length.as_ref()))
                     .collect(),
             ),
             Some(Definition::Command(c)) => (
@@ -278,7 +281,8 @@ impl<'d> Ctx<'d> {
                 false,
                 c.args
                     .iter()
-                    .map(|a| (a.name.as_str(), a.offset_bits, a.ty))
+                    .enumerate()
+                    .map(|(i, a)| (i, a.name.as_str(), a.offset_bits, a.ty, a.length.as_ref()))
                     .collect(),
             ),
             None => (SecondaryHeader::None, false, Vec::new()),
@@ -414,10 +418,10 @@ impl<'d> Ctx<'d> {
         let user = p.data.get(sh_len.min(user_end)..user_end).unwrap_or(&[]);
         if !fields.is_empty() {
             let mut rows = Vec::new();
-            let mut order: Vec<(&str, u32, DataType)> = fields.clone();
-            order.sort_by_key(|f| f.1);
+            let mut order = fields.clone();
+            order.sort_by_key(|f| f.2);
             let mut cursor: u64 = 0;
-            for (name, off, ty) in order {
+            for (i, name, off, ty, length) in order {
                 let off = off as u64;
                 if off > cursor {
                     let gap = (off - cursor) as u32;
@@ -428,13 +432,24 @@ impl<'d> Ctx<'d> {
                 let vals: Vec<&crate::decode::Value<'_>> =
                     decoded.values.iter().filter(|v| v.name == name).collect();
                 if vals.is_empty() {
+                    let oob = decoded.anomalies.iter().any(
+                        |a| matches!(a, crate::decode::Anomaly::FieldOutOfBounds { field } if *field == i),
+                    );
                     rows.push(Row {
                         bit: off,
                         width: ty.bits(),
                         bits: String::new(),
                         name: name.into(),
-                        value: String::new(),
-                        problem: Some("past the end of the packet".into()),
+                        value: if oob || length.is_none() {
+                            String::new()
+                        } else {
+                            match length {
+                                Some(LenSource::Member(n)) => format!("(0 elements — len {n})"),
+                                _ => "(0 octets — len packet)".into(),
+                            }
+                        },
+                        problem: (oob || length.is_none())
+                            .then(|| "past the end of the packet".into()),
                     });
                     continue;
                 }

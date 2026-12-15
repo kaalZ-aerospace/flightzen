@@ -26,8 +26,8 @@ use alloc::vec::Vec;
 use crate::bits::{self, Raw};
 use crate::crc::crc16_ccitt;
 use crate::model::{
-    Argument, Calibration, Command, DataType, Dictionary, EnumEntry, Field, Packet,
-    SecondaryHeader, TmFrameConfig,
+    Argument, Calibration, Command, DataType, Dictionary, EnumEntry, Field, LenSource, Packet,
+    Scalar, SecondaryHeader, TmFrameConfig,
 };
 use crate::spp::PrimaryHeader;
 use crate::time;
@@ -105,13 +105,31 @@ fn masked_float(v: f64, ty: DataType) -> Raw {
     }
 }
 
-/// Field `field_span`: application-data octets covering every field.
-fn span<'a>(members: impl Iterator<Item = (u32, DataType)> + 'a) -> u32 {
+/// Hard cap in octets/elements for a variable member.
+fn var_cap(ty: DataType) -> Option<u16> {
+    match ty {
+        DataType::Array(Scalar::Uint(8), n) | DataType::Text(n) => Some(n),
+        _ => None,
+    }
+}
+
+/// Member wire span: a last variable member only needs its runtime count;
+/// an interior one reserves the whole cap.
+fn wire_bits(ty: DataType, is_tail_var: bool, count: Option<u16>) -> u64 {
+    if is_tail_var {
+        count.unwrap_or(0) as u64 * 8
+    } else {
+        ty.bits() as u64
+    }
+}
+
+/// Field `field_span`: application-data octets covering every member.
+fn span<'a>(members: impl Iterator<Item = (u32, u64)> + 'a) -> u32 {
     members
-        .map(|(o, t)| o + t.bits())
+        .map(|(o, b)| o as u64 + b)
         .max()
         .unwrap_or(0)
-        .div_ceil(8)
+        .div_ceil(8) as u32
 }
 
 /// Stateful traffic generator: per-APID sequence counts and the onboard
@@ -165,14 +183,50 @@ impl<'d> Sim<'d> {
                 data.extend_from_slice(&time::encode(tc, self.since_epoch_ns));
             }
         }
-        let user_len = p
-            .length_bytes
-            .unwrap_or_else(|| span(p.fields.iter().map(|f| (f.offset_bits, f.ty))));
+        let mut counts = BTreeMap::new();
+        let mut len_values = BTreeMap::new();
+        for f in &p.fields {
+            let (Some(src), Some(cap)) = (f.length.as_ref(), var_cap(f.ty)) else {
+                continue;
+            };
+            let count = match src {
+                LenSource::Member(name) => {
+                    let is_id = p.id.as_ref().is_some_and(|id| id.field == *name);
+                    if is_id {
+                        p.id.as_ref().map_or(0, |id| id.value.min(cap as u64))
+                    } else {
+                        let n = self.rng.below(cap as u64 + 1);
+                        len_values.insert(name.clone(), n);
+                        n
+                    }
+                }
+                LenSource::RestOfPacket => self.rng.below(cap as u64 + 1),
+            } as u16;
+            counts.insert(f.name.clone(), count);
+        }
+        let user_len = p.length_bytes.unwrap_or_else(|| {
+            span(p.fields.iter().enumerate().map(|(i, f)| {
+                (
+                    f.offset_bits,
+                    wire_bits(
+                        f.ty,
+                        f.length.is_some() && i + 1 == p.fields.len(),
+                        counts.get(&f.name).copied(),
+                    ),
+                )
+            }))
+        });
         let mut user = vec![0u8; user_len as usize];
         for f in &p.fields {
-            self.write_member(&mut user, f.offset_bits, f.ty, f.endianness, |s, ty| {
-                s.field_raw(f, p, ty)
-            })?;
+            let forced = len_values.get(&f.name).copied();
+            self.write_member(
+                &mut user,
+                f.offset_bits,
+                f.ty,
+                counts.get(&f.name).copied(),
+                f.endianness,
+                |s, ty| s.field_raw(f, p, ty, forced),
+            )?;
         }
         data.extend_from_slice(&user);
         if p.crc {
@@ -215,11 +269,50 @@ impl<'d> Sim<'d> {
                 source as u8,
             ]);
         }
-        let mut user = vec![0u8; span(c.args.iter().map(|a| (a.offset_bits, a.ty))) as usize];
+        let mut counts = BTreeMap::new();
+        let mut len_values = BTreeMap::new();
         for a in &c.args {
-            self.write_member(&mut user, a.offset_bits, a.ty, a.endianness, |s, ty| {
-                s.arg_raw(a, c, ty)
-            })?;
+            let (Some(src), Some(cap)) = (a.length.as_ref(), var_cap(a.ty)) else {
+                continue;
+            };
+            let count = match src {
+                LenSource::Member(name) => {
+                    let is_id = c.id.as_ref().is_some_and(|id| id.field == *name);
+                    if is_id {
+                        c.id.as_ref().map_or(0, |id| id.value.min(cap as u64))
+                    } else {
+                        let n = self.rng.below(cap as u64 + 1);
+                        len_values.insert(name.clone(), n);
+                        n
+                    }
+                }
+                LenSource::RestOfPacket => self.rng.below(cap as u64 + 1),
+            } as u16;
+            counts.insert(a.name.clone(), count);
+        }
+        let mut user = vec![
+            0u8;
+            span(c.args.iter().enumerate().map(|(i, a)| {
+                (
+                    a.offset_bits,
+                    wire_bits(
+                        a.ty,
+                        a.length.is_some() && i + 1 == c.args.len(),
+                        counts.get(&a.name).copied(),
+                    ),
+                )
+            })) as usize
+        ];
+        for a in &c.args {
+            let forced = len_values.get(&a.name).copied();
+            self.write_member(
+                &mut user,
+                a.offset_bits,
+                a.ty,
+                counts.get(&a.name).copied(),
+                a.endianness,
+                |s, ty| s.arg_raw(a, c, ty, forced),
+            )?;
         }
         data.extend_from_slice(&user);
         Ok(primary(
@@ -245,14 +338,15 @@ impl<'d> Sim<'d> {
         buf: &mut [u8],
         offset_bits: u32,
         ty: DataType,
+        count: Option<u16>,
         endianness: Option<crate::model::Endianness>,
         draw: impl Fn(&mut Self, DataType) -> Raw,
     ) -> Result<(), bits::BitError> {
         let endian = endianness.unwrap_or(self.dict.mission.endianness);
         match ty {
-            DataType::Array(elem, count) => {
+            DataType::Array(elem, cap) => {
                 let ebits = elem.dtype().bits() as u64;
-                for i in 0..count {
+                for i in 0..count.unwrap_or(cap) {
                     let raw = draw(self, elem.dtype());
                     bits::write(
                         buf,
@@ -264,13 +358,16 @@ impl<'d> Sim<'d> {
                 }
                 Ok(())
             }
-            DataType::Text(octets) => bits::write(
-                buf,
-                offset_bits as u64,
-                ty,
-                endian,
-                Raw::Text(self.text(octets)),
-            ),
+            DataType::Text(cap) => {
+                let octets = count.unwrap_or(cap);
+                bits::write(
+                    buf,
+                    offset_bits as u64,
+                    DataType::Text(octets),
+                    endian,
+                    Raw::Text(self.text(octets)),
+                )
+            }
             scalar => bits::write(buf, offset_bits as u64, scalar, endian, draw(self, scalar)),
         }
     }
@@ -339,11 +436,12 @@ impl<'d> Sim<'d> {
     }
 
     /// One scalar element for a field (`ty` is the element type for arrays).
-    fn field_raw(&mut self, f: &Field, p: &Packet, ty: DataType) -> Raw {
+    fn field_raw(&mut self, f: &Field, p: &Packet, ty: DataType, forced: Option<u64>) -> Raw {
         let fixed =
             p.id.as_ref()
                 .filter(|id| id.field == f.name && matches!(f.ty, DataType::Uint(_)))
-                .map(|id| id.value);
+                .map(|id| id.value)
+                .or(forced);
         let band = f
             .limits
             .as_ref()
@@ -354,11 +452,12 @@ impl<'d> Sim<'d> {
     }
 
     /// One scalar element for an argument (`ty` is the element type for arrays).
-    fn arg_raw(&mut self, a: &Argument, c: &Command, ty: DataType) -> Raw {
+    fn arg_raw(&mut self, a: &Argument, c: &Command, ty: DataType, forced: Option<u64>) -> Raw {
         let fixed =
             c.id.as_ref()
                 .filter(|id| id.field == a.name && matches!(a.ty, DataType::Uint(_)))
-                .map(|id| id.value);
+                .map(|id| id.value)
+                .or(forced);
         // A declared default without a calibration is already the raw value.
         if fixed.is_none() && a.calibration.is_none() && a.enumeration.is_empty() {
             if let (Some(d), true) = (a.default, a.ty.count().is_none() && !a.ty.is_text()) {

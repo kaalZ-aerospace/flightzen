@@ -356,6 +356,7 @@ const FIELD_KEYS: &[&str] = &[
     "offset_bits",
     "type",
     "endianness",
+    "length",
     "calibration",
     "unit",
     "limits",
@@ -379,6 +380,7 @@ const ARG_KEYS: &[&str] = &[
     "offset_bits",
     "type",
     "endianness",
+    "length",
     "calibration",
     "unit",
     "range",
@@ -497,6 +499,20 @@ fn id_match(v: Option<&Value>, path: String) -> R<Option<IdMatch>> {
     }))
 }
 
+fn len_source(v: Option<&Value>, path: &Obj<'_>) -> R<Option<LenSource>> {
+    let Some(v) = v else { return Ok(None) };
+    let s = v.as_str().ok_or_else(|| DictError {
+        line: None,
+        path: path.sub("length"),
+        message: "expected a member name or `packet`".into(),
+    })?;
+    Ok(Some(if s == "packet" {
+        LenSource::RestOfPacket
+    } else {
+        LenSource::Member(s.to_string())
+    }))
+}
+
 fn field(v: &Value, path: String) -> R<Field> {
     let o = Obj::new(v, path, FIELD_KEYS)?;
     Ok(Field {
@@ -507,6 +523,7 @@ fn field(v: &Value, path: String) -> R<Field> {
             .str_("endianness")?
             .map(|s| endianness(&s, &o.sub("endianness")))
             .transpose()?,
+        length: len_source(o.get("length"), &o)?,
         calibration: calibration_ref(o.get("calibration"), &o.sub("calibration"))?,
         unit: o.str_("unit")?,
         limits: limits(o.get("limits"), o.sub("limits"))?,
@@ -560,6 +577,7 @@ fn argument(v: &Value, path: String) -> R<Argument> {
             .str_("endianness")?
             .map(|s| endianness(&s, &o.sub("endianness")))
             .transpose()?,
+        length: len_source(o.get("length"), &o)?,
         calibration: calibration_ref(o.get("calibration"), &o.sub("calibration"))?,
         unit: o.str_("unit")?,
         range: o
@@ -982,6 +1000,11 @@ pub fn to_string(d: &Dictionary) -> String {
             if let Some(e) = f.endianness {
                 w.s("endianness", e.as_str());
             }
+            match &f.length {
+                Some(LenSource::Member(n)) => w.s("length", n),
+                Some(LenSource::RestOfPacket) => w.s("length", "packet"),
+                None => {}
+            }
             w.cal(&f.calibration);
             w.opt_s("unit", &f.unit);
             if let Some(l) = &f.limits {
@@ -1026,6 +1049,11 @@ pub fn to_string(d: &Dictionary) -> String {
             w.s("type", &a.ty.to_string());
             if let Some(e) = a.endianness {
                 w.s("endianness", e.as_str());
+            }
+            match &a.length {
+                Some(LenSource::Member(n)) => w.s("length", n),
+                Some(LenSource::RestOfPacket) => w.s("length", "packet"),
+                None => {}
             }
             w.cal(&a.calibration);
             w.opt_s("unit", &a.unit);

@@ -267,8 +267,30 @@ fn one_value<'d>(
     }
 }
 
+/// Runtime octet/element count for a capped variable member.
+fn var_count(
+    source: &LenSource,
+    values: &[Value<'_>],
+    buf: &[u8],
+    offset_bits: u32,
+    cap: u16,
+) -> u16 {
+    let room = (buf.len() as u64 * 8).saturating_sub(offset_bits as u64) / 8;
+    let wanted = match source {
+        LenSource::RestOfPacket => room,
+        LenSource::Member(name) => values
+            .iter()
+            .find(|v| v.name == name.as_str() && v.index.is_none())
+            .and_then(|v| v.raw.as_i128())
+            .filter(|&n| n >= 0)
+            .map_or(0, |n| n as u64),
+    };
+    wanted.min(cap as u64).min(room) as u16
+}
+
 /// Reads one field/argument: one [`Value`] per element for array fields,
-/// otherwise a single value. Empty when any element is out of bounds.
+/// otherwise a single value. `None` when the member lies (partly) beyond
+/// the buffer; `Some(empty)` is a legitimately empty variable member.
 #[allow(clippy::too_many_arguments)]
 fn read_values<'d>(
     dict: &'d Dictionary,
@@ -276,25 +298,27 @@ fn read_values<'d>(
     name: &'d str,
     offset_bits: u32,
     ty: DataType,
+    length: Option<&LenSource>,
+    values: &[Value<'_>],
     endianness: Option<Endianness>,
     calibration: &'d Option<CalibrationRef>,
     unit: &'d Option<String>,
     enumeration: &'d [EnumEntry],
     limits: Option<&Limits>,
-) -> Vec<Value<'d>> {
+) -> Option<Vec<Value<'d>>> {
     let endian = endianness.unwrap_or(dict.mission.endianness);
-    let mut out = Vec::new();
-    if let DataType::Array(elem, count) = ty {
+    if let DataType::Array(elem, cap) = ty {
+        let count = length.map_or(cap, |l| var_count(l, values, buf, offset_bits, cap));
         let ebits = elem.dtype().bits() as u64;
+        let mut out = Vec::new();
         for i in 0..count {
-            let Ok(raw) = bits::read(
+            let raw = bits::read(
                 buf,
                 offset_bits as u64 + i as u64 * ebits,
                 elem.dtype(),
                 endian,
-            ) else {
-                return Vec::new();
-            };
+            )
+            .ok()?;
             out.push(one_value(
                 dict,
                 name,
@@ -306,22 +330,28 @@ fn read_values<'d>(
                 limits,
             ));
         }
-        return out;
+        return Some(out);
     }
-    match bits::read(buf, offset_bits as u64, ty, endian) {
-        Ok(raw) => out.push(one_value(
-            dict,
-            name,
-            None,
-            raw,
-            calibration,
-            unit,
-            enumeration,
-            limits,
-        )),
-        Err(_) => out.clear(),
-    }
-    out
+    let ty = match (ty, length) {
+        (DataType::Text(cap), Some(l)) => {
+            DataType::Text(var_count(l, values, buf, offset_bits, cap))
+        }
+        _ => ty,
+    };
+    bits::read(buf, offset_bits as u64, ty, endian)
+        .ok()
+        .map(|raw| {
+            alloc::vec![one_value(
+                dict,
+                name,
+                None,
+                raw,
+                calibration,
+                unit,
+                enumeration,
+                limits,
+            )]
+        })
 }
 
 use alloc::string::String;
@@ -466,16 +496,18 @@ impl<'d> Decoder<'d> {
                         &f.name,
                         f.offset_bits,
                         f.ty,
+                        f.length.as_ref(),
+                        &out.values,
                         f.endianness,
                         &f.calibration,
                         &f.unit,
                         &f.enumeration,
                         f.limits.as_ref(),
                     );
-                    if vs.is_empty() {
-                        anomalies.push(Anomaly::FieldOutOfBounds { field: i });
+                    match vs {
+                        Some(vs) => out.values.extend(vs),
+                        None => anomalies.push(Anomaly::FieldOutOfBounds { field: i }),
                     }
-                    out.values.extend(vs);
                 }
             }
             Some(Definition::Command(c)) => {
@@ -486,16 +518,18 @@ impl<'d> Decoder<'d> {
                         &a.name,
                         a.offset_bits,
                         a.ty,
+                        a.length.as_ref(),
+                        &out.values,
                         a.endianness,
                         &a.calibration,
                         &a.unit,
                         &a.enumeration,
                         None,
                     );
-                    if vs.is_empty() {
-                        anomalies.push(Anomaly::FieldOutOfBounds { field: i });
+                    match vs {
+                        Some(vs) => out.values.extend(vs),
+                        None => anomalies.push(Anomaly::FieldOutOfBounds { field: i }),
                     }
-                    out.values.extend(vs);
                 }
             }
             None => {}
@@ -507,12 +541,28 @@ impl<'d> Decoder<'d> {
                 Some(Definition::Telemetry(pk)) => pk
                     .fields
                     .iter()
-                    .map(|f| f.offset_bits as u64 + f.ty.bits() as u64)
+                    .enumerate()
+                    .map(|(i, f)| {
+                        // A last variable member may legitimately be empty;
+                        // its declared cap is only the upper bound.
+                        if f.length.is_some() && i + 1 == pk.fields.len() {
+                            f.offset_bits as u64
+                        } else {
+                            f.offset_bits as u64 + f.ty.bits() as u64
+                        }
+                    })
                     .max(),
                 Some(Definition::Command(c)) => c
                     .args
                     .iter()
-                    .map(|a| a.offset_bits as u64 + a.ty.bits() as u64)
+                    .enumerate()
+                    .map(|(i, a)| {
+                        if a.length.is_some() && i + 1 == c.args.len() {
+                            a.offset_bits as u64
+                        } else {
+                            a.offset_bits as u64 + a.ty.bits() as u64
+                        }
+                    })
                     .max(),
                 None => None,
             }

@@ -435,6 +435,7 @@ pub fn import_rows(rows: &[Vec<String>], mission: MissionInfo) -> Result<Importe
                 offset_bits,
                 ty,
                 endianness,
+                length: None,
                 calibration,
                 unit,
                 range: pair(Col::RangeMin, Col::RangeMax, "range")?,
@@ -480,6 +481,7 @@ pub fn import_rows(rows: &[Vec<String>], mission: MissionInfo) -> Result<Importe
                 offset_bits,
                 ty,
                 endianness,
+                length: None,
                 calibration,
                 unit,
                 limits: if warn.is_some() || alarm.is_some() {

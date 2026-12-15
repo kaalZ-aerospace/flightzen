@@ -312,6 +312,7 @@ impl Layout<'_, '_> {
             offset_bits: self.cursor as u32,
             ty,
             endianness: endian,
+            length: None,
             calibration: None,
             unit: None,
             limits: None,

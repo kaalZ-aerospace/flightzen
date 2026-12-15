@@ -91,6 +91,10 @@ pub const RULES: &[(&str, &str)] = &[
         "FZ017",
         "non-scalar member misused: calibration, enum, limits, range, default or endianness on an array or string member",
     ),
+    (
+        "FZ018",
+        "invalid variable member: `length` needs `u8[N]`/`string[N]` on an octet boundary, `\"packet\"` last, a unique earlier unsigned-integer source",
+    ),
 ];
 
 /// FZ016: `id` must name an unsigned integer field/argument of the same
@@ -488,6 +492,82 @@ fn overlap_checks<'a>(
     }
 }
 
+struct LenSpec<'a> {
+    name: &'a str,
+    offset_bits: u32,
+    ty: DataType,
+    length: Option<&'a LenSource>,
+}
+
+/// FZ018: capped variable members (`u8[N]`/`string[N]` plus `length`) have
+/// to resolve their runtime count before they are read, and packet-rest
+/// members must be the physical tail.
+fn length_checks(cx: &mut Ctx<'_>, owner: &str, kind: &str, items: &[LenSpec<'_>]) {
+    let mut used_sources = BTreeMap::new();
+    for (i, item) in items.iter().enumerate() {
+        let Some(length) = item.length else { continue };
+        let path = format!("{owner}.{kind}[{}]", item.name);
+        if !item.ty.is_capped_octets() {
+            cx.error(
+                "FZ018",
+                &path,
+                "length applies only to `u8[N]` or `string[N]`".into(),
+            );
+            continue;
+        }
+        if !item.offset_bits.is_multiple_of(8) {
+            cx.error(
+                "FZ018",
+                &path,
+                "a variable-length member must start on an octet boundary".into(),
+            );
+        }
+        match length {
+            LenSource::RestOfPacket => {
+                if i + 1 != items.len()
+                    || items[..i].iter().any(|m| {
+                        m.offset_bits as u64 + m.ty.bits() as u64 > item.offset_bits as u64
+                    })
+                {
+                    cx.error(
+                        "FZ018",
+                        &path,
+                        "length = \"packet\" must be the last member on the wire".into(),
+                    );
+                }
+            }
+            LenSource::Member(name) => {
+                let src = items[..i].iter().find(|m| m.name == name.as_str());
+                match src {
+                    Some(src)
+                        if matches!(src.ty, DataType::Uint(_)) && src.length.is_none()
+                            && src.offset_bits as u64 + src.ty.bits() as u64
+                                <= item.offset_bits as u64 => {}
+                    Some(_) => cx.error(
+                        "FZ018",
+                        &path,
+                        format!(
+                            "length source `{name}` must be an earlier unsigned-integer member before this field on the wire"
+                        ),
+                    ),
+                    None => cx.error(
+                        "FZ018",
+                        &path,
+                        format!("length source `{name}` is not an earlier member"),
+                    ),
+                }
+                if used_sources.insert(name.as_str(), item.name).is_some() {
+                    cx.error(
+                        "FZ018",
+                        &path,
+                        format!("length source `{name}` is used by another member"),
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn packets(cx: &mut Ctx<'_>) {
     let d = cx.d;
     let mut names = BTreeMap::new();
@@ -674,6 +754,20 @@ fn packets(cx: &mut Ctx<'_>) {
                 "packet data field would be empty; CCSDS requires at least 1 octet".into(),
             );
         }
+        length_checks(
+            cx,
+            &path,
+            "field",
+            &p.fields
+                .iter()
+                .map(|f| LenSpec {
+                    name: f.name.as_str(),
+                    offset_bits: f.offset_bits,
+                    ty: f.ty,
+                    length: f.length.as_ref(),
+                })
+                .collect::<Vec<_>>(),
+        );
         overlap_checks(
             cx,
             &path,
@@ -803,6 +897,20 @@ fn commands(cx: &mut Ctx<'_>) {
                 }
             }
         }
+        length_checks(
+            cx,
+            &path,
+            "arg",
+            &c.args
+                .iter()
+                .map(|a| LenSpec {
+                    name: a.name.as_str(),
+                    offset_bits: a.offset_bits,
+                    ty: a.ty,
+                    length: a.length.as_ref(),
+                })
+                .collect::<Vec<_>>(),
+        );
         overlap_checks(
             cx,
             &path,

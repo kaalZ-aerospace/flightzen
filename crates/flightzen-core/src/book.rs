@@ -228,8 +228,13 @@ fn enum_cell(e: &[EnumEntry]) -> String {
 }
 
 /// `u16` → `u16`, or `u16·LE` when the field overrides the mission order.
-fn ty_cell(d: &Dictionary, ty: DataType, endianness: Option<Endianness>) -> String {
-    match endianness {
+fn ty_cell(
+    d: &Dictionary,
+    ty: DataType,
+    endianness: Option<Endianness>,
+    length: Option<&LenSource>,
+) -> String {
+    let base = match endianness {
         Some(e) if e != d.mission.endianness => {
             format!(
                 "`{ty}`·{}",
@@ -237,6 +242,11 @@ fn ty_cell(d: &Dictionary, ty: DataType, endianness: Option<Endianness>) -> Stri
             )
         }
         _ => format!("`{ty}`"),
+    };
+    match length {
+        Some(LenSource::Member(n)) => format!("{base}, len `{n}`"),
+        Some(LenSource::RestOfPacket) => format!("{base}, len packet"),
+        None => base,
     }
 }
 
@@ -297,7 +307,7 @@ fn packet(o: &mut String, d: &Dictionary, p: &Packet) {
             "| `{}` | {} | {} | {} | {} | {} | {} | {} |",
             esc(&f.name),
             bits_cell(f.offset_bits, f.ty),
-            ty_cell(d, f.ty, f.endianness),
+            ty_cell(d, f.ty, f.endianness, f.length.as_ref()),
             f.unit.as_deref().unwrap_or(""),
             cal_cell(&f.calibration),
             limits_cell(&f.limits),
@@ -336,7 +346,7 @@ fn command(o: &mut String, d: &Dictionary, c: &Command) {
             "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} |",
             esc(&a.name),
             bits_cell(a.offset_bits, a.ty),
-            ty_cell(d, a.ty, a.endianness),
+            ty_cell(d, a.ty, a.endianness, a.length.as_ref()),
             a.unit.as_deref().unwrap_or(""),
             cal_cell(&a.calibration),
             a.default.map(|v| v.to_string()).unwrap_or_default(),
