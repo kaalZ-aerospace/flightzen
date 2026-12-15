@@ -50,7 +50,8 @@ Usage:
 
 Input for decode and verify is hex text by default (whitespace and #
 comments ignored); use --binary for raw bytes. --frames reads TM, AOS or
-TC frames as laid out in [mission].tm_frame, aos_frame or tc_frame.
+TC or USLP frames as laid out in the [mission] frame key
+(tm_frame, aos_frame, tc_frame, uslp_frame).
 
 gen writes code from the dictionary: a C99 header, a Python 3 module (stdlib
 only) or an XTCE 1.2 document. It refuses a dictionary with lint errors.
@@ -82,7 +83,7 @@ seeded (--seed makes runs reproducible), honour enums, id matches,
 defaults and limit/range bands. Output is hex text — `sim | decode`
 pipelines directly — or raw bytes with --binary. --frames packs packets
 into frames per [mission].tm_frame or aos_frame (telemetry downlink) or
-tc_frame (telecommand uplink).
+tc_frame (telecommand uplink); uslp_frame follows its `uplink` flag.
 
 Exit codes: 0 ok, 1 findings (lint errors, breaking or under-versioned diff,
 anomalies with --fail-on-anomaly, fmt --check differences, verify
@@ -414,7 +415,7 @@ fn decode_events<'d>(
     let events = if frames {
         let cfg = d.mission.frame.ok_or_else(|| {
             input_err(format!(
-                "{dict_path}: --frames needs [mission].tm_frame, aos_frame or tc_frame in the dictionary"
+                "{dict_path}: --frames needs a [mission] frame key (tm_frame, aos_frame, tc_frame, uslp_frame) in the dictionary"
             ))
         })?;
         dec.decode_frames(&bytes, &cfg)
@@ -600,7 +601,7 @@ fn cmd_sim(mut a: Args) -> CliResult {
     let cfg = if frames {
         let cfg = d.mission.frame.ok_or_else(|| {
             input_err(format!(
-                "{dict_path}: --frames needs [mission].tm_frame, aos_frame or tc_frame in the dictionary"
+                "{dict_path}: --frames needs a [mission] frame key (tm_frame, aos_frame, tc_frame, uslp_frame) in the dictionary"
             ))
         })?;
         let has_cmds = sel.iter().any(|d| matches!(d, SimDef::Command(_)));
@@ -616,11 +617,23 @@ fn cmd_sim(mut a: Args) -> CliResult {
                     "--frames carries telemetry; commands cannot be framed",
                 ))
             }
+            FrameConfig::Uslp(u) => {
+                if u.uplink && has_tm {
+                    return Err(usage_err(
+                        "--frames on a USLP uplink carries telecommand; telemetry cannot be framed",
+                    ));
+                }
+                if !u.uplink && has_cmds {
+                    return Err(usage_err(
+                        "--frames on a USLP downlink carries telemetry; commands cannot be framed",
+                    ));
+                }
+            }
             _ => {}
         }
         let max_vc = match &cfg {
             FrameConfig::Tm(_) => 7,
-            FrameConfig::Aos(_) | FrameConfig::Tc(_) => 63,
+            FrameConfig::Aos(_) | FrameConfig::Tc(_) | FrameConfig::Uslp(_) => 63,
         };
         if vcid > max_vc {
             return Err(usage_err(format!("--vcid {vcid} exceeds 0..={max_vc}")));
