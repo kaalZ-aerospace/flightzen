@@ -1,0 +1,63 @@
+# Parity case: variable-length members behind byte-bounds caps.
+#
+# `length = "n"` reads the element/octet count from an earlier member;
+# `length = "packet"` takes the rest of application data (tail members
+# only). Every surface — Rust, generated C, generated Python, XTCE
+# round-trip — must decode these captures to the same values.
+
+[mission]
+name = "VAR"
+version = "1.0.0"
+endianness = "big"
+description = "Variable-length parity case (synthetic)"
+
+[[packet]]
+name = "BLOB"
+apid = 0x040
+secondary_header = "none"
+  [[packet.field]]
+  name = "n"
+  offset_bits = 0
+  type = "u8"
+  unit = "1"
+  # An interior variable member still reserves its full cap span, so
+  # `tail_sum` sits at a fixed offset regardless of `n`.
+  [[packet.field]]
+  name = "payload"
+  offset_bits = 8
+  type = "u8[16]"
+  length = "n"
+  [[packet.field]]
+  name = "tail_sum"
+  offset_bits = 136
+  type = "u16"
+  calibration = { kind = "poly", coeffs = [0.0, 0.5] }
+  unit = "LSB"
+
+[[packet]]
+name = "MSG"
+apid = 0x041
+secondary_header = "none"
+  [[packet.field]]
+  name = "seq"
+  offset_bits = 0
+  type = "u16"
+  [[packet.field]]
+  name = "text"
+  offset_bits = 16
+  type = "string[16]"
+  length = "packet"
+
+[[command]]
+name = "SET"
+apid = 0x042
+secondary_header = "none"
+  [[command.arg]]
+  name = "count"
+  offset_bits = 0
+  type = "u8"
+  [[command.arg]]
+  name = "bytes"
+  offset_bits = 8
+  type = "u8[32]"
+  length = "count"

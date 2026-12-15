@@ -169,6 +169,8 @@ trait Member {
     fn unit_mut(&mut self) -> &mut Option<String>;
     /// Drop members whose validity depends on calibration reachability.
     fn drop_extras(&mut self);
+    fn length(&self) -> Option<&LenSource>;
+    fn length_mut(&mut self) -> &mut Option<LenSource>;
 }
 
 impl Member for Field {
@@ -204,6 +206,12 @@ impl Member for Field {
     }
     fn drop_extras(&mut self) {
         self.limits = None;
+    }
+    fn length(&self) -> Option<&LenSource> {
+        self.length.as_ref()
+    }
+    fn length_mut(&mut self) -> &mut Option<LenSource> {
+        &mut self.length
     }
 }
 
@@ -241,6 +249,12 @@ impl Member for Argument {
     fn drop_extras(&mut self) {
         self.range = None;
     }
+    fn length(&self) -> Option<&LenSource> {
+        self.length.as_ref()
+    }
+    fn length_mut(&mut self) -> &mut Option<LenSource> {
+        &mut self.length
+    }
 }
 
 /// Sequential, non-overlapping layout; little-endian only on whole-octet
@@ -252,8 +266,10 @@ fn sanitise_members<T: Member>(
     cals: &[NamedCalibration],
 ) {
     let mut cursor = 0u32;
+    let mut renames: Vec<(String, String)> = Vec::new();
     for (i, m) in members.iter_mut().enumerate() {
         m.drop_extras();
+        renames.push((m.name().to_string(), format!("f{i}_{}", m.name())));
         m.rename(format!("f{i}_{}", m.name()));
         let ty = m.ty();
         if ty.is_text() {
@@ -299,6 +315,14 @@ fn sanitise_members<T: Member>(
             Some("") => *m.unit_mut() = None,
             Some(u) => *m.unit_mut() = Some(u.to_string()),
             None => {}
+        }
+    }
+    // Length sources name their count member: chase the renames.
+    for m in members.iter_mut() {
+        if let Some(LenSource::Member(n)) = m.length_mut() {
+            if let Some((_, new)) = renames.iter().find(|(old, _)| old == n) {
+                *n = new.clone();
+            }
         }
     }
 }
@@ -395,11 +419,33 @@ fn fill_members<T: Member>(
     next: &mut impl FnMut() -> u64,
 ) -> Vec<(String, DataType, Raw)> {
     let mut out = Vec::new();
-    for m in members {
+    for (mi, m) in members.iter().enumerate() {
         let ty = m.ty();
         let endian = m.endianness().unwrap_or(mission_endian);
+        // A `Member`-sourced variable member decodes the count its source
+        // member carries — read back what was written and clamp like the
+        // decoder does. `RestOfPacket` always sees the whole cap span here.
+        let runtime = match m.length() {
+            Some(LenSource::Member(name)) => members[..mi]
+                .iter()
+                .find(|s| s.name() == name.as_str())
+                .and_then(|s| {
+                    bits::read(
+                        buf,
+                        s.offset() as u64,
+                        s.ty(),
+                        s.endianness().unwrap_or(mission_endian),
+                    )
+                    .ok()
+                })
+                .and_then(|r| r.as_i128())
+                .filter(|&n| n >= 0)
+                .map(|n| n as u64),
+            _ => None,
+        };
         match ty {
-            DataType::Array(elem, count) => {
+            DataType::Array(elem, cap) => {
+                let count = runtime.map_or(cap, |n| n.min(cap as u64) as u16);
                 let et = elem.dtype();
                 let ebits = et.bits() as u64;
                 for i in 0..count {
@@ -416,9 +462,17 @@ fn fill_members<T: Member>(
                 }
             }
             DataType::Text(octets) => {
-                let r = rand_text(next, octets);
-                bits::write(buf, m.offset() as u64, ty, endian, r.clone()).unwrap();
-                out.push((m.name().to_string(), ty, r));
+                let count = runtime.map_or(octets, |n| n.min(octets as u64) as u16);
+                let r = rand_text(next, count);
+                bits::write(
+                    buf,
+                    m.offset() as u64,
+                    DataType::Text(count),
+                    endian,
+                    r.clone(),
+                )
+                .unwrap();
+                out.push((m.name().to_string(), DataType::Text(count), r));
             }
             _ => {
                 let mut r = rand_raw(next, ty);

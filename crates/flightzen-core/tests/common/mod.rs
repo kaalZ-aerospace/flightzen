@@ -155,6 +155,7 @@ pub fn field() -> impl Strategy<Value = Field> {
                 offset_bits,
                 ty,
                 endianness,
+                length: None,
                 calibration,
                 unit,
                 limits,
@@ -192,6 +193,7 @@ pub fn packet() -> impl Strategy<Value = Packet> {
         proptest::option::of(text()),
         proptest::collection::vec(field(), 0..4),
         id_match(),
+        0u8..=2,
     )
         .prop_map(
             |(
@@ -204,20 +206,35 @@ pub fn packet() -> impl Strategy<Value = Packet> {
                 length_bytes,
                 crc,
                 description,
-                fields,
+                mut fields,
                 id,
-            )| Packet {
-                name,
-                apid,
-                secondary_header,
-                service,
-                subservice,
-                id,
-                rate_hz,
-                length_bytes,
-                crc,
-                description,
-                fields,
+                varlen,
+            )| {
+                if varlen == 1 && fields.len() >= 2 {
+                    let source = fields[0].name.clone();
+                    fields[0].ty = DataType::Uint(8);
+                    let last = fields.last_mut().unwrap();
+                    last.ty = DataType::Array(Scalar::Uint(8), 8);
+                    last.length = Some(LenSource::Member(source));
+                } else if varlen == 2 {
+                    if let Some(last) = fields.last_mut() {
+                        last.ty = DataType::Text(8);
+                        last.length = Some(LenSource::RestOfPacket);
+                    }
+                }
+                Packet {
+                    name,
+                    apid,
+                    secondary_header,
+                    service,
+                    subservice,
+                    id,
+                    rate_hz,
+                    length_bytes,
+                    crc,
+                    description,
+                    fields,
+                }
             },
         )
 }
@@ -250,6 +267,7 @@ pub fn argument() -> impl Strategy<Value = Argument> {
                 offset_bits,
                 ty,
                 endianness: None,
+                length: None,
                 calibration,
                 unit,
                 range,
@@ -270,17 +288,42 @@ pub fn command() -> impl Strategy<Value = Command> {
         proptest::option::of(text()),
         proptest::collection::vec(argument(), 0..3),
         id_match(),
+        0u8..=2,
     )
         .prop_map(
-            |(name, apid, service, subservice, secondary_header, description, args, id)| Command {
+            |(
                 name,
                 apid,
                 service,
                 subservice,
                 secondary_header,
-                id,
                 description,
-                args,
+                mut args,
+                id,
+                varlen,
+            )| {
+                if varlen == 1 && args.len() >= 2 {
+                    let source = args[0].name.clone();
+                    args[0].ty = DataType::Uint(8);
+                    let last = args.last_mut().unwrap();
+                    last.ty = DataType::Array(Scalar::Uint(8), 8);
+                    last.length = Some(LenSource::Member(source));
+                } else if varlen == 2 {
+                    if let Some(last) = args.last_mut() {
+                        last.ty = DataType::Text(8);
+                        last.length = Some(LenSource::RestOfPacket);
+                    }
+                }
+                Command {
+                    name,
+                    apid,
+                    service,
+                    subservice,
+                    secondary_header,
+                    id,
+                    description,
+                    args,
+                }
             },
         )
 }
