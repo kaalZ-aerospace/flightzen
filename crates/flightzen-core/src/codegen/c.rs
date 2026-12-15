@@ -1,8 +1,8 @@
 //! C99 header generation. See the [module docs](super).
 
-use super::{comment, defs, ident, num, Def};
+use super::{comment, defs, ident, num, unit_ident, Def};
 use crate::model::*;
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -159,9 +159,37 @@ static inline double {p}_table(const double (*pt)[2], size_t n, double raw) {{
         cal_fn.push((c.name.clone(), f));
     }
 
+    // Engineering-unit types: one distinct struct per declared unit, so a
+    // `Hz` value can't be passed where a `V` is expected. Keyed on the
+    // literal unit string — `mV` and `V` are different types.
+    let mut unit_ty: BTreeMap<String, String> = BTreeMap::new();
+    let mut unit_ids = BTreeSet::new();
+    for def in defs(d) {
+        for it in &def.items {
+            if it.ty.is_text() {
+                continue;
+            }
+            if let Some(u) = it.unit {
+                if it.calibration.is_some() || it.enumeration.is_empty() {
+                    unit_ty
+                        .entry(u.to_string())
+                        .or_insert_with(|| unit_ident(u, &mut unit_ids));
+                }
+            }
+        }
+    }
+    if !unit_ty.is_empty() {
+        o.push_str("/* Engineering units — each declared unit is a distinct type,\n * so a value of one unit can't be passed where another is expected. */\n");
+        for (u, id) in &unit_ty {
+            let _ = writeln!(o, "typedef struct {{ double v; }} {p}_{id};");
+            let _ = writeln!(o, "#define {up}_{}_UNIT \"{}\"", id.to_ascii_uppercase(), u);
+        }
+        o.push('\n');
+    }
+
     let mut type_ids = BTreeSet::new();
     for def in defs(d) {
-        write_def(&mut o, &p, &up, &def, &cal_fn, &mut type_ids);
+        write_def(&mut o, &p, &up, &def, &cal_fn, &unit_ty, &mut type_ids);
     }
     let _ = writeln!(o, "#endif /* {up}_FLIGHTZEN_H */");
     o
@@ -449,6 +477,7 @@ fn write_def(
     up: &str,
     def: &Def<'_>,
     cal_fn: &[(String, String)],
+    unit_ty: &BTreeMap<String, String>,
     type_ids: &mut BTreeSet<String>,
 ) {
     let id = ident(&def.name.to_ascii_lowercase(), C_KEYWORDS, type_ids);
@@ -524,7 +553,7 @@ fn write_def(
         if let Some(u) = it.unit {
             notes.push(format!("[{}]", comment(u)));
         }
-        if it.calibration.is_some() {
+        if it.calibration.is_some() || it.unit.is_some_and(|u| unit_ty.contains_key(u)) {
             notes.push(format!("raw; engineering via {t}_{f}_eng()"));
         }
         if let Some(desc) = it.description {
@@ -795,31 +824,66 @@ fn write_def(
         if it.ty.is_text() {
             continue;
         }
-        let Some(cal) = it.calibration else { continue };
-        let named = it
-            .calibration_name
-            .and_then(|n| cal_fn.iter().find(|(k, _)| k == n))
-            .map(|(_, f)| f.clone());
-        let func = match named {
-            Some(f) => f,
-            None => {
-                let f2 = format!("{t}_{f}_cal");
-                cal_body(o, p, &f2, cal);
-                f2
-            }
+        // A declared unit makes the engineering value a distinct type —
+        // see the unit typedefs above. Members without one keep `double`.
+        let ut = it.unit.and_then(|u| unit_ty.get(u));
+        let eng_ty = match ut {
+            Some(u) => format!("{p}_{u}"),
+            None => "double".to_string(),
         };
-        match it.ty.count() {
-            Some(_) => {
-                let _ = writeln!(
-                    o,
-                    "static inline double {t}_{f}_eng(const {t}_t *v, size_t i) {{ return {func}((double)v->{f}[i]); }}\n"
-                );
+        let wrap = |expr: String| match ut {
+            Some(_) => format!("({eng_ty}){{ .v = {expr} }}"),
+            None => expr,
+        };
+        match it.calibration {
+            Some(cal) => {
+                let named = it
+                    .calibration_name
+                    .and_then(|n| cal_fn.iter().find(|(k, _)| k == n))
+                    .map(|(_, f)| f.clone());
+                let func = match named {
+                    Some(f) => f,
+                    None => {
+                        let f2 = format!("{t}_{f}_cal");
+                        cal_body(o, p, &f2, cal);
+                        f2
+                    }
+                };
+                match it.ty.count() {
+                    Some(_) => {
+                        let _ = writeln!(
+                            o,
+                            "static inline {eng_ty} {t}_{f}_eng(const {t}_t *v, size_t i) {{ return {}; }}\n",
+                            wrap(format!("{func}((double)v->{f}[i])"))
+                        );
+                    }
+                    None => {
+                        let _ = writeln!(
+                            o,
+                            "static inline {eng_ty} {t}_{f}_eng(const {t}_t *v) {{ return {}; }}\n",
+                            wrap(format!("{func}((double)v->{f})"))
+                        );
+                    }
+                }
             }
             None => {
-                let _ = writeln!(
-                    o,
-                    "static inline double {t}_{f}_eng(const {t}_t *v) {{ return {func}((double)v->{f}); }}\n"
-                );
+                let Some(_) = ut else { continue };
+                match it.ty.count() {
+                    Some(_) => {
+                        let _ = writeln!(
+                            o,
+                            "static inline {eng_ty} {t}_{f}_eng(const {t}_t *v, size_t i) {{ return {}; }}\n",
+                            wrap(format!("(double)v->{f}[i]"))
+                        );
+                    }
+                    None => {
+                        let _ = writeln!(
+                            o,
+                            "static inline {eng_ty} {t}_{f}_eng(const {t}_t *v) {{ return {}; }}\n",
+                            wrap(format!("(double)v->{f}"))
+                        );
+                    }
+                }
             }
         }
     }

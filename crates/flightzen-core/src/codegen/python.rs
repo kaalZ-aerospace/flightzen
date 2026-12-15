@@ -1,8 +1,8 @@
 //! Python module generation. See the [module docs](super).
 
-use super::{comment, defs, ident, num, Def, Item};
+use super::{comment, defs, ident, num, unit_ident, Def, Item};
 use crate::model::*;
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -235,12 +235,40 @@ def _fzdiv(a: int, b: int) -> int:
         );
     }
 
+    // Engineering-unit types: each declared unit is a distinct `float`
+    // subclass, so a value of one unit is not silently interchangeable
+    // with another (isinstance / static checkers see through it).
+    let mut unit_ty: BTreeMap<String, String> = BTreeMap::new();
+    let mut unit_ids = BTreeSet::new();
+    for def in defs(d) {
+        for it in &def.items {
+            if it.ty.is_text() {
+                continue;
+            }
+            if let Some(u) = it.unit {
+                if it.calibration.is_some() || it.enumeration.is_empty() {
+                    unit_ty
+                        .entry(u.to_string())
+                        .or_insert_with(|| unit_ident(u, &mut unit_ids));
+                }
+            }
+        }
+    }
+    for (u, id) in &unit_ty {
+        let _ = writeln!(
+            o,
+            "\nclass {id}(float):\n    \"\"\"Engineering value in `{u}`.\"\"\"\n    UNIT = {}\n",
+            lit(u)
+        );
+    }
+
     let mut classes = BTreeSet::new();
+    classes.extend(unit_ty.values().cloned());
     let mut tm = Vec::new();
     let mut tc = Vec::new();
     for def in defs(d) {
         let cls = class_name(def.name, &mut classes);
-        write_class(&mut o, &cls, &def);
+        write_class(&mut o, &cls, &def, &unit_ty);
         if def.command {
             tc.push(cls);
         } else {
@@ -364,7 +392,7 @@ fn member_encode(it: &Item<'_>, f: &str, count: Option<&str>) -> String {
     }
 }
 
-fn write_class(o: &mut String, cls: &str, def: &Def<'_>) {
+fn write_class(o: &mut String, cls: &str, def: &Def<'_>, unit_ty: &BTreeMap<String, String>) {
     let mut fids = BTreeSet::new();
     let names: Vec<String> = def
         .items
@@ -713,20 +741,30 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>) {
     o.push_str("        return bytes(buf)\n");
 
     o.push_str(
-        "\n    def eng(self) -> Dict[str, Optional[float]]:\n        \"\"\"Engineering values (None for an uncalibrated enumerated field).\"\"\"\n",
+        "\n    def eng(self) -> Dict[str, Optional[float]]:\n        \"\"\"Engineering values — a declared `unit`'s `float` subclass when one is declared, None for an uncalibrated enumerated field.\"\"\"\n",
     );
     let mut eng_lines = Vec::new();
     for (it, f) in def.items.iter().zip(&names) {
+        // A declared unit wraps each engineering value in its `float`
+        // subclass — applied to the per-element expression for arrays.
+        let ut = it.unit.and_then(|u| unit_ty.get(u));
+        let at = |e: String| match ut {
+            Some(u) => format!("{u}({e})"),
+            None => e,
+        };
         let mut v = match (it.calibration, it.enumeration.is_empty()) {
             _ if it.ty.is_text() => "None".into(),
             (Some(c), _) if it.ty.count().is_some() => {
-                format!("[{} for _x in self.{f}]", cal_expr(c).replace("raw", "_x"))
+                format!(
+                    "[{} for _x in self.{f}]",
+                    at(cal_expr(c).replace("raw", "_x"))
+                )
             }
-            (Some(c), _) => format!("(lambda raw: {})(float(self.{f}))", cal_expr(c)),
+            (Some(c), _) => at(format!("(lambda raw: {})(float(self.{f}))", cal_expr(c))),
             (None, true) if it.ty.count().is_some() => {
-                format!("[float(_x) for _x in self.{f}]")
+                format!("[{} for _x in self.{f}]", at("float(_x)".into()))
             }
-            (None, true) => format!("float(self.{f})"),
+            (None, true) => at(format!("float(self.{f})")),
             (None, false) if it.ty.count().is_some() => format!("[None] * len(self.{f})"),
             (None, false) => "None".into(),
         };

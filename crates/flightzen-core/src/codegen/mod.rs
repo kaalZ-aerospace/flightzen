@@ -21,6 +21,7 @@ use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 /// One field or argument, uniformly.
 pub(crate) struct Item<'d> {
@@ -192,6 +193,47 @@ pub(crate) fn ident(s: &str, reserved: &[&str], taken: &mut BTreeSet<String>) ->
     let mut out = id.clone();
     let mut n = 2;
     while taken.contains(&out) {
+        out = format!("{id}_{n}");
+        n += 1;
+    }
+    taken.insert(out.clone());
+    out
+}
+
+/// A unit string as an identifier: `mV` stays `mV`, `A.m2` → `A_m2`,
+/// `Wb/s` → `Wb_per_s`, `%` → `pct`, `s^-1` → `s_m1`, anything else →
+/// `_x<codepoint>`. Deduplicated against `taken` case-insensitively (the
+/// same letters also name `*_UNIT` constants), then `_2`, `_3` …
+pub(crate) fn unit_ident(unit: &str, taken: &mut BTreeSet<String>) -> String {
+    let mut id = String::new();
+    for c in unit.chars() {
+        match c {
+            'a'..='z' | 'A'..='Z' | '0'..='9' => id.push(c),
+            '.' | '*' | ' ' | '\t' | '_' | '·' => id.push('_'),
+            '/' => id.push_str("_per_"),
+            '%' => id.push_str("_pct"),
+            '^' => {}
+            '-' => id.push_str("_m_"),
+            '+' => id.push_str("_p_"),
+            c => {
+                let _ = write!(id, "_x{:x}", c as u32);
+            }
+        }
+    }
+    while id.contains("__") {
+        id = id.replace("__", "_");
+    }
+    let mut id = id.trim_matches('_').to_string();
+    if id.is_empty() {
+        id = "u".to_string();
+    } else if id.starts_with(|c: char| c.is_ascii_digit()) {
+        // `unit = "1"` (dimensionless) → `u_1`: identifiers can't open
+        // with a digit.
+        id = format!("u_{id}");
+    }
+    let mut out = id.clone();
+    let mut n = 2;
+    while taken.iter().any(|t| t.eq_ignore_ascii_case(&out)) {
         out = format!("{id}_{n}");
         n += 1;
     }
