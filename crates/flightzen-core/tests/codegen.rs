@@ -41,6 +41,7 @@ fn raw_text(r: Raw) -> String {
         Raw::Uint(v) => v.to_string(),
         Raw::Int(v) => v.to_string(),
         Raw::Float(f) => format!("f{:016x}", f.to_bits()),
+        Raw::Text(s) => s,
     }
 }
 
@@ -61,7 +62,7 @@ fn rust_lines(d: &Dictionary) -> Vec<String> {
                 "{} {} {} {}",
                 def.name(),
                 v.name,
-                raw_text(v.raw),
+                raw_text(v.raw.clone()),
                 eng_text(v.eng)
             ));
         }

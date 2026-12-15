@@ -96,6 +96,13 @@ fn sanitise(d: &mut Dictionary) {
     for c in &mut d.commands {
         c.apid = free_apid(&mut capids, c.apid);
         sanitise_members(&mut c.args, d.mission.endianness, &d.calibrations);
+        for a in &mut c.args {
+            // Defaults are scalar-only; strings take no range either
+            // (range was dropped by `drop_extras`).
+            if a.ty.scalar().is_none() {
+                a.default = None;
+            }
+        }
         if c.secondary_header == SecondaryHeader::PusTmV2 {
             c.secondary_header = SecondaryHeader::PusTcV2;
         }
@@ -248,17 +255,26 @@ fn sanitise_members<T: Member>(
     for (i, m) in members.iter_mut().enumerate() {
         m.drop_extras();
         m.rename(format!("f{i}_{}", m.name()));
-        let bits = m.ty().bits();
+        let ty = m.ty();
+        if ty.is_text() {
+            // Strings take no calibration, enum or endianness (FZ017).
+            *m.calibration_mut() = None;
+            m.enumeration_mut().clear();
+            m.set_endianness(None);
+        }
+        let bits = ty.bits();
         let mut endian = m.endianness().unwrap_or(mission_endian);
-        if bits <= 8 {
+        // Endianness works per element for arrays.
+        let ebits = ty.elem_dtype().bits();
+        if ebits <= 8 || ty.is_text() {
             endian = Endianness::Big;
             m.set_endianness(None);
-        } else if endian == Endianness::Little && bits % 8 != 0 {
+        } else if endian == Endianness::Little && ebits % 8 != 0 {
             // Little-endian requires whole octets; force big instead.
             endian = Endianness::Big;
             m.set_endianness(Some(Endianness::Big));
         }
-        if endian == Endianness::Little {
+        if endian == Endianness::Little || ty.is_text() {
             cursor = cursor.div_ceil(8) * 8;
         }
         m.set_offset(cursor);
@@ -276,7 +292,6 @@ fn sanitise_members<T: Member>(
             Some(CalibrationRef::Inline(c)) => fix_calibration(c),
             _ => {}
         }
-        let ty = m.ty();
         fix_enum(m.enumeration_mut(), ty);
         // XTCE keeps a unit only as element text: blank is absent and outer
         // whitespace is trimmed on the way back.
@@ -289,8 +304,9 @@ fn sanitise_members<T: Member>(
 }
 
 /// Enum raw values must exist inside the field's integer domain; floats
-/// cannot hold enumerations.
+/// and strings cannot hold enumerations.
 fn fix_enum(entries: &mut Vec<EnumEntry>, ty: DataType) {
+    let ty = ty.elem_dtype();
     if ty.is_float() {
         entries.clear();
         return;
@@ -353,11 +369,24 @@ fn rand_raw(next: &mut impl FnMut() -> u64, ty: DataType) -> Raw {
         DataType::Int(n) => Raw::Int(((v << (64 - n)) as i64) >> (64 - n)),
         DataType::F32 => Raw::Float(((v >> 40) as f32 / 1024.0) as f64),
         DataType::F64 => Raw::Float((v >> 11) as f64 / 4096.0),
+        _ => unreachable!("composites are decomposed by the caller"),
     }
 }
 
+/// Printable ASCII content for a `string[N]` field — never contains NUL,
+/// which decoders treat as end-of-content.
+fn rand_text(next: &mut impl FnMut() -> u64, octets: u16) -> Raw {
+    const ABC: &[u8] = b"FLIGHTZEN0123456789-";
+    let n = (next() % (octets as u64 + 1)) as usize;
+    let s: String = (0..n)
+        .map(|_| ABC[next() as usize % ABC.len()] as char)
+        .collect();
+    Raw::Text(s)
+}
+
 /// Writes random raw values into each member's position — the `id` member
-/// always carries the expected value — and returns `(name, ty, raw)`.
+/// always carries the expected value — and returns `(name, ty, raw)` per
+/// decoded value (one entry per array element too).
 fn fill_members<T: Member>(
     buf: &mut [u8],
     members: &[T],
@@ -367,21 +396,41 @@ fn fill_members<T: Member>(
 ) -> Vec<(String, DataType, Raw)> {
     let mut out = Vec::new();
     for m in members {
-        let mut r = rand_raw(next, m.ty());
-        if let Some(id) = id {
-            if id.field == m.name() {
-                r = Raw::Uint(id.value);
+        let ty = m.ty();
+        let endian = m.endianness().unwrap_or(mission_endian);
+        match ty {
+            DataType::Array(elem, count) => {
+                let et = elem.dtype();
+                let ebits = et.bits() as u64;
+                for i in 0..count {
+                    let r = rand_raw(next, et);
+                    bits::write(
+                        buf,
+                        m.offset() as u64 + i as u64 * ebits,
+                        et,
+                        endian,
+                        r.clone(),
+                    )
+                    .unwrap();
+                    out.push((format!("{}[{i}]", m.name()), et, r));
+                }
+            }
+            DataType::Text(octets) => {
+                let r = rand_text(next, octets);
+                bits::write(buf, m.offset() as u64, ty, endian, r.clone()).unwrap();
+                out.push((m.name().to_string(), ty, r));
+            }
+            _ => {
+                let mut r = rand_raw(next, ty);
+                if let Some(id) = id {
+                    if id.field == m.name() {
+                        r = Raw::Uint(id.value);
+                    }
+                }
+                bits::write(buf, m.offset() as u64, ty, endian, r.clone()).unwrap();
+                out.push((m.name().to_string(), ty, r));
             }
         }
-        bits::write(
-            buf,
-            m.offset() as u64,
-            m.ty(),
-            m.endianness().unwrap_or(mission_endian),
-            r,
-        )
-        .unwrap();
-        out.push((m.name().to_string(), m.ty(), r));
     }
     out
 }
@@ -584,7 +633,7 @@ proptest! {
             prop_assert!(p.anomalies.is_empty(), "{}: {:?}", name, p.anomalies);
             prop_assert_eq!(p.values.len(), raws.len(), "{}", name);
             for (v, (fname, ty, r)) in p.values.iter().zip(raws) {
-                assert_raw_eq(v.raw, *r, *ty, &format!("{name}.{fname}"))?;
+                assert_raw_eq(v.raw.clone(), r.clone(), *ty, &format!("{name}.{fname}"))?;
             }
         }
 
@@ -594,7 +643,9 @@ proptest! {
             let (sp, rest) = SpacePacket::parse(&wire).unwrap();
             prop_assert!(rest.is_empty());
             let out = Decoder::new(&d).decode_packet(&sp, i);
-            for ((v, (_, _, r)), f) in out.values.iter().zip(&raws).zip(&pk.fields) {
+            for (v, (_, _, r)) in out.values.iter().zip(&raws) {
+                // `raws` are per element; the calibration lives on the member.
+                let f = pk.fields.iter().find(|f| f.name == v.name).unwrap();
                 if let Some(cal) = f.calibration.as_ref().and_then(|c| d.resolve(c)) {
                     let e = cal.apply(r.as_f64());
                     match (v.eng, e) {
@@ -702,9 +753,9 @@ proptest! {
             prop_assert_eq!(b.definition.map(|x| x.name().to_string()), Some(pk.name.clone()));
             prop_assert_eq!(a.values.len(), b.values.len(), "{}", pk.name);
             for ((v, w), (fname, ty, r)) in a.values.iter().zip(&b.values).zip(&raws) {
-                assert_raw_eq(v.raw, w.raw, *ty, &format!("{}.{fname}", pk.name))?;
+                assert_raw_eq(v.raw.clone(), w.raw.clone(), *ty, &format!("{}.{fname}", pk.name))?;
                 assert_eng_eq(v.eng, w.eng, &format!("{}.{fname}", pk.name))?;
-                assert_raw_eq(v.raw, *r, *ty, &format!("{}.{fname}", pk.name))?;
+                assert_raw_eq(v.raw.clone(), r.clone(), *ty, &format!("{}.{fname}", pk.name))?;
             }
         }
     }

@@ -59,6 +59,14 @@ const CASES: &[(&str, Case)] = &[
             golden: include_str!("../../../fixtures/parity/id-match/golden.jsonl"),
         },
     ),
+    (
+        "arrays",
+        Case {
+            dict: include_str!("../../../fixtures/parity/arrays/dict.flightzen"),
+            capture: include_str!("../../../fixtures/parity/arrays/capture.hex"),
+            golden: include_str!("../../../fixtures/parity/arrays/golden.jsonl"),
+        },
+    ),
 ];
 
 /// One decoded event as the generated-code drivers see it.
@@ -235,27 +243,59 @@ fn c_driver(prefix: &str, routes: &[Route<'_>]) -> String {
             bytes.join(","),
             r.name
         );
-        for (j, (f, t, cal, en)) in r.items.iter().enumerate() {
-            if j > 0 {
-                m.push_str("    printf(\",\");\n");
+        let mut first = true;
+        for (f, t, cal, en) in r.items.iter() {
+            // One `f[i]` key per array element; strings print as JSON text.
+            let entries: Vec<(String, String, String)> = match t {
+                DataType::Array(elem, n) => (0..*n)
+                    .map(|i| {
+                        let raw = match elem.dtype() {
+                            DataType::Uint(_) => format!("num_u((uint64_t)v.{f}[{i}])"),
+                            DataType::Int(_) => format!("num_i((int64_t)v.{f}[{i}])"),
+                            _ => format!("jnum((double)v.{f}[{i}])"),
+                        };
+                        let eng = if *cal {
+                            format!("jnum({ty}_{f}_eng(&v, {i}))")
+                        } else if *en {
+                            "printf(\"null\")".into()
+                        } else {
+                            format!("jnum((double)v.{f}[{i}])")
+                        };
+                        (format!("{f}[{i}]"), raw, eng)
+                    })
+                    .collect(),
+                DataType::Text(_) => vec![(
+                    f.to_string(),
+                    format!("js(v.{f})"),
+                    "printf(\"null\")".into(),
+                )],
+                _ => {
+                    let raw = match t {
+                        DataType::Uint(_) => format!("num_u((uint64_t)v.{f})"),
+                        DataType::Int(_) => format!("num_i((int64_t)v.{f})"),
+                        _ => format!("jnum((double)v.{f})"),
+                    };
+                    let eng = if *cal {
+                        format!("jnum({ty}_{f}_eng(&v))")
+                    } else if *en {
+                        "printf(\"null\")".into()
+                    } else {
+                        format!("jnum((double)v.{f})")
+                    };
+                    vec![(f.to_string(), raw, eng)]
+                }
+            };
+            for (k, raw, eng) in entries {
+                if !first {
+                    m.push_str("    printf(\",\");\n");
+                }
+                first = false;
+                let _ = writeln!(
+                    m,
+                    "    js(\"{k}\"); printf(\":{{\\\"raw\\\":\"); {raw}; \
+                     printf(\",\\\"eng\\\":\"); {eng}; printf(\"}}\");"
+                );
             }
-            let raw = match t {
-                DataType::Uint(_) => format!("num_u((uint64_t)v.{f})"),
-                DataType::Int(_) => format!("num_i((int64_t)v.{f})"),
-                _ => format!("jnum((double)v.{f})"),
-            };
-            let eng = if *cal {
-                format!("jnum({ty}_{f}_eng(&v))")
-            } else if *en {
-                "printf(\"null\")".into()
-            } else {
-                format!("jnum((double)v.{f})")
-            };
-            let _ = writeln!(
-                m,
-                "    js(\"{f}\"); printf(\":{{\\\"raw\\\":\"); {raw}; \
-                 printf(\",\\\"eng\\\":\"); {eng}; printf(\"}}\");"
-            );
         }
         m.push_str("    printf(\"}}\\n\");\n  }\n");
     }
@@ -286,12 +326,33 @@ fn python_driver(module: &str, routes: &[Route<'_>]) -> String {
                 .collect::<String>(),
             name = r.name,
         );
-        for (j, (f, _, _, _)) in r.items.iter().enumerate() {
-            let comma = if j == 0 { "" } else { ", " };
-            let _ = write!(
-                s,
-                "{comma}{f:?}: {{\"raw\": clean(p.{f}), \"eng\": clean(e[{f:?}])}}"
-            );
+        let mut first = true;
+        for (f, t, _, _) in r.items.iter() {
+            // One `f[i]` key per array element; a text field is the string.
+            let entries: Vec<(String, String, String)> = match t {
+                DataType::Array(_, n) => (0..*n)
+                    .map(|i| {
+                        (
+                            format!("{f}[{i}]"),
+                            format!("clean(p.{f}[{i}])"),
+                            format!("clean(e[{f:?}][{i}])"),
+                        )
+                    })
+                    .collect(),
+                DataType::Text(_) => vec![(f.to_string(), format!("p.{f}"), "None".into())],
+                _ => vec![(
+                    f.to_string(),
+                    format!("clean(p.{f})"),
+                    format!("clean(e[{f:?}])"),
+                )],
+            };
+            for (k, raw, eng) in entries {
+                if !first {
+                    s.push_str(", ");
+                }
+                first = false;
+                let _ = write!(s, "{k:?}: {{\"raw\": {raw}, \"eng\": {eng}}}");
+            }
         }
         s.push_str("}}))\n");
     }

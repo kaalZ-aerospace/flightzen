@@ -124,7 +124,7 @@ fn eps_values(d: &Dictionary) -> Vec<BTreeMap<u32, String>> {
                 .iter()
                 .filter_map(|v| {
                     let o = offset.get(v.name)?;
-                    Some((*o, format!("{:?}", (v.raw, v.state))))
+                    Some((*o, format!("{:?}", (&v.raw, v.state))))
                 })
                 .collect()
         })

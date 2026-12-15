@@ -39,6 +39,7 @@ fn raw_str(r: Raw) -> String {
         Raw::Uint(u) => u.to_string(),
         Raw::Int(i) => i.to_string(),
         Raw::Float(f) => format!("{f:?}"),
+        Raw::Text(s) => s,
     }
 }
 
@@ -58,7 +59,7 @@ fn check_values(decoded: &[DecodedPacket<'_>], expected: &[Vec<String>]) {
             .iter()
             .find(|v| v.name == r[5])
             .unwrap_or_else(|| panic!("packet {idx}: no value {}", r[5]));
-        assert_eq!(raw_str(v.raw), r[6], "{} raw", r[5]);
+        assert_eq!(raw_str(v.raw.clone()), r[6], "{} raw", r[5]);
         match v.eng {
             Some(e) => assert_eq!(e, r[7].parse::<f64>().unwrap(), "{} eng", r[5]),
             None => assert_eq!(r[7], "", "{} eng", r[5]),
@@ -158,7 +159,7 @@ fn commands() {
             continue;
         }
         let v = p.values.iter().find(|v| v.name == r[2]).unwrap();
-        assert_eq!(raw_str(v.raw), r[3]);
+        assert_eq!(raw_str(v.raw.clone()), r[3]);
         match v.eng {
             Some(e) => assert_eq!(e, r[4].parse::<f64>().unwrap()),
             None => assert_eq!(r[4], ""),

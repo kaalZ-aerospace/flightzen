@@ -40,16 +40,19 @@ proptest! {
     }
 
     #[test]
-    fn bits_roundtrip((ty, raw) in data_type().prop_flat_map(|t| (Just(t), raw_for(t))),
+    fn bits_roundtrip((ty, raw) in data_type()
+                          .prop_filter("one raw per member, fits the buffer",
+                                       |t| t.count().is_none() && t.bits() <= 64)
+                          .prop_flat_map(|t| (Just(t), raw_for(t))),
                       offset in 0u64..40, little: bool, noise: [u8; 16]) {
         let endian = if little { Endianness::Little } else { Endianness::Big };
-        let offset = if little && ty.bits() > 8 {
-            if ty.bits() % 8 != 0 { return Ok(()); }
+        let offset = if ty.is_text() || (little && ty.bits() > 8) {
+            if !ty.is_text() && ty.bits() % 8 != 0 { return Ok(()); }
             offset / 8 * 8
         } else { offset };
         // Writing must not disturb neighbouring bits.
         let mut buf = noise;
-        bits::write(&mut buf, offset, ty, endian, raw).unwrap();
+        bits::write(&mut buf, offset, ty, endian, raw.clone()).unwrap();
         let back = bits::read(&buf, offset, ty, endian).unwrap();
         match (raw, back) {
             (Raw::Float(a), Raw::Float(b)) if ty == DataType::F32 => prop_assert_eq!((a as f32).to_bits(), (b as f32).to_bits()),
@@ -85,8 +88,9 @@ proptest! {
                 DataType::Int(n) => Raw::Int(((rng << (64 - n)) as i64) >> (64 - n)),
                 DataType::F32 => Raw::Float(((rng >> 40) as f32 / 1024.0) as f64),
                 DataType::F64 => Raw::Float((rng >> 11) as f64 / 4096.0),
+                _ => continue,
             };
-            bits::write(&mut user, f.offset_bits as u64, f.ty, f.endianness.unwrap_or(d.mission.endianness), r).unwrap();
+            bits::write(&mut user, f.offset_bits as u64, f.ty, f.endianness.unwrap_or(d.mission.endianness), r.clone()).unwrap();
             raws.push(r);
         }
         let mut data = vec![0x20, pk.service.unwrap(), pk.subservice.unwrap(), 0, 0, 0, 0, 0, 0, 0, 1, 0, 0];
@@ -106,7 +110,7 @@ proptest! {
         prop_assert!(out.anomalies.is_empty(), "{:?}", out.anomalies);
         prop_assert_eq!(out.values.len(), raws.len());
         for ((v, r), f) in out.values.iter().zip(&raws).zip(&pk.fields) {
-            prop_assert_eq!(v.raw, *r, "{}", f.name);
+            prop_assert_eq!(&v.raw, r, "{}", f.name);
             if let Some(cal) = f.calibration.as_ref().and_then(|c| d.resolve(c)) {
                 let e = cal.apply(r.as_f64());
                 prop_assert!(v.eng.unwrap() == e || (e.is_nan() && v.eng.unwrap().is_nan()));

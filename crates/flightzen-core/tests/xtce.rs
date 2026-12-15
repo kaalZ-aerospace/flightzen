@@ -34,16 +34,16 @@ fn imports_mission_packets_and_commands() {
     assert_eq!(d.packets[0].secondary_header, SecondaryHeader::Custom);
     assert_eq!(d.packets[1].secondary_header, SecondaryHeader::None);
     assert_eq!(d.commands.len(), 1);
-    assert!(r.notes.iter().any(|n| n.contains("StringParameterType")));
     // Without the onboard time code the PUS TM header cannot be confirmed.
     assert!(r
         .notes
         .iter()
         .any(|n| n.contains("pass the onboard time code")));
-    // The skipped 32-bit string still moves later fields along.
+    // The 32-bit `Label` StringParameterType imports as a string field.
     let dbg = &d.packets[1];
-    assert_eq!(dbg.fields.len(), 1);
-    assert_eq!(dbg.fields[0].offset_bits, 32);
+    assert_eq!(dbg.fields.len(), 2);
+    assert_eq!(dbg.fields[0].ty, DataType::Text(4));
+    assert_eq!(dbg.fields[1].offset_bits, 32);
     let diags = lint::lint(d);
     assert_eq!(lint::error_count(&diags), 0, "{diags:?}");
     // Canonical writer round-trips the imported dictionary.
@@ -99,7 +99,7 @@ fn eps_values(d: &Dictionary) -> Vec<Vec<(String, String)>> {
                 .map(|v| {
                     (
                         v.name.to_string(),
-                        format!("{:?}", (v.raw, v.eng, v.state, v.limit)),
+                        format!("{:?}", (&v.raw, v.eng, v.state, v.limit)),
                     )
                 })
                 .collect()

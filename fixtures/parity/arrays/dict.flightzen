@@ -1,0 +1,55 @@
+# Parity case: fixed arrays and fixed strings.
+#
+# Every surface — Rust, generated C, generated Python, XTCE round-trip —
+# must decode these captures to the same per-element values.
+
+[mission]
+name = "ARR"
+version = "1.0.0"
+endianness = "big"
+description = "Fixed array/string parity case (synthetic)"
+
+[[packet]]
+name = "IMU"
+apid = 0x030
+secondary_header = "none"
+length_bytes = 40
+  [[packet.field]]
+  name = "callsign"
+  offset_bits = 0
+  type = "string[8]"
+  [[packet.field]]
+  name = "quat"
+  offset_bits = 64
+  type = "f32[4]"
+  [[packet.field]]
+  name = "rates"
+  offset_bits = 192
+  type = "i16[3]"
+  calibration = { kind = "poly", coeffs = [0.0, 0.01] }
+  unit = "rad/s"
+  limits = { warn = [-2.0, 2.0] }
+  [[packet.field]]
+  name = "mode_bits"
+  offset_bits = 240
+  type = "u4[4]"
+  enum = { 0 = "OFF", 1 = "ON" }
+  [[packet.field]]
+  name = "block"
+  offset_bits = 256
+  type = "u8[8]"
+
+[[command]]
+name = "LOAD"
+apid = 0x031
+secondary_header = "none"
+  [[command.arg]]
+  name = "coeffs"
+  offset_bits = 0
+  type = "u16[4]"
+  range = [0.0, 500.0]
+  unit = "1"
+  [[command.arg]]
+  name = "label"
+  offset_bits = 64
+  type = "string[12]"

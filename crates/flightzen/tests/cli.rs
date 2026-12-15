@@ -341,11 +341,12 @@ fn import_xtce_then_lint() {
     ]);
     let err = String::from_utf8_lossy(&o.stderr);
     assert_eq!(o.status.code(), Some(0), "{err}");
-    assert!(err.contains("note: packet `DEBUG_DUMP`"), "{err}");
     assert!(
-        err.contains("imported 2 packets (18 parameters), 1 commands; lint: 0 error(s)"),
+        err.contains("imported 2 packets (19 parameters), 1 commands; lint: 0 error(s)"),
         "{err}"
     );
+    // The `Label` StringParameterType imports as a fixed string field.
+    assert!(std::fs::read_to_string(&out).unwrap().contains("string[4]"));
     let l = fz(&["lint", out.to_str().unwrap()]);
     assert_eq!(l.status.code(), Some(0), "{}", stdout(&l));
     assert!(stdout(&l).contains("KZ-SIM-1 v1.0.0"));

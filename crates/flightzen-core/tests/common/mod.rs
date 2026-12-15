@@ -40,12 +40,21 @@ pub fn camel(s: &str) -> String {
         .collect()
 }
 
-pub fn data_type() -> impl Strategy<Value = DataType> {
+fn scalar_type() -> impl Strategy<Value = DataType> {
     prop_oneof![
         (1u8..=64).prop_map(DataType::Uint),
         (2u8..=64).prop_map(DataType::Int),
         Just(DataType::F32),
         Just(DataType::F64),
+    ]
+}
+
+pub fn data_type() -> impl Strategy<Value = DataType> {
+    prop_oneof![
+        6 => scalar_type(),
+        2 => (scalar_type(), 1u16..=17)
+            .prop_map(|(t, n)| DataType::Array(t.scalar().unwrap(), n)),
+        1 => (1u16..=33).prop_map(DataType::Text),
     ]
 }
 
@@ -69,6 +78,10 @@ pub fn raw_for(ty: DataType) -> BoxedStrategy<Raw> {
             .prop_filter("finite", |f| f.is_finite())
             .prop_map(Raw::Float)
             .boxed(),
+        DataType::Text(o) => proptest::collection::vec("[A-Z0-9-]", 0..=(o as usize))
+            .prop_map(|v| Raw::Text(v.into_iter().collect()))
+            .boxed(),
+        DataType::Array(..) => unreachable!("arrays are decomposed elementwise"),
     }
 }
 

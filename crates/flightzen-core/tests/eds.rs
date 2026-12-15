@@ -115,7 +115,7 @@ fn decodes_a_built_es_housekeeping_packet() {
         })
         .unwrap();
     assert_eq!(p.definition.unwrap().name(), "CFE_ES_HK_TLM");
-    let raw = |n: &str| p.values.iter().find(|v| v.name == n).unwrap().raw;
+    let raw = |n: &str| p.values.iter().find(|v| v.name == n).unwrap().raw.clone();
     assert_eq!(raw("Seconds"), Raw::Uint(256));
     assert_eq!(raw("CommandCounter"), Raw::Uint(7));
     assert_eq!(raw("CommandErrorCounter"), Raw::Uint(1));
