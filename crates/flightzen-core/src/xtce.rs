@@ -1,5 +1,5 @@
-//! XTCE 1.2 import (OMG / CCSDS 660.1-G): turns an XTCE `SpaceSystem` into a
-//! [`Dictionary`].
+//! XTCE 1.2/1.3 import (OMG / CCSDS 660.1-G): turns an XTCE `SpaceSystem`
+//! into a [`Dictionary`].
 //!
 //! XTCE can describe far more than the v0 model holds, so this importer takes
 //! the common, fixed-layout subset that CCSDS missions use and reports
@@ -20,6 +20,8 @@
 //! | `ValidRange` on argument types | argument `range` |
 //! | `SequenceContainer` + `BaseContainer` with an APID restriction | one packet per concrete container |
 //! | `MetaCommand` + `BaseMetaCommand` with an APID assignment | one command per concrete meta-command |
+//! | 1.3: `DynamicValue` array bound `count - 1`, `Variable` string sized `8 * count` bits | `length = "<member>"`, with `FlightZen:cap` bounding dynamic arrays |
+//! | `FlightZen:name` / `FlightZen:length` ancillaries | member names and `length` sources that XTCE cannot state |
 //!
 //! ## Layout rules
 //!
@@ -45,10 +47,11 @@
 //!
 //! ## Not read (reported as notes)
 //!
-//! String, binary, array and aggregate parameters, dynamic sizes, include
-//! conditions, context calibrators and alarms, non-linear splines, one-sided
-//! alarm ranges, and restrictions that are neither APID, PUS service and
-//! subservice, nor a single data field.
+//! Binary and aggregate parameters, entries after a dynamically-sized
+//! member, calibrated size sources and discrete-lookup sizes, leading-size
+//! strings, include conditions, context calibrators and alarms, non-linear
+//! splines, one-sided alarm ranges, and restrictions that are neither APID,
+//! PUS service and subservice, nor a single data field.
 
 use crate::icd::Imported;
 use crate::model::*;
@@ -107,6 +110,11 @@ struct Ty {
     raw: Option<DataType>,
     /// Array element: `(arrayTypeRef, count)` for a 1-D fixed array.
     array: Option<(String, u16)>,
+    /// Array element type ref when the bound is a `DynamicValue` (XTCE 1.3);
+    /// the cap comes from the item's `FlightZen:cap` ancillary.
+    array_dyn: Option<String>,
+    /// Count member for a `DynamicValue`/`Variable` dynamic size (XTCE 1.3).
+    dyn_src: Option<String>,
     /// Size in bits even when the type is unsupported, if XTCE gives it.
     bits: Option<u32>,
     unsupported: Option<String>,
@@ -129,6 +137,9 @@ struct Item {
     fz_name: Option<String>,
     /// Runtime length source from `FlightZen:length` ancillary.
     length: Option<LenSource>,
+    /// Byte/element bound from `FlightZen:cap` ancillary, needed when a
+    /// native `DynamicValue` carries no maximum.
+    cap: Option<u16>,
 }
 
 /// The `FlightZen:name` ancillary payload on a parameter or argument.
@@ -156,6 +167,58 @@ fn fz_length(e: &Element) -> Option<LenSource> {
             LenSource::Member(s)
         }
     })
+}
+
+/// A `DynamicValue` size we can map to a member count — or one we can't.
+enum Dyn {
+    /// The referenced member's raw value, after the expected adjustment.
+    Count(String),
+    /// A dynamic size of some other form (calibrated value, lookup list,
+    /// or a linear adjustment that is not a plain member count).
+    Other,
+}
+
+/// Reads a `<DynamicValue>`/`ArgumentDynamicValue` element: the referenced
+/// parameter/argument name when the size is `slope * ref + intercept` of a
+/// raw integer member — the two adjustments FlightZen emits (element index =
+/// count - 1, string buffer bits = 8 * octets) — `Other` otherwise.
+fn dyn_value(d: &Element, slope: f64, intercept: f64) -> Option<Dyn> {
+    let r = d
+        .child("ParameterInstanceRef")
+        .and_then(|r| Some((r.attr("useCalibratedValue"), r.attr("parameterRef")?)))
+        .or_else(|| {
+            d.child("ArgumentInstanceRef")
+                .and_then(|r| Some((r.attr("useCalibratedValue"), r.attr("argumentRef")?)))
+        })?;
+    if r.0 == Some("true") {
+        return Some(Dyn::Other);
+    }
+    let adj = d.child("LinearAdjustment");
+    let s = adj
+        .and_then(|l| l.attr("slope"))
+        .and_then(num)
+        .unwrap_or(1.0);
+    let i = adj
+        .and_then(|l| l.attr("intercept"))
+        .and_then(num)
+        .unwrap_or(0.0);
+    Some(if s == slope && i == intercept {
+        Dyn::Count(short(r.1).to_string())
+    } else {
+        Dyn::Other
+    })
+}
+
+/// The `FlightZen:cap` ancillary payload on a parameter or argument.
+fn fz_cap(e: &Element) -> Option<u16> {
+    e.child("AncillaryDataSet")?
+        .children_named("AncillaryData")
+        .find(|a| a.attr("name") == Some("FlightZen:cap"))?
+        .text
+        .trim()
+        .parse()
+        .ok()
+        .filter(|&c| c > 0)
 }
 
 /// One laid-out entry of a container chain.
@@ -239,21 +302,27 @@ fn is_apid(name: &str) -> bool {
 /// The wire type a [`Ty`] describes: for arrays the element type is looked up
 /// (calibration/unit/limits/enum live on it, so it is also the attribute
 /// source); for scalars `ty` itself carries them.
-fn resolved<'a>(ty: &'a Ty, d: &'a Defs<'a>) -> Option<(DataType, &'a Ty)> {
-    match &ty.array {
-        Some((elem, count)) => {
-            let e = d.arg_types.get(elem).or_else(|| d.types.get(elem))?;
+fn resolved<'a>(ty: &'a Ty, item: &Item, d: &'a Defs<'a>) -> Option<(DataType, &'a Ty)> {
+    let elem = ty
+        .array
+        .as_ref()
+        .map(|(e, c)| (e.clone(), Some(*c)))
+        .or_else(|| ty.array_dyn.clone().map(|e| (e, item.cap)));
+    match elem {
+        Some((elem, Some(count))) => {
+            let e = d.arg_types.get(&elem).or_else(|| d.types.get(&elem))?;
             e.raw
                 .and_then(DataType::scalar)
-                .map(|s| (DataType::Array(s, *count), e))
+                .map(|s| (DataType::Array(s, count), e))
         }
+        Some((_, None)) => None,
         None => ty.raw.map(|r| (r, ty)),
     }
 }
 
 /// Fixed size in bits, resolving arrays through their element type.
-fn fixed_bits(ty: &Ty, d: &Defs<'_>) -> Option<u32> {
-    resolved(ty, d).map(|(t, _)| t.bits()).or(ty.bits)
+fn fixed_bits(ty: &Ty, item: &Item, d: &Defs<'_>) -> Option<u32> {
+    resolved(ty, item, d).map(|(t, _)| t.bits()).or(ty.bits)
 }
 
 // ---------------------------------------------------------------------------
@@ -387,6 +456,8 @@ fn parse_type(t: &Element, cx: &mut Ctx) -> Ty {
     let mut ty = Ty {
         raw: None,
         array: None,
+        array_dyn: None,
+        dyn_src: None,
         bits: None,
         unsupported: None,
         endianness: None,
@@ -433,6 +504,26 @@ fn parse_type(t: &Element, cx: &mut Ctx) -> Ty {
             ("1", Some(a), Some(b)) if b >= a && b - a < i64::from(u16::MAX) => {
                 ty.array = Some((elem, (b - a + 1) as u16));
             }
+            ("1", Some(0), None) => {
+                // XTCE 1.3: an `EndingIndex/DynamicValue` counts elements —
+                // last index = count - 1 (slope 1, intercept -1).
+                let dv = dim.and_then(|d| d.path(&["EndingIndex", "DynamicValue"]));
+                match dv.and_then(|d| dyn_value(d, 1.0, -1.0)) {
+                    Some(Dyn::Count(r)) => {
+                        ty.array_dyn = Some(elem);
+                        ty.dyn_src = Some(r);
+                    }
+                    Some(Dyn::Other) => {
+                        ty.unsupported = Some(format!(
+                            "{what}: dynamic array bound must be `count - 1` of an integer member"
+                        ));
+                    }
+                    None => {
+                        ty.unsupported =
+                            Some(format!("{what}: array needs fixed start/end indexes"));
+                    }
+                }
+            }
             ("1", _, _) => {
                 ty.unsupported = Some(format!("{what}: array needs fixed start/end indexes"))
             }
@@ -465,23 +556,55 @@ fn parse_type(t: &Element, cx: &mut Ctx) -> Ty {
         ("Boolean", None, None) => Ok(DataType::Uint(8)),
         ("String", _, _) => {
             let e = t.child("StringDataEncoding");
-            let bits = e
-                .and_then(|e| {
-                    e.path(&["SizeInBits", "Fixed", "FixedValue"])
-                        .and_then(|v| num(&v.text))
-                })
-                .or_else(|| e.and_then(|e| e.attr("sizeInBits").and_then(num)));
-            match bits {
-                Some(b)
-                    if b > 0.0
-                        && is_int(b)
-                        && (b as u64).is_multiple_of(8)
-                        && b / 8.0 <= u16::MAX as f64 =>
-                {
-                    Ok(DataType::Text((b / 8.0) as u16))
+            // XTCE 1.3 `<Variable>`: `maxSizeInBits` is the cap, the buffer's
+            // size in bits comes from a DynamicValue (slope 8 = our octet
+            // count). LeadingSize/DiscreteLookupList can't map to a member
+            // count.
+            if let Some(v) = e.and_then(|e| e.child("Variable")) {
+                let cap = v
+                    .attr("maxSizeInBits")
+                    .and_then(num)
+                    .filter(|b| *b > 0.0 && is_int(*b) && (*b as u64).is_multiple_of(8));
+                match (cap, v.child("DynamicValue"), v.child("LeadingSize")) {
+                    (Some(b), Some(dv), None) => match dyn_value(dv, 8.0, 0.0) {
+                        Some(Dyn::Count(r)) if b / 8.0 <= u16::MAX as f64 => {
+                            ty.dyn_src = Some(r);
+                            Ok(DataType::Text((b / 8.0) as u16))
+                        }
+                        Some(_) => Err(format!(
+                            "{what}: variable string bound must be `8 * count` of an integer member"
+                        )),
+                        None => Err(format!("{what}: variable string size has no member source")),
+                    },
+                    (Some(_), None, _) => Err(format!(
+                        "{what}: variable string needs a member-sized buffer"
+                    )),
+                    (None, _, _) => Err(format!(
+                        "{what}: variable string needs a fixed maxSizeInBits"
+                    )),
+                    (_, _, Some(_)) => Err(format!(
+                        "{what}: strings with a leading size tag are unsupported"
+                    )),
                 }
-                Some(b) => Err(format!("{what}: string size {b} bits unsupported")),
-                None => Err(format!("{what}: string size is not fixed")),
+            } else {
+                let bits = e
+                    .and_then(|e| {
+                        e.path(&["SizeInBits", "Fixed", "FixedValue"])
+                            .and_then(|v| num(&v.text))
+                    })
+                    .or_else(|| e.and_then(|e| e.attr("sizeInBits").and_then(num)));
+                match bits {
+                    Some(b)
+                        if b > 0.0
+                            && is_int(b)
+                            && (b as u64).is_multiple_of(8)
+                            && b / 8.0 <= u16::MAX as f64 =>
+                    {
+                        Ok(DataType::Text((b / 8.0) as u16))
+                    }
+                    Some(b) => Err(format!("{what}: string size {b} bits unsupported")),
+                    None => Err(format!("{what}: string size is not fixed")),
+                }
             }
         }
         ("Integer" | "Enumerated", None, None) => {
@@ -654,6 +777,7 @@ fn collect<'a>(ss: &'a Element, d: &mut Defs<'a>, cx: &mut Ctx) {
                     initial: p.attr("initialValue").and_then(num),
                     fz_name: fz_name(p),
                     length: fz_length(p),
+                    cap: fz_cap(p),
                 };
                 insert_unique(&mut d.params, n, item, "parameter", cx);
             }
@@ -794,12 +918,19 @@ fn layout_entries(
     let Some(list) = c.child("EntryList") else {
         return Ok(());
     };
+    let mut after_dynamic = false;
     for e in &list.children {
         let what = format!("container `{cname}`");
         if e.child("IncludeCondition").is_some() {
             return Err(err(
                 e.line,
                 format!("{what}: include conditions are not supported"),
+            ));
+        }
+        if after_dynamic {
+            return Err(err(
+                e.line,
+                format!("{what}: entries after a dynamically-sized member cannot be placed"),
             ));
         }
         match e.name.as_str() {
@@ -815,7 +946,7 @@ fn layout_entries(
                         format!("parameter `{p}`: type `{}` not found", item.ty),
                     )
                 })?;
-                let bits = fixed_bits(ty, d).ok_or_else(|| {
+                let bits = fixed_bits(ty, item, d).ok_or_else(|| {
                     err(
                         e.line,
                         format!("{what}: parameter `{p}` has no fixed size, so later fields cannot be placed"),
@@ -828,6 +959,7 @@ fn layout_entries(
                     bits,
                     fixed: None,
                 });
+                after_dynamic = ty.array_dyn.is_some() || ty.dyn_src.is_some();
                 *cursor = start.saturating_add(bits);
             }
             "ContainerRefEntry" => {
@@ -1001,8 +1133,30 @@ fn import_packets(
                 ));
                 continue;
             }
-            match resolved(ty, d) {
-                Some((raw, atty)) => fields.push(field_from(p, origin, item, raw, atty)),
+            if ty.array_dyn.is_some() && item.cap.is_none() {
+                cx.note(format!(
+                    "packet `{name}`: field `{}` skipped (dynamic array has no declared bound; needs FlightZen:cap)",
+                    p.name
+                ));
+                continue;
+            }
+            match resolved(ty, item, d) {
+                Some((raw, atty)) => {
+                    let mut f = field_from(p, origin, item, raw, atty);
+                    if f.length.is_none() {
+                        f.length = ty.dyn_src.clone().map(|s| {
+                            // The source is an XTCE name; a `FlightZen:name`
+                            // on it restores the dictionary-side name.
+                            let n = d
+                                .params
+                                .get(&s)
+                                .and_then(|i| i.fz_name.clone())
+                                .unwrap_or(s);
+                            LenSource::Member(n)
+                        });
+                    }
+                    fields.push(f);
+                }
                 None => cx.note(format!(
                     "packet `{name}`: field `{}` skipped (array element type unresolved)",
                     p.name
@@ -1102,6 +1256,7 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
                                 initial: a.attr("initialValue").and_then(num),
                                 fz_name: fz_name(a),
                                 length: fz_length(a),
+                                cap: fz_cap(a),
                             },
                             a.line,
                         ));
@@ -1149,7 +1304,7 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
                                     format!("argument `{a}`: type `{}` not found", item.ty),
                                 )
                             })?;
-                        let bits = fixed_bits(ty, d).ok_or_else(|| {
+                        let bits = fixed_bits(ty, item, d).ok_or_else(|| {
                             err(e.line, format!("{what}: argument `{a}` has no fixed size"))
                         })?;
                         let start = locate(e, cursor, 0, &what)?;
@@ -1247,7 +1402,14 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
                 ));
                 continue;
             }
-            let Some((raw, atty)) = resolved(&ty, d) else {
+            if ty.array_dyn.is_some() && item.cap.is_none() {
+                cx.note(format!(
+                    "command `{name}`: argument `{}` skipped (dynamic array has no declared bound; needs FlightZen:cap)",
+                    p.name
+                ));
+                continue;
+            }
+            let Some((raw, atty)) = resolved(&ty, item, d) else {
                 cx.note(format!(
                     "command `{name}`: argument `{}` skipped (array element type unresolved)",
                     p.name
@@ -1271,7 +1433,15 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
                 offset_bits: p.start - origin,
                 ty: raw,
                 endianness: atty.endianness,
-                length: item.length.clone(),
+                length: item.length.clone().or_else(|| {
+                    ty.dyn_src.clone().map(|s| {
+                        let n = args_decl
+                            .get(&s)
+                            .and_then(|(i, _)| i.fz_name.clone())
+                            .unwrap_or(s);
+                        LenSource::Member(n)
+                    })
+                }),
                 calibration: atty.calibration.clone().map(CalibrationRef::Inline),
                 unit: atty.unit.clone(),
                 range: atty.range,
