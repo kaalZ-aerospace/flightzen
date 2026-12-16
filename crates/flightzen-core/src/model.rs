@@ -49,6 +49,8 @@ pub struct Dictionary {
     pub imports: Vec<String>,
     /// Named calibrations, referenced from fields and arguments by name.
     pub calibrations: Vec<NamedCalibration>,
+    /// Named record types (`[[type]]`), referenced from members by name.
+    pub types: Vec<NamedType>,
     pub packets: Vec<Packet>,
     pub commands: Vec<Command>,
     /// Provenance signature (`sig::sign_dictionary`); dropped on `compose` —
@@ -77,6 +79,130 @@ impl Dictionary {
     pub fn parameter_count(&self) -> usize {
         self.packets.iter().map(|p| p.fields.len()).sum()
     }
+
+    /// Looks up a `[[type]]` by name.
+    pub fn named_type(&self, name: &str) -> Option<&NamedType> {
+        self.types.iter().find(|t| t.name == name)
+    }
+
+    /// Fixed bit span of a `[[type]]`: the max end offset over its
+    /// members, each resolved through [`Dictionary::member_bits`].
+    /// `None` when no type carries `name`. Cycle-free — reference cycles
+    /// are a load error, so the recursion always terminates.
+    pub fn type_span(&self, name: &str) -> Option<u64> {
+        self.named_type(name).map(|t| {
+            t.fields
+                .iter()
+                .map(|f| f.offset_bits as u64 + self.member_bits(f.ty, f.type_ref.as_ref()))
+                .max()
+                .unwrap_or(0)
+        })
+    }
+
+    /// Bit span of a member: `ty.bits()` for scalar/array/string types,
+    /// the record span (× element count) for a `Record` member.
+    /// `0` when the named type is missing — lint names that separately.
+    pub fn member_bits(&self, ty: DataType, tref: Option<&TypeRef>) -> u64 {
+        match ty {
+            DataType::Record => {
+                let Some(t) = tref else { return 0 };
+                self.type_span(&t.name).unwrap_or(0) * t.count as u64
+            }
+            _ => ty.bits() as u64,
+        }
+    }
+
+    /// Sequence-unit bit width `length` counts in: an array's element, an
+    /// octet for `string`/`bytes`, the record span for `Record` members.
+    pub fn member_seq_unit_bits(&self, ty: DataType, tref: Option<&TypeRef>) -> u64 {
+        match ty {
+            DataType::Record => tref.and_then(|t| self.type_span(&t.name)).unwrap_or(0),
+            _ => ty.seq_unit_bits(),
+        }
+    }
+
+    /// A decoded-key path — `pos.x`, `history[2].z`, `arr[0]`,
+    /// `pos.inner.a` — resolved against `members` and [`Dictionary::types`]
+    /// to the leaf's wire place. `None` when the path does not resolve to
+    /// a member or a leaf.
+    pub fn resolve_path<'a, M: MemberLayout>(
+        &'a self,
+        members: &[M],
+        path: &str,
+    ) -> Option<LeafPlace<'a>> {
+        // One path step: `name` or `name[i]` — splits into (name, index).
+        fn step(s: &str) -> Option<(&str, u64)> {
+            match s.split_once('[') {
+                Some((n, tail)) => Some((n, tail.strip_suffix(']')?.parse().ok()?)),
+                None => Some((s, 0)),
+            }
+        }
+        let mut segs = path.split('.');
+        let (mut name, mut idx) = step(segs.next()?)?;
+        let m = members.iter().find(|m| m.m_name() == name)?;
+        let mut off = m.m_offset();
+        let mut ty = m.m_ty();
+        let mut tref = m.m_type_ref().cloned();
+        let mut en = m.m_endianness();
+        let mut leaf = None;
+        loop {
+            // `name[i]` steps to the element's place; the type becomes the
+            // element's own (array element, or the record for a record array).
+            if idx > 0 {
+                let span = self.member_bits(ty, tref.as_ref());
+                let unit = self.member_seq_unit_bits(ty, tref.as_ref());
+                if unit == 0 || idx >= span / unit {
+                    return None;
+                }
+                off = off.checked_add(idx.saturating_mul(unit).min(u32::MAX as u64) as u32)?;
+                ty = match ty {
+                    DataType::Array(e, _) => e.dtype(),
+                    other => other,
+                };
+                if ty != DataType::Record {
+                    tref = None;
+                }
+            }
+            let Some(seg) = segs.next() else {
+                return Some(LeafPlace {
+                    offset_bits: off,
+                    ty,
+                    type_ref: tref,
+                    endianness: en,
+                    leaf,
+                });
+            };
+            (name, idx) = step(seg)?;
+            // Descend into the record member's leaves.
+            if ty != DataType::Record {
+                return None;
+            }
+            let l = self
+                .named_type(&tref.as_ref()?.name)?
+                .fields
+                .iter()
+                .find(|f| f.name == name)?;
+            off = off.checked_add(l.offset_bits)?;
+            ty = l.ty;
+            tref = l.type_ref.clone();
+            en = l.endianness;
+            leaf = Some(l);
+        }
+    }
+}
+
+/// A resolved decoded-key path — the leaf's wire place plus, when the
+/// path descended into a `[[type]]`, the leaf member itself (its `if`
+/// condition and annotations live there).
+#[derive(Debug, Clone)]
+pub struct LeafPlace<'a> {
+    pub offset_bits: u32,
+    pub ty: DataType,
+    pub type_ref: Option<TypeRef>,
+    pub endianness: Option<Endianness>,
+    /// The `[[type.field]]` leaf — `Some` only for a path that went
+    /// through a record.
+    pub leaf: Option<&'a Field>,
 }
 
 /// `[mission]`: identity, version and onboard conventions.
@@ -468,12 +594,47 @@ pub struct Field {
     /// Derived member (`expr = "rate * count"`): no wire span — the value
     /// is computed from earlier members' raws after they decode.
     pub expr: Option<Expr>,
+    /// The `[[type]]` this member is a record of — `Some` exactly when
+    /// `ty` is `DataType::Record`.
+    pub type_ref: Option<TypeRef>,
     pub calibration: Option<CalibrationRef>,
     pub unit: Option<String>,
     pub limits: Option<Limits>,
     /// Discrete states, `raw -> label`.
     pub enumeration: Vec<EnumEntry>,
     pub description: Option<String>,
+}
+
+/// A named record type (`[[type]]`): members with `offset_bits` relative
+/// to the record start, declared the same way packet members are. A record
+/// is fixed-width — its members may not carry `length`, `expr` or
+/// `terminator` (lint FZ024), though a member may itself reference another
+/// fixed `[[type]]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NamedType {
+    pub name: String,
+    pub fields: Vec<Field>,
+    pub description: Option<String>,
+}
+
+/// A member's reference to a `[[type]]`: `type = "Vec3"` is `count: 1`,
+/// `type = "Vec3[4]"` a fixed array of records, `+ length` a variable
+/// array (`length` counts records — the cap is `count`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeRef {
+    pub name: String,
+    /// Element count — `Vec3[4]`'s `4`; `1` for a bare `type = "Vec3"`.
+    pub count: u16,
+}
+
+impl fmt::Display for TypeRef {
+    /// Canonical spelling: `Vec3`, or `Vec3[4]` when `count > 1`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.count {
+            1 => f.write_str(&self.name),
+            n => write!(f, "{}[{n}]", self.name),
+        }
+    }
 }
 
 /// A command (telecommand) definition.
@@ -775,6 +936,32 @@ fn lex_expr(s: &str) -> Option<Vec<Tok>> {
                 while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
                     i += 1;
                 }
+                // Decoded-key suffixes — `.leaf` and `[2]` — so an expr may
+                // read record/array leaves (`pos.x`, `history[0].z`). A `.`
+                // or `[` not completing a segment ends the name.
+                while i < b.len() {
+                    if b[i] == b'.' {
+                        let mut k = i + 1;
+                        while k < b.len() && (b[k].is_ascii_alphanumeric() || b[k] == b'_') {
+                            k += 1;
+                        }
+                        if k == i + 1 {
+                            break;
+                        }
+                        i = k;
+                    } else if b[i] == b'[' {
+                        let mut k = i + 1;
+                        while k < b.len() && b[k].is_ascii_digit() {
+                            k += 1;
+                        }
+                        if k == i + 1 || b.get(k) != Some(&b']') {
+                            break;
+                        }
+                        i = k + 1;
+                    } else {
+                        break;
+                    }
+                }
                 toks.push(Tok::Name(s[start..i].into()));
             }
             c if c.is_ascii_digit() => {
@@ -881,6 +1068,35 @@ fn parse_int(s: &str) -> Option<i64> {
     Some(if neg { -v } else { v })
 }
 
+/// The layout surface a wire member exposes — shared by packet fields,
+/// command arguments and `[[type]]` members so helpers (leaf-path
+/// resolution, span math) work over any member list.
+pub trait MemberLayout {
+    fn m_name(&self) -> &str;
+    fn m_offset(&self) -> u32;
+    fn m_ty(&self) -> DataType;
+    fn m_type_ref(&self) -> Option<&TypeRef>;
+    fn m_endianness(&self) -> Option<Endianness>;
+}
+
+impl MemberLayout for Field {
+    fn m_name(&self) -> &str {
+        &self.name
+    }
+    fn m_offset(&self) -> u32 {
+        self.offset_bits
+    }
+    fn m_ty(&self) -> DataType {
+        self.ty
+    }
+    fn m_type_ref(&self) -> Option<&TypeRef> {
+        self.type_ref.as_ref()
+    }
+    fn m_endianness(&self) -> Option<Endianness> {
+        self.endianness
+    }
+}
+
 /// A command argument.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Argument {
@@ -896,6 +1112,8 @@ pub struct Argument {
     pub terminator: Option<u8>,
     /// Presence condition (`if = "mode == 2"`), as on [`Field`].
     pub if_: Option<Cond>,
+    /// The `[[type]]` this argument is a record of, as on [`Field::type_ref`].
+    pub type_ref: Option<TypeRef>,
     pub calibration: Option<CalibrationRef>,
     pub unit: Option<String>,
     /// Valid engineering range `[min, max]`.
@@ -903,6 +1121,24 @@ pub struct Argument {
     pub enumeration: Vec<EnumEntry>,
     pub default: Option<f64>,
     pub description: Option<String>,
+}
+
+impl MemberLayout for Argument {
+    fn m_name(&self) -> &str {
+        &self.name
+    }
+    fn m_offset(&self) -> u32 {
+        self.offset_bits
+    }
+    fn m_ty(&self) -> DataType {
+        self.ty
+    }
+    fn m_type_ref(&self) -> Option<&TypeRef> {
+        self.type_ref.as_ref()
+    }
+    fn m_endianness(&self) -> Option<Endianness> {
+        self.endianness
+    }
 }
 
 /// Wire type of a field or argument.
@@ -926,6 +1162,11 @@ pub enum DataType {
     /// Opaque octet block of `octets` bytes, `bytes[512]`-style: one blob
     /// value (`raw` is a `0x…` hex string), no engineering value.
     Bytes(u16),
+    /// A `[[type]]` record — a unit variant keeping `DataType: Copy`; the
+    /// referenced type (and element count) live on the member's
+    /// `type_ref`. A record has no intrinsic span: resolve it through
+    /// [`Dictionary::member_bits`].
+    Record,
 }
 
 /// Element type of an array field — every scalar wire type.
@@ -966,7 +1207,7 @@ impl fmt::Display for Scalar {
     }
 }
 
-fn parse_count(s: &str) -> Option<u16> {
+pub(crate) fn parse_count(s: &str) -> Option<u16> {
     if s.is_empty() || (s.len() > 1 && s.starts_with('0')) || !s.bytes().all(|b| b.is_ascii_digit())
     {
         return None;
@@ -976,6 +1217,9 @@ fn parse_count(s: &str) -> Option<u16> {
 
 impl DataType {
     /// Total span in bits (all elements of an array, all octets of a string).
+    ///
+    /// Panics on `Record` — a record's span lives behind the member's
+    /// `type_ref`; resolve it through [`Dictionary::member_bits`].
     pub fn bits(self) -> u32 {
         match self {
             Self::Uint(n) | Self::Int(n) => n as u32,
@@ -983,15 +1227,19 @@ impl DataType {
             Self::F64 => 64,
             Self::Array(e, n) => e.dtype().bits() * n as u32,
             Self::Text(o) | Self::Bytes(o) => o as u32 * 8,
+            Self::Record => panic!("a record has no intrinsic span — use Dictionary::member_bits"),
         }
     }
 
     /// The scalar type values decode with: the element type for arrays,
     /// `u8` for strings (their octets), `self` for scalars.
+    ///
+    /// Panics on `Record` — a record decodes per leaf, never as a value.
     pub fn elem_dtype(self) -> DataType {
         match self {
             Self::Array(e, _) => e.dtype(),
             Self::Text(_) | Self::Bytes(_) => Self::Uint(8),
+            Self::Record => panic!("a record decodes per leaf, never as a scalar"),
             scalar => scalar,
         }
     }
@@ -1059,6 +1307,7 @@ impl DataType {
             Self::F64 => (f64::MIN, f64::MAX),
             Self::Array(e, _) => e.dtype().raw_range(),
             Self::Text(_) | Self::Bytes(_) => Self::Uint(8).raw_range(),
+            Self::Record => panic!("a record has no scalar raw range"),
         }
     }
 
@@ -1073,17 +1322,26 @@ impl DataType {
     }
 
     /// True when the type can be variable-length: a capped sequence —
-    /// `scalar[N]` (the count is in elements), `string[N]` or `bytes[N]`
-    /// (in octets).
+    /// `scalar[N]` (the count is in elements), `string[N]`/`bytes[N]`
+    /// (in octets) or `Vec3[N]` (in records — the cap is `type_ref.count`).
     pub fn is_capped_seq(self) -> bool {
-        matches!(self, Self::Array(..) | Self::Text(_) | Self::Bytes(_))
+        matches!(
+            self,
+            Self::Array(..) | Self::Text(_) | Self::Bytes(_) | Self::Record
+        )
     }
 
     /// Bit width of one sequence unit: an array's element, an octet for
     /// `string`/`bytes` — the unit `length` counts in.
+    ///
+    /// Panics on `Record` — its unit is the record span; resolve through
+    /// [`Dictionary::member_seq_unit_bits`].
     pub fn seq_unit_bits(self) -> u64 {
         match self {
             Self::Array(elem, _) => elem.dtype().bits() as u64,
+            Self::Record => {
+                panic!("a record's unit is its type span — use Dictionary::member_seq_unit_bits")
+            }
             _ => 8,
         }
     }
@@ -1099,6 +1357,9 @@ impl fmt::Display for DataType {
             Self::Array(e, n) => write!(f, "{e}[{n}]"),
             Self::Text(o) => write!(f, "string[{o}]"),
             Self::Bytes(o) => write!(f, "bytes[{o}]"),
+            // The member's `type_ref` names it; this only surfaces where a
+            // serializer forgot that — kept unparseable on purpose.
+            Self::Record => f.write_str("<record>"),
         }
     }
 }
@@ -1403,8 +1664,13 @@ mod tests {
         // Unary minus parses as `0 - x`.
         assert_eq!(Expr::parse("-a").unwrap().to_string(), "0 - a");
         assert_eq!(Expr::parse("a + -3").unwrap().to_string(), "a + (0 - 3)");
+        // Dotted member names are legal — record leaves are `pos.x`.
+        assert_eq!(
+            Expr::parse("pos.x + hist[2].y").unwrap().to_string(),
+            "pos.x + hist[2].y"
+        );
         for bad in [
-            "", "a +", "+ a", "a b", "a ++ b", "1.5", "a()", "(", ")", "(a", "a - -", "0x", "a.b",
+            "", "a +", "+ a", "a b", "a ++ b", "1.5", "a()", "(", ")", "(a", "a - -", "0x", "a..b",
             "9x",
         ] {
             assert_eq!(Expr::parse(bad), None, "{bad}");

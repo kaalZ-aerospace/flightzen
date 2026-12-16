@@ -120,19 +120,17 @@ pub const RULES: &[(&str, &str)] = &[
 
 /// FZ016: `id` must name an unsigned integer field/argument of the same
 /// definition, wide enough (at most 64 bits) to hold the value.
-fn check_id<'a>(
-    cx: &mut Ctx<'_>,
-    path: &str,
-    id: &IdMatch,
-    mut items: impl Iterator<Item = (&'a str, DataType)>,
-) {
-    match items.find(|(n, _)| *n == id.field) {
+fn check_id<M: MemberLayout>(cx: &mut Ctx<'_>, path: &str, id: &IdMatch, members: &[M]) {
+    match cx.d.resolve_path(members, &id.field) {
         None => cx.error(
             "FZ016",
             path,
             format!("id names `{}`, which is not defined here", id.field),
         ),
-        Some((_, DataType::Uint(bits))) => {
+        Some(p) if matches!(p.ty, DataType::Uint(_)) => {
+            let DataType::Uint(bits) = p.ty else {
+                unreachable!()
+            };
             if bits < 64 && id.value >> bits != 0 {
                 cx.error(
                     "FZ016",
@@ -144,12 +142,20 @@ fn check_id<'a>(
                 );
             }
         }
-        Some((_, ty)) => cx.error(
+        Some(p) if p.ty == DataType::Record => cx.error(
             "FZ016",
             path,
             format!(
-                "id field `{}` is {ty}; it must be an unsigned integer",
+                "id field `{}` is a record; it must be an unsigned-integer leaf",
                 id.field
+            ),
+        ),
+        Some(p) => cx.error(
+            "FZ016",
+            path,
+            format!(
+                "id field `{}` is {}; it must be an unsigned integer",
+                id.field, p.ty
             ),
         ),
     }
@@ -187,6 +193,7 @@ pub fn lint(d: &Dictionary) -> Vec<Diagnostic> {
     signature(&mut cx);
     mission(&mut cx);
     calibrations(&mut cx);
+    types(&mut cx);
     packets(&mut cx);
     commands(&mut cx);
     cx.out.sort_by(|a, b| {
@@ -404,6 +411,25 @@ struct ValueSpec<'a> {
 /// Checks shared by fields and arguments; returns the reachable eng range.
 fn value_checks(cx: &mut Ctx<'_>, v: &ValueSpec<'_>) -> Option<(f64, f64)> {
     let endian = v.endianness.unwrap_or(cx.d.mission.endianness);
+    // FZ024: a record member has no wire value of its own — its leaves
+    // carry the annotations.
+    if v.ty == DataType::Record {
+        if v.calibration.is_some() || !v.enumeration.is_empty() {
+            cx.error(
+                "FZ024",
+                &v.path,
+                "a record member takes no calibration or enumeration — annotate its leaves".into(),
+            );
+        }
+        if v.endianness.is_some() {
+            cx.warn(
+                "FZ024",
+                &v.path,
+                "endianness on a record member has no effect — set it on the leaves".into(),
+            );
+        }
+        return None;
+    }
     // FZ017: what a non-scalar member may not carry.
     if v.ty.is_text() || matches!(v.ty, DataType::Bytes(_)) {
         let what = if v.ty.is_text() { "string" } else { "bytes" };
@@ -519,10 +545,10 @@ fn overlap_checks<'a>(
     cx: &mut Ctx<'_>,
     owner: &str,
     kind: &str,
-    items: impl Iterator<Item = (&'a str, u32, u32)>,
+    items: impl Iterator<Item = (&'a str, u32, u64)>,
 ) {
     let mut spans: Vec<(u64, u64, &str)> = items
-        .map(|(n, off, bits)| (off as u64, off as u64 + bits as u64, n))
+        .map(|(n, off, bits)| (off as u64, off as u64 + bits, n))
         .collect();
     spans.sort();
     for i in 0..spans.len() {
@@ -546,6 +572,8 @@ struct MemberSpec<'a> {
     name: &'a str,
     offset_bits: u32,
     ty: DataType,
+    type_ref: Option<&'a TypeRef>,
+    endianness: Option<Endianness>,
     length: Option<&'a LenSource>,
     terminator: Option<u8>,
     if_: Option<&'a Cond>,
@@ -553,10 +581,28 @@ struct MemberSpec<'a> {
     unit: Option<&'a str>,
 }
 
+impl MemberLayout for MemberSpec<'_> {
+    fn m_name(&self) -> &str {
+        self.name
+    }
+    fn m_offset(&self) -> u32 {
+        self.offset_bits
+    }
+    fn m_ty(&self) -> DataType {
+        self.ty
+    }
+    fn m_type_ref(&self) -> Option<&TypeRef> {
+        self.type_ref
+    }
+    fn m_endianness(&self) -> Option<Endianness> {
+        self.endianness
+    }
+}
+
 /// Whether member `i` always produces a value: unconditional, and either a
 /// wire member or a derived one whose expression divides by nothing and
 /// whose operands are all always-present themselves.
-fn always_present(items: &[MemberSpec<'_>], i: usize) -> bool {
+fn always_present(d: &Dictionary, items: &[MemberSpec<'_>], i: usize) -> bool {
     let m = &items[i];
     if m.if_.is_some() {
         return false;
@@ -566,13 +612,28 @@ fn always_present(items: &[MemberSpec<'_>], i: usize) -> bool {
         Some(e) => {
             !e.has_div()
                 && e.members().iter().all(|n| {
-                    items[..i]
-                        .iter()
-                        .position(|s| s.name == *n)
-                        .is_some_and(|j| always_present(items, j))
+                    operand_place(d, items, i, n)
+                        .is_some_and(|p| p != usize::MAX && always_present(d, items, p))
                 })
         }
     }
+}
+
+/// The wire position of operand `n` within `items[..limit]` — the member's
+/// own index for a plain name, or the index of the record member a dotted
+/// key descends from. `usize::MAX` when `n` resolves to a *conditional*
+/// `[[type]]` leaf — present in the slice but never always-produced.
+/// `None` when `n` does not name an earlier member or leaf.
+fn operand_place(d: &Dictionary, items: &[MemberSpec<'_>], limit: usize, n: &str) -> Option<usize> {
+    let top = n.split(['.', '[']).next().unwrap_or(n);
+    let j = items[..limit].iter().position(|m| m.name == top)?;
+    if n != top {
+        let place = d.resolve_path(&items[..limit], n)?;
+        if place.leaf.and_then(|l| l.if_.as_ref()).is_some() {
+            return Some(usize::MAX);
+        }
+    }
+    Some(j)
 }
 
 /// FZ018: capped variable members (`u8[N]`/`string[N]`/`bytes[N]` plus
@@ -634,7 +695,8 @@ fn length_checks(cx: &mut Ctx<'_>, owner: &str, kind: &str, items: &[MemberSpec<
                 if items[i + 1..].iter().any(|m| m.expr.is_none())
                     || items[..i].iter().any(|m| {
                         m.expr.is_none()
-                            && m.offset_bits as u64 + m.ty.bits() as u64 > item.offset_bits as u64
+                            && m.offset_bits as u64 + cx.d.member_bits(m.ty, m.type_ref)
+                                > item.offset_bits as u64
                     })
                 {
                     cx.error(
@@ -652,7 +714,7 @@ fn length_checks(cx: &mut Ctx<'_>, owner: &str, kind: &str, items: &[MemberSpec<
                             && src.length.is_none()
                             && src.if_.is_none()
                             && src.expr.is_none()
-                            && src.offset_bits as u64 + src.ty.bits() as u64
+                            && src.offset_bits as u64 + cx.d.member_bits(src.ty, src.type_ref)
                                 <= item.offset_bits as u64 => {}
                     Some(_) => cx.error(
                         "FZ018",
@@ -692,7 +754,7 @@ fn cond_checks(
     id: Option<&IdMatch>,
     length_bytes: Option<u32>,
 ) {
-    let end = |m: &MemberSpec<'_>| m.offset_bits as u64 + m.ty.bits() as u64;
+    let end = |m: &MemberSpec<'_>| m.offset_bits as u64 + cx.d.member_bits(m.ty, m.type_ref);
     // Derived members have no wire end — only wire members close the span.
     let wire_end = items
         .iter()
@@ -714,18 +776,28 @@ fn cond_checks(
                     .into(),
             );
         }
-        let src = items[..i]
+        // The source may be a plain member or a `[[type]]` leaf reached by
+        // a dotted/indexed key (`pos.x`, `history[2].z`).
+        let top_name = cond
+            .member
+            .split(['.', '['])
+            .next()
+            .unwrap_or(cond.member.as_str());
+        let top = items[..i]
             .iter()
             .enumerate()
-            .find(|(_, m)| m.name == cond.member.as_str());
-        match src {
+            .find(|(_, m)| m.name == top_name);
+        let place = cx.d.resolve_path(&items[..i], &cond.member);
+        match (top, place) {
             // The source's span must end before a *wire* member's span; a
             // derived member has no wire position — declaration order is
             // its ordering, which `items[..i]` already enforced.
-            Some((_, src))
+            (Some((_, src)), Some(place))
                 if item.expr.is_none()
                     && src.expr.is_none()
-                    && end(src) > item.offset_bits as u64 =>
+                    && place.offset_bits as u64
+                        + cx.d.member_bits(place.ty, place.type_ref.as_ref())
+                        > item.offset_bits as u64 =>
             {
                 cx.error(
                     "FZ019",
@@ -736,24 +808,29 @@ fn cond_checks(
                     ),
                 );
             }
-            Some((j, src)) => {
-                if !matches!(src.ty, DataType::Uint(_) | DataType::Int(_)) {
+            (Some((j, src)), Some(place)) => {
+                if !matches!(place.ty, DataType::Uint(_) | DataType::Int(_)) {
                     cx.error(
                         "FZ019",
                         &path,
                         format!(
-                            "condition source `{}` is {ty}; it must be an integer member",
+                            "condition source `{}` is {}; it must be an integer{}",
                             cond.member,
-                            ty = src.ty
+                            place.ty,
+                            if place.leaf.is_some() {
+                                " leaf"
+                            } else {
+                                " member"
+                            }
                         ),
                     );
-                } else if src.if_.is_some() {
+                } else if place.leaf.and_then(|l| l.if_.as_ref()).is_some() || src.if_.is_some() {
                     cx.error(
                         "FZ019",
                         &path,
                         format!("condition source `{}` is itself conditional", cond.member),
                     );
-                } else if !always_present(items, j) {
+                } else if !always_present(cx.d, items, j) {
                     cx.error(
                         "FZ019",
                         &path,
@@ -763,18 +840,18 @@ fn cond_checks(
                         ),
                     );
                 } else {
-                    let (lo, hi) = src.ty.raw_range();
+                    let (lo, hi) = place.ty.raw_range();
                     let v = cond.value as f64;
                     if v < lo || v > hi {
                         cx.warn(
                             "FZ019",
                             &path,
-                            format!("condition `{}` can never hold on {ty}", cond, ty = src.ty),
+                            format!("condition `{}` can never hold on {ty}", cond, ty = place.ty),
                         );
                     }
                 }
             }
-            None => cx.error(
+            _ => cx.error(
                 "FZ019",
                 &path,
                 format!(
@@ -822,8 +899,8 @@ fn expr_checks(
             cx.error("FZ020", &path, "the id member cannot be derived".into());
         }
         for n in e.members() {
-            match items[..i].iter().find(|m| m.name == n) {
-                Some(src) => match src.ty {
+            match cx.d.resolve_path(&items[..i], n) {
+                Some(place) => match place.ty {
                     DataType::Uint(64) => cx.error(
                         "FZ020",
                         &path,
@@ -832,10 +909,15 @@ fn expr_checks(
                         ),
                     ),
                     DataType::Uint(_) | DataType::Int(_) => {}
-                    _ => cx.error(
+                    DataType::Record => cx.error(
                         "FZ020",
                         &path,
-                        format!("operand `{n}` is {}; it must be an integer member", src.ty),
+                        format!("operand `{n}` is a record; it must be an integer leaf"),
+                    ),
+                    ty => cx.error(
+                        "FZ020",
+                        &path,
+                        format!("operand `{n}` is {ty}; it must be an integer member"),
                     ),
                 },
                 None => cx.error(
@@ -853,9 +935,28 @@ fn expr_checks(
 /// mean nothing), a `length` source is a dimensionless count, and a
 /// derived member's expression must agree dimensionally with the unit it
 /// declares. Members without a unit count as dimensionless raws.
+/// The `unit` of the member or `[[type]]` leaf `n` names within
+/// `items[..limit]` — a dotted key (`pos.x`) takes the leaf's unit.
+fn operand_unit<'a>(
+    d: &'a Dictionary,
+    items: &[MemberSpec<'a>],
+    limit: usize,
+    n: &str,
+) -> Option<&'a str> {
+    d.resolve_path(&items[..limit], n).and_then(|p| {
+        p.leaf.and_then(|l| l.unit.as_deref()).or_else(|| {
+            items[..limit]
+                .iter()
+                .find(|m| m.name == n)
+                .and_then(|m| m.unit)
+        })
+    })
+}
+
 fn unit_checks(cx: &mut Ctx<'_>, owner: &str, kind: &str, items: &[MemberSpec<'_>]) {
-    let member_dims = |m: &MemberSpec<'_>| {
-        m.unit
+    let d = cx.d;
+    let dims_of = |limit: usize, n: &str| -> units::Dims {
+        operand_unit(d, items, limit, n)
             .and_then(units::parse)
             .unwrap_or(units::Dims::DIMLESS)
     };
@@ -874,15 +975,14 @@ fn unit_checks(cx: &mut Ctx<'_>, owner: &str, kind: &str, items: &[MemberSpec<'_
         // quantity — `unit = "B"` (it counts octets) is fine, `unit =
         // "s"` is suspect.
         if let Some(LenSource::Member(src)) = item.length {
-            if let Some(s) = items.iter().find(|m| m.name == src.as_str()) {
-                if let Some(d) = s.unit.and_then(units::parse) {
-                    if d.0[..7].iter().any(|e| *e != 0) || d.0[7].abs() > 1 {
+            if let Some(u) = operand_unit(d, items, items.len(), src) {
+                if let Some(dd) = units::parse(u) {
+                    if dd.0[..7].iter().any(|e| *e != 0) || dd.0[7].abs() > 1 {
                         cx.warn(
                             "FZ021",
                             &path,
                             format!(
-                                "length source `{src}` has unit `{}` ({d}); a count is dimensionless",
-                                s.unit.unwrap_or_default()
+                                "length source `{src}` has unit `{u}` ({dd}); a count is dimensionless"
                             ),
                         );
                     }
@@ -890,13 +990,7 @@ fn unit_checks(cx: &mut Ctx<'_>, owner: &str, kind: &str, items: &[MemberSpec<'_
             }
         }
         if let Some(e) = item.expr {
-            match units::eval_dims(e, &mut |n| {
-                items[..i]
-                    .iter()
-                    .find(|m| m.name == n)
-                    .map(&member_dims)
-                    .unwrap_or(units::Dims::DIMLESS)
-            }) {
+            match units::eval_dims(e, &mut |n| dims_of(i, n)) {
                 Ok(d) => {
                     if let Some(ud) = item.unit.and_then(units::parse) {
                         if ud != d {
@@ -963,12 +1057,7 @@ fn packets(cx: &mut Ctx<'_>) {
             );
         }
         if let Some(id) = &p.id {
-            check_id(
-                cx,
-                &path,
-                id,
-                p.fields.iter().map(|f| (f.name.as_str(), f.ty)),
-            );
+            check_id(cx, &path, id, &p.fields);
         }
         let key = (
             p.apid,
@@ -1038,7 +1127,7 @@ fn packets(cx: &mut Ctx<'_>) {
                     format!("duplicate field name `{}`", f.name),
                 );
             }
-            let end = f.offset_bits as u64 + f.ty.bits() as u64;
+            let end = f.offset_bits as u64 + cx.d.member_bits(f.ty, f.type_ref.as_ref());
             // A derived member carries no wire span.
             if f.expr.is_none() {
                 max_end = max_end.max(end);
@@ -1055,6 +1144,7 @@ fn packets(cx: &mut Ctx<'_>) {
                     );
                 }
             }
+            check_type_ref(cx, &fpath, f.ty, f.type_ref.as_ref());
             let eng = value_checks(
                 cx,
                 &ValueSpec {
@@ -1075,6 +1165,14 @@ fn packets(cx: &mut Ctx<'_>) {
                 if f.limits.is_some() {
                     cx.error("FZ017", &fpath, "a bytes field takes no limits".into());
                 }
+            } else if f.ty == DataType::Record {
+                if f.unit.is_some() || f.limits.is_some() {
+                    cx.error(
+                        "FZ024",
+                        &fpath,
+                        "a record member takes no unit or limits — annotate its leaves".into(),
+                    );
+                }
             } else if needs_unit(&f.calibration, f.limits.is_some(), &f.enumeration)
                 && f.unit.is_none()
             {
@@ -1085,34 +1183,8 @@ fn packets(cx: &mut Ctx<'_>) {
                 );
             }
             if let Some(l) = &f.limits {
-                if l.warn.is_none() && l.alarm.is_none() {
-                    cx.warn(
-                        "FZ008",
-                        &fpath,
-                        "limits table sets neither warn nor alarm".into(),
-                    );
-                }
-                if let Some(w) = l.warn {
-                    band_checks(cx, &fpath, "warn", w, eng);
-                }
-                if let Some(a) = l.alarm {
-                    band_checks(cx, &fpath, "alarm", a, eng);
-                }
-                if let (Some([wl, wh]), Some([al, ah])) = (l.warn, l.alarm) {
-                    if wl < al || wh > ah {
-                        cx.error(
-                            "FZ008",
-                            &fpath,
-                            format!("warn band [{wl}, {wh}] is not inside alarm band [{al}, {ah}]"),
-                        );
-                    }
-                }
-                if !f.enumeration.is_empty() && f.calibration.is_none() {
-                    cx.warn(
-                        "FZ008",
-                        &fpath,
-                        "limits on an uncalibrated enum compare raw values".into(),
-                    );
+                if f.ty != DataType::Record {
+                    limits_checks(cx, &fpath, l, &f.enumeration, &f.calibration, eng);
                 }
             }
         }
@@ -1143,6 +1215,8 @@ fn packets(cx: &mut Ctx<'_>) {
                 name: f.name.as_str(),
                 offset_bits: f.offset_bits,
                 ty: f.ty,
+                type_ref: f.type_ref.as_ref(),
+                endianness: f.endianness,
                 length: f.length.as_ref(),
                 terminator: f.terminator,
                 if_: f.if_.as_ref(),
@@ -1158,10 +1232,13 @@ fn packets(cx: &mut Ctx<'_>) {
             cx,
             &path,
             "field",
-            p.fields
-                .iter()
-                .filter(|f| f.expr.is_none())
-                .map(|f| (f.name.as_str(), f.offset_bits, f.ty.bits())),
+            p.fields.iter().filter(|f| f.expr.is_none()).map(|f| {
+                (
+                    f.name.as_str(),
+                    f.offset_bits,
+                    cx.d.member_bits(f.ty, f.type_ref.as_ref()),
+                )
+            }),
         );
     }
 }
@@ -1187,12 +1264,7 @@ fn commands(cx: &mut Ctx<'_>) {
             );
         }
         if let Some(id) = &c.id {
-            check_id(
-                cx,
-                &path,
-                id,
-                c.args.iter().map(|a| (a.name.as_str(), a.ty)),
-            );
+            check_id(cx, &path, id, &c.args);
         }
         let key = (
             c.apid,
@@ -1242,6 +1314,7 @@ fn commands(cx: &mut Ctx<'_>) {
                     format!("duplicate argument name `{}`", a.name),
                 );
             }
+            check_type_ref(cx, &apath, a.ty, a.type_ref.as_ref());
             let eng = value_checks(
                 cx,
                 &ValueSpec {
@@ -1254,7 +1327,16 @@ fn commands(cx: &mut Ctx<'_>) {
                     enumeration: &a.enumeration,
                 },
             );
-            if a.ty.is_text() || matches!(a.ty, DataType::Bytes(_)) {
+            if a.ty == DataType::Record {
+                if a.range.is_some() || a.default.is_some() || a.unit.is_some() {
+                    cx.error(
+                        "FZ024",
+                        &apath,
+                        "a record argument takes no range, default or unit — annotate its leaves"
+                            .into(),
+                    );
+                }
+            } else if a.ty.is_text() || matches!(a.ty, DataType::Bytes(_)) {
                 if a.range.is_some() || a.default.is_some() {
                     cx.error(
                         "FZ017",
@@ -1265,7 +1347,10 @@ fn commands(cx: &mut Ctx<'_>) {
             } else if a.ty.count().is_some() && a.default.is_some() {
                 cx.error("FZ017", &apath, "an array argument takes no default".into());
             }
-            if needs_unit(&a.calibration, a.range.is_some(), &a.enumeration) && a.unit.is_none() {
+            if a.ty != DataType::Record
+                && needs_unit(&a.calibration, a.range.is_some(), &a.enumeration)
+                && a.unit.is_none()
+            {
                 cx.warn(
                     "FZ006",
                     &apath,
@@ -1292,6 +1377,8 @@ fn commands(cx: &mut Ctx<'_>) {
                 name: a.name.as_str(),
                 offset_bits: a.offset_bits,
                 ty: a.ty,
+                type_ref: a.type_ref.as_ref(),
+                endianness: a.endianness,
                 length: a.length.as_ref(),
                 terminator: a.terminator,
                 if_: a.if_.as_ref(),
@@ -1307,10 +1394,215 @@ fn commands(cx: &mut Ctx<'_>) {
             cx,
             &path,
             "arg",
-            c.args
-                .iter()
-                .map(|a| (a.name.as_str(), a.offset_bits, a.ty.bits())),
+            c.args.iter().map(|a| {
+                (
+                    a.name.as_str(),
+                    a.offset_bits,
+                    cx.d.member_bits(a.ty, a.type_ref.as_ref()),
+                )
+            }),
         );
+    }
+}
+
+/// FZ008: a `limits` table's internal consistency — bands ordered,
+/// warn inside alarm, and meaningful on an enum.
+fn limits_checks(
+    cx: &mut Ctx<'_>,
+    path: &str,
+    l: &crate::model::Limits,
+    enumeration: &[EnumEntry],
+    calibration: &Option<CalibrationRef>,
+    eng: Option<(f64, f64)>,
+) {
+    if l.warn.is_none() && l.alarm.is_none() {
+        cx.warn(
+            "FZ008",
+            path,
+            "limits table sets neither warn nor alarm".into(),
+        );
+    }
+    if let Some(w) = l.warn {
+        band_checks(cx, path, "warn", w, eng);
+    }
+    if let Some(a) = l.alarm {
+        band_checks(cx, path, "alarm", a, eng);
+    }
+    if let (Some([wl, wh]), Some([al, ah])) = (l.warn, l.alarm) {
+        if wl < al || wh > ah {
+            cx.error(
+                "FZ008",
+                path,
+                format!("warn band [{wl}, {wh}] is not inside alarm band [{al}, {ah}]"),
+            );
+        }
+    }
+    if !enumeration.is_empty() && calibration.is_none() {
+        cx.warn(
+            "FZ008",
+            path,
+            "limits on an uncalibrated enum compare raw values".into(),
+        );
+    }
+}
+
+/// FZ024: a `Record` member must name a `[[type]]` that exists; every
+/// other member type takes no `type` reference.
+fn check_type_ref(cx: &mut Ctx<'_>, path: &str, ty: DataType, tref: Option<&TypeRef>) {
+    if ty == DataType::Record {
+        match tref {
+            Some(t) if cx.d.named_type(&t.name).is_some() => {}
+            Some(t) => cx.error("FZ024", path, format!("unknown `[[type]]` `{}`", t.name)),
+            None => cx.error(
+                "FZ024",
+                path,
+                "a record member needs `type = \"Name\"` naming a `[[type]]`".into(),
+            ),
+        }
+    } else if tref.is_some() {
+        cx.error(
+            "FZ024",
+            path,
+            "only a record member takes a `type` reference".into(),
+        );
+    }
+}
+
+/// FZ024/FZ001: `[[type]]` records — unique names, fixed-width members
+/// (no `length`/`expr`/`terminator` inside a type), leaf members checked
+/// like packet fields, and every record reference resolvable.
+fn types(cx: &mut Ctx<'_>) {
+    let d = cx.d;
+    let mut names = BTreeMap::new();
+    for t in &d.types {
+        let path = format!("type[{}]", t.name);
+        name_charset(cx, &path, &t.name);
+        if names.insert(t.name.as_str(), ()).is_some() {
+            cx.error(
+                "FZ001",
+                &path,
+                format!("duplicate `[[type]]` name `{}`", t.name),
+            );
+        }
+        if t.fields.is_empty() {
+            cx.warn("FZ013", &path, "`[[type]]` has no members".into());
+        }
+        let mut fnames = BTreeMap::new();
+        for f in &t.fields {
+            let fpath = format!("{path}.field[{}]", f.name);
+            name_charset(cx, &fpath, &f.name);
+            if fnames.insert(f.name.as_str(), ()).is_some() {
+                cx.error(
+                    "FZ001",
+                    &fpath,
+                    format!("duplicate member name `{}`", f.name),
+                );
+            }
+            // A `[[type]]` member is fixed-width — variable members live
+            // on the containing packet/command.
+            if f.length.is_some() || f.expr.is_some() || f.terminator.is_some() {
+                cx.error(
+                    "FZ024",
+                    &fpath,
+                    "a `[[type]]` member is fixed-width — it takes no `length`, `expr` or `terminator`"
+                        .into(),
+                );
+            }
+            check_type_ref(cx, &fpath, f.ty, f.type_ref.as_ref());
+            let eng = value_checks(
+                cx,
+                &ValueSpec {
+                    path: fpath.clone(),
+                    name: &f.name,
+                    offset_bits: f.offset_bits,
+                    ty: f.ty,
+                    endianness: f.endianness,
+                    calibration: &f.calibration,
+                    enumeration: &f.enumeration,
+                },
+            );
+            if f.ty == DataType::Record {
+                if f.unit.is_some() || f.limits.is_some() {
+                    cx.error(
+                        "FZ024",
+                        &fpath,
+                        "a record member takes no unit or limits — annotate its leaves".into(),
+                    );
+                }
+            } else if needs_unit(&f.calibration, f.limits.is_some(), &f.enumeration)
+                && f.unit.is_none()
+            {
+                cx.warn(
+                    "FZ006",
+                    &fpath,
+                    "calibrated or limited value has no unit".into(),
+                );
+            }
+            if let Some(l) = &f.limits {
+                if f.ty != DataType::Record {
+                    limits_checks(cx, &fpath, l, &f.enumeration, &f.calibration, eng);
+                }
+            }
+        }
+        let specs: Vec<MemberSpec<'_>> = t
+            .fields
+            .iter()
+            .map(|f| MemberSpec {
+                name: f.name.as_str(),
+                offset_bits: f.offset_bits,
+                ty: f.ty,
+                type_ref: f.type_ref.as_ref(),
+                endianness: f.endianness,
+                length: f.length.as_ref(),
+                terminator: f.terminator,
+                if_: f.if_.as_ref(),
+                expr: f.expr.as_ref(),
+                unit: f.unit.as_deref(),
+            })
+            .collect();
+        cond_checks(cx, &path, "field", &specs, None, None);
+        unit_checks(cx, &path, "field", &specs);
+        overlap_checks(
+            cx,
+            &path,
+            "field",
+            t.fields.iter().map(|f| {
+                (
+                    f.name.as_str(),
+                    f.offset_bits,
+                    cx.d.member_bits(f.ty, f.type_ref.as_ref()),
+                )
+            }),
+        );
+    }
+    // A `[[type]]` nothing references is dead weight — warn, don't error.
+    let mut used = BTreeMap::new();
+    for p in &d.packets {
+        mark_used(&mut used, &p.fields);
+    }
+    for c in &d.commands {
+        mark_used(&mut used, &c.args);
+    }
+    for t in &d.types {
+        mark_used(&mut used, &t.fields);
+    }
+    for t in &d.types {
+        if !used.contains_key(t.name.as_str()) {
+            cx.warn(
+                "FZ024",
+                &format!("type[{}]", t.name),
+                format!("`[[type]]` `{}` is never referenced", t.name),
+            );
+        }
+    }
+}
+
+/// Records every `type` reference in `members` as used.
+fn mark_used<'a, M: MemberLayout>(used: &mut BTreeMap<&'a str, ()>, members: &'a [M]) {
+    for m in members {
+        if let Some(t) = m.m_type_ref() {
+            used.insert(t.name.as_str(), ());
+        }
     }
 }
 

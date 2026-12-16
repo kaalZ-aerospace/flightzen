@@ -427,6 +427,7 @@ fn type_elems(
                 name: it.name,
                 offset_bits: it.offset_bits,
                 ty: elem.dtype(),
+                type_ref: None,
                 endianness: it.endianness,
                 length: None,
                 terminator: None,
@@ -441,6 +442,9 @@ fn type_elems(
                 range: it.range,
                 default: it.default,
                 description: it.description,
+                span_bits: elem.dtype().bits() as u64,
+                seq_unit_bits: elem.dtype().seq_unit_bits(),
+                cap_units: None,
             };
             let (ek, ei, ea) = type_xml(&eit, elem.dtype(), v13, None);
             let _ = writeln!(

@@ -91,6 +91,7 @@ pub fn raw_for(ty: DataType) -> BoxedStrategy<Raw> {
             })
             .boxed(),
         DataType::Array(..) => unreachable!("arrays are decomposed elementwise"),
+        DataType::Record => unreachable!("records decompose per leaf"),
     }
 }
 
@@ -168,6 +169,7 @@ pub fn field() -> impl Strategy<Value = Field> {
                 terminator: None,
                 if_: None,
                 expr: None,
+                type_ref: None,
                 calibration,
                 unit,
                 limits,
@@ -392,6 +394,7 @@ pub fn argument() -> impl Strategy<Value = Argument> {
                 length: None,
                 terminator: None,
                 if_: None,
+                type_ref: None,
                 calibration,
                 unit,
                 range,
@@ -606,6 +609,7 @@ pub fn dictionary() -> impl Strategy<Value = Dictionary> {
                     description,
                 },
                 calibrations,
+                types: Vec::new(),
                 packets,
                 commands,
                 imports,

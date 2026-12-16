@@ -138,6 +138,9 @@ pub fn read(buf: &[u8], offset: u64, ty: DataType, endian: Endianness) -> Result
             crate::hex::encode(octets_at(buf, offset, octets)?)
         )));
     }
+    if ty == DataType::Record {
+        return Err(BitError::BadWidth);
+    }
     let width = ty.bits();
     let mut v = read_bits(buf, offset, width)?;
     if endian == Endianness::Little && width > 8 {
@@ -152,7 +155,7 @@ pub fn read(buf: &[u8], offset: u64, ty: DataType, endian: Endianness) -> Result
         }
         DataType::F32 => Raw::Float(f32::from_bits(v as u32) as f64),
         DataType::F64 => Raw::Float(f64::from_bits(v)),
-        DataType::Array(..) | DataType::Text(_) | DataType::Bytes(_) => {
+        DataType::Array(..) | DataType::Text(_) | DataType::Bytes(_) | DataType::Record => {
             return Err(BitError::BadWidth)
         }
     })
@@ -208,6 +211,9 @@ pub fn write(
         dst.fill(0);
         dst[..n].copy_from_slice(&raw_bytes[..n]);
         return Ok(());
+    }
+    if ty == DataType::Record {
+        return Err(BitError::BadWidth);
     }
     let width = ty.bits();
     let mut v = match (ty, raw) {

@@ -299,17 +299,36 @@ fn calibration_ref(v: Option<&Value>, path: &str) -> R<Option<CalibrationRef>> {
     }
 }
 
-fn data_type(o: &Obj<'_>) -> R<DataType> {
+/// A member's `type` — a builtin `DataType` spelling, or a `[[type]]`
+/// reference `Name` / `Name[count]`. The name is not resolved here (it may
+/// be declared later in the file or come from an `import`): an unknown or
+/// cyclic reference is a lint finding / load error downstream.
+fn member_type(o: &Obj<'_>) -> R<(DataType, Option<TypeRef>)> {
     let s = o.req_str("type")?;
-    DataType::parse(&s).map_or_else(
-        || {
-            err(
-                &o.sub("type"),
-                format!("unknown type \"{s}\" (u1..u64, i2..i64, f32, f64)"),
-            )
-        },
-        Ok,
-    )
+    if let Some(ty) = DataType::parse(&s) {
+        return Ok((ty, None));
+    }
+    let (name, count) = match s.split_once('[') {
+        Some((head, tail)) => {
+            let n = tail
+                .strip_suffix(']')
+                .and_then(parse_count)
+                .ok_or_else(|| DictError {
+                    line: None,
+                    path: o.sub("type"),
+                    message: format!("invalid record count in \"{s}\" (expected `Name[count]`)"),
+                })?;
+            (head.to_string(), n)
+        }
+        None => (s.clone(), 1),
+    };
+    if let Some(c) = name.chars().find(|c| matches!(c, '.' | '[' | ']')) {
+        return err(
+            &o.sub("type"),
+            format!("`{c}` is not allowed in a `[[type]]` reference"),
+        );
+    }
+    Ok((DataType::Record, Some(TypeRef { name, count })))
 }
 
 fn label(name: &str, i: usize) -> String {
@@ -664,6 +683,7 @@ fn field(v: &Value, path: String) -> R<Field> {
             );
         }
     }
+    let (ty, type_ref) = member_type(&o)?;
     Ok(Field {
         name: member_name(&o)?,
         offset_bits: if expr.is_some() {
@@ -671,7 +691,7 @@ fn field(v: &Value, path: String) -> R<Field> {
         } else {
             o.req_int("offset_bits", 0, u32::MAX as i64)? as u32
         },
-        ty: data_type(&o)?,
+        ty,
         endianness: o
             .str_("endianness")?
             .map(|s| endianness(&s, &o.sub("endianness")))
@@ -680,12 +700,97 @@ fn field(v: &Value, path: String) -> R<Field> {
         terminator: o.int("terminator", 0, 255)?.map(|v| v as u8),
         if_: cond(o.get("if"), &o)?,
         expr,
+        type_ref,
         calibration: calibration_ref(o.get("calibration"), &o.sub("calibration"))?,
         unit: o.str_("unit")?,
         limits: limits(o.get("limits"), o.sub("limits"))?,
         enumeration: enumeration(o.get("enum"), &o.sub("enum"))?,
         description: o.str_("description")?,
     })
+}
+
+/// A `[[type]]` name — same reserved characters as member names, and it
+/// may not spell a builtin (`u8`, `f32`, `u8[4]`, `string[8]`, `bytes[2]`)
+/// since `type = "…"` would then resolve ambiguously.
+fn type_name(o: &Obj<'_>) -> R<String> {
+    let name = o.req_str("name")?;
+    if let Some(c) = name.chars().find(|c| matches!(c, '.' | '[' | ']')) {
+        return err(
+            &o.sub("name"),
+            format!("`{c}` is not allowed in `[[type]]` names — reserved for decoded keys"),
+        );
+    }
+    if DataType::parse(&name).is_some() {
+        return err(
+            &o.sub("name"),
+            format!("`{name}` is a builtin type — a `[[type]]` may not shadow it"),
+        );
+    }
+    Ok(name)
+}
+
+fn named_type(v: &Value, i: usize) -> R<NamedType> {
+    let pre = Obj::new(v, format!("type[{i}]"), TYPE_KEYS)?;
+    let name = pre.str_("name")?.unwrap_or_default();
+    let o = Obj {
+        path: format!("type[{}]", label(&name, i)),
+        ..pre
+    };
+    let name = type_name(&o)?;
+    let mut fields = Vec::new();
+    for (j, f) in o.tables("field")?.iter().enumerate() {
+        let fname = f
+            .as_table()
+            .and_then(|t| t.get("name"))
+            .and_then(Value::as_str)
+            .map_or_else(|| format!("{j}"), ToString::to_string);
+        fields.push(field(f, format!("{}.field[{fname}]", o.path))?);
+    }
+    Ok(NamedType {
+        name,
+        fields,
+        description: o.str_("description")?,
+    })
+}
+
+/// `[[type]]` reference cycles are a load error — `type_span` recurses on
+/// them, and XTCE Aggregate types cannot express them either. Reports one
+/// cycle path (`A -> B -> A`).
+fn check_type_cycles(types: &[NamedType]) -> R<()> {
+    fn visit<'a>(
+        types: &'a [NamedType],
+        name: &'a str,
+        stack: &mut Vec<&'a str>,
+    ) -> Option<Vec<String>> {
+        if let Some(at) = stack.iter().position(|n| *n == name) {
+            let mut cyc: Vec<String> = stack[at..].iter().map(|s| s.to_string()).collect();
+            cyc.push(name.into());
+            return Some(cyc);
+        }
+        let t = types.iter().find(|t| t.name == name)?;
+        stack.push(name);
+        for f in &t.fields {
+            if f.ty == DataType::Record {
+                if let Some(r) = &f.type_ref {
+                    if let Some(cyc) = visit(types, &r.name, stack) {
+                        return Some(cyc);
+                    }
+                }
+            }
+        }
+        stack.pop();
+        None
+    }
+    for t in types {
+        let mut stack = Vec::new();
+        if let Some(cyc) = visit(types, &t.name, &mut stack) {
+            return err(
+                &format!("type[{}]", t.name),
+                format!("type reference cycle: {}", cyc.join(" -> ")),
+            );
+        }
+    }
+    Ok(())
 }
 
 fn packet(v: &Value, i: usize) -> R<Packet> {
@@ -725,10 +830,12 @@ fn packet(v: &Value, i: usize) -> R<Packet> {
 
 fn argument(v: &Value, path: String) -> R<Argument> {
     let o = Obj::new(v, path, ARG_KEYS)?;
+    let (ty, type_ref) = member_type(&o)?;
     Ok(Argument {
         name: member_name(&o)?,
         offset_bits: o.req_int("offset_bits", 0, u32::MAX as i64)? as u32,
-        ty: data_type(&o)?,
+        ty,
+        type_ref,
         endianness: o
             .str_("endianness")?
             .map(|s| endianness(&s, &o.sub("endianness")))
@@ -780,9 +887,11 @@ fn command(v: &Value, i: usize) -> R<Command> {
     })
 }
 
+const TYPE_KEYS: &[&str] = &["name", "description", "field"];
 const ROOT_KEYS: &[&str] = &[
     "mission",
     "calibration",
+    "type",
     "packet",
     "command",
     "import",
@@ -868,6 +977,10 @@ pub fn from_table(root: &Table) -> R<Dictionary> {
             description: o.str_("description")?,
         });
     }
+    let mut types = Vec::new();
+    for (i, t) in arr("type")?.iter().enumerate() {
+        types.push(named_type(t, i)?);
+    }
     let mut packets = Vec::new();
     for (i, p) in arr("packet")?.iter().enumerate() {
         packets.push(packet(p, i)?);
@@ -876,10 +989,12 @@ pub fn from_table(root: &Table) -> R<Dictionary> {
     for (i, c) in arr("command")?.iter().enumerate() {
         commands.push(command(c, i)?);
     }
+    check_type_cycles(&types)?;
     Ok(Dictionary {
         mission,
         imports,
         calibrations,
+        types,
         packets,
         commands,
         signature: signature(root.get("signature"), "signature")?,
@@ -933,10 +1048,13 @@ fn join_path(base: &str, imp: &str) -> String {
 /// and strings have no endianness to preserve.
 fn fix_member_endianness(m: &mut Dictionary, endian: Endianness) {
     let fix = |e: &mut Option<Endianness>, ty: DataType| {
-        if e.is_none() && !ty.is_text() && ty.elem_dtype().bits() > 8 {
+        if e.is_none() && ty != DataType::Record && !ty.is_text() && ty.elem_dtype().bits() > 8 {
             *e = Some(endian);
         }
     };
+    for t in m.types.iter_mut().flat_map(|t| t.fields.iter_mut()) {
+        fix(&mut t.endianness, t.ty);
+    }
     for f in m.packets.iter_mut().flat_map(|p| p.fields.iter_mut()) {
         fix(&mut f.endianness, f.ty);
     }
@@ -981,6 +1099,7 @@ fn compose_at(
         mission: d.mission.clone(),
         imports: Vec::new(),
         calibrations: Vec::new(),
+        types: Vec::new(),
         packets: Vec::new(),
         commands: Vec::new(),
         signature: None, // each file signs itself; the merged view is unsigned
@@ -1005,13 +1124,16 @@ fn compose_at(
         let sub_endian = sub.mission.endianness;
         fix_member_endianness(&mut sub, sub_endian);
         merged.calibrations.append(&mut sub.calibrations);
+        merged.types.append(&mut sub.types);
         merged.packets.append(&mut sub.packets);
         merged.commands.append(&mut sub.commands);
     }
     stack.pop();
     merged.calibrations.append(&mut d.calibrations);
+    merged.types.append(&mut d.types);
     merged.packets.append(&mut d.packets);
     merged.commands.append(&mut d.commands);
+    check_type_cycles(&merged.types)?;
     // The merged result is self-contained: its members are already inlined,
     // so it must not re-import on a future load.
     Ok(merged)
@@ -1087,6 +1209,53 @@ impl W {
             Some(CalibrationRef::Inline(c)) => self.kv("calibration", calibration_inline(c)),
         }
     }
+}
+
+/// The body of a `[[*.field]]` table — `name`, layout and annotation keys
+/// shared by packet fields and `[[type.field]]` members.
+fn member_body(w: &mut W, f: &Field) {
+    w.s("name", &f.name);
+    if let Some(e) = &f.expr {
+        w.s("expr", &e.to_string());
+    } else {
+        w.kv("offset_bits", f.offset_bits);
+    }
+    match &f.type_ref {
+        Some(t) => w.s("type", &t.to_string()),
+        None => w.s("type", &f.ty.to_string()),
+    }
+    if f.expr.is_none() {
+        if let Some(e) = f.endianness {
+            w.s("endianness", e.as_str());
+        }
+        match &f.length {
+            Some(LenSource::Member(n)) => w.s("length", n),
+            Some(LenSource::RestOfPacket) => w.s("length", "packet"),
+            None => {}
+        }
+        if let Some(t) = f.terminator {
+            w.kv("terminator", t);
+        }
+    }
+    if let Some(c) = &f.if_ {
+        w.s("if", &c.to_string());
+    }
+    w.cal(&f.calibration);
+    w.opt_s("unit", &f.unit);
+    if let Some(l) = &f.limits {
+        let mut parts = Vec::new();
+        if let Some(x) = l.warn {
+            parts.push(format!("warn = {}", pair_str(x)));
+        }
+        if let Some(x) = l.alarm {
+            parts.push(format!("alarm = {}", pair_str(x)));
+        }
+        w.kv("limits", format!("{{ {} }}", parts.join(", ")));
+    }
+    if !f.enumeration.is_empty() {
+        w.kv("enum", enum_inline(&f.enumeration));
+    }
+    w.opt_s("description", &f.description);
 }
 
 /// Serializes a dictionary to canonical `.flightzen` text. The output parses
@@ -1192,6 +1361,19 @@ pub fn to_string(d: &Dictionary) -> String {
         w.opt_s("description", &c.description);
     }
 
+    for t in &d.types {
+        w.indent = "";
+        w.out.push_str("\n[[type]]\n");
+        w.s("name", &t.name);
+        w.opt_s("description", &t.description);
+        for f in &t.fields {
+            w.indent = "";
+            w.out.push_str("\n  [[type.field]]\n");
+            w.indent = "  ";
+            member_body(&mut w, f);
+        }
+    }
+
     for p in &d.packets {
         w.indent = "";
         w.out.push_str("\n[[packet]]\n");
@@ -1221,45 +1403,7 @@ pub fn to_string(d: &Dictionary) -> String {
             w.indent = "";
             w.out.push_str("\n  [[packet.field]]\n");
             w.indent = "  ";
-            w.s("name", &f.name);
-            if let Some(e) = &f.expr {
-                w.s("expr", &e.to_string());
-            } else {
-                w.kv("offset_bits", f.offset_bits);
-            }
-            w.s("type", &f.ty.to_string());
-            if f.expr.is_none() {
-                if let Some(e) = f.endianness {
-                    w.s("endianness", e.as_str());
-                }
-                match &f.length {
-                    Some(LenSource::Member(n)) => w.s("length", n),
-                    Some(LenSource::RestOfPacket) => w.s("length", "packet"),
-                    None => {}
-                }
-                if let Some(t) = f.terminator {
-                    w.kv("terminator", t);
-                }
-            }
-            if let Some(c) = &f.if_ {
-                w.s("if", &c.to_string());
-            }
-            w.cal(&f.calibration);
-            w.opt_s("unit", &f.unit);
-            if let Some(l) = &f.limits {
-                let mut parts = Vec::new();
-                if let Some(x) = l.warn {
-                    parts.push(format!("warn = {}", pair_str(x)));
-                }
-                if let Some(x) = l.alarm {
-                    parts.push(format!("alarm = {}", pair_str(x)));
-                }
-                w.kv("limits", format!("{{ {} }}", parts.join(", ")));
-            }
-            if !f.enumeration.is_empty() {
-                w.kv("enum", enum_inline(&f.enumeration));
-            }
-            w.opt_s("description", &f.description);
+            member_body(&mut w, f);
         }
     }
 
@@ -1285,7 +1429,10 @@ pub fn to_string(d: &Dictionary) -> String {
             w.indent = "  ";
             w.s("name", &a.name);
             w.kv("offset_bits", a.offset_bits);
-            w.s("type", &a.ty.to_string());
+            match &a.type_ref {
+                Some(t) => w.s("type", &t.to_string()),
+                None => w.s("type", &a.ty.to_string()),
+            }
             if let Some(e) = a.endianness {
                 w.s("endianness", e.as_str());
             }
@@ -1901,8 +2048,16 @@ apid = 0x064
         let bad = SPEC.replace("unit = \"V\"", "unti = \"V\"");
         let e = from_str(&bad).unwrap_err();
         assert_eq!(e.path, "packet[EPS_HK].field[batt_voltage].unti");
-        let bad = SPEC.replace("\"u16\"", "\"u99\"");
-        assert!(from_str(&bad).unwrap_err().message.contains("unknown type"));
+        // A `[[type]]` reference is a name, not a builtin — `u99` parses as
+        // one and lint's FZ024 names it unknown. Malformed references are
+        // still load errors.
+        let bad = SPEC.replace("\"u16\"", "\"Vec3[x]\"");
+        assert!(from_str(&bad)
+            .unwrap_err()
+            .message
+            .contains("invalid record count"));
+        let bad = SPEC.replace("\"u16\"", "\"a.b\"");
+        assert!(from_str(&bad).is_err());
         let bad = SPEC.replace("0x064", "0x800");
         assert!(from_str(&bad).is_err());
         let bad = SPEC.replace("1.4.0", "1.4");

@@ -28,6 +28,8 @@ pub(crate) struct Item<'d> {
     pub name: &'d str,
     pub offset_bits: u32,
     pub ty: DataType,
+    /// The `[[type]]` this item is a record of (`ty == Record`).
+    pub type_ref: Option<&'d TypeRef>,
     pub endianness: Endianness,
     pub length: Option<&'d LenSource>,
     /// Terminator octet of a `string[N]`/`bytes[N]` item (exclusive with
@@ -49,6 +51,35 @@ pub(crate) struct Item<'d> {
     pub range: Option<[f64; 2]>,
     pub default: Option<f64>,
     pub description: Option<&'d str>,
+    /// Wire span in bits — `Dictionary::member_bits` (records resolve
+    /// through `type_ref`).
+    pub span_bits: u64,
+    /// Sequence-unit width `length` counts in — elements for arrays,
+    /// record span for records, octets for strings/bytes.
+    pub seq_unit_bits: u64,
+    /// Sequence-unit cap: element count for arrays/records, octets for
+    /// strings/bytes, `None` for scalars.
+    pub cap_units: Option<u32>,
+}
+
+/// Lets `Dictionary::resolve_path` treat codegen items like model fields —
+/// record `if` operands may reference earlier packet/command members.
+impl MemberLayout for Item<'_> {
+    fn m_name(&self) -> &str {
+        self.name
+    }
+    fn m_offset(&self) -> u32 {
+        self.offset_bits
+    }
+    fn m_ty(&self) -> DataType {
+        self.ty
+    }
+    fn m_type_ref(&self) -> Option<&TypeRef> {
+        self.type_ref
+    }
+    fn m_endianness(&self) -> Option<Endianness> {
+        Some(self.endianness)
+    }
 }
 
 /// One packet or command, uniformly.
@@ -70,7 +101,7 @@ impl Def<'_> {
         self.items
             .iter()
             .filter(|i| i.expr.is_none())
-            .map(|i| i.offset_bits as u64 + i.ty.bits() as u64)
+            .map(|i| i.offset_bits as u64 + i.span_bits)
             .max()
             .unwrap_or(0)
             .div_ceil(8) as u32
@@ -87,7 +118,7 @@ impl Def<'_> {
                 if i.tail && (i.length.is_some() || i.cond.is_some() || i.terminator.is_some()) {
                     i.offset_bits as u64
                 } else {
-                    i.offset_bits as u64 + i.ty.bits() as u64
+                    i.offset_bits as u64 + i.span_bits
                 }
             })
             .max()
@@ -100,6 +131,63 @@ fn cal_name(c: &Option<CalibrationRef>) -> Option<&str> {
     match c {
         Some(CalibrationRef::Named(n)) => Some(n),
         _ => None,
+    }
+}
+
+/// Sequence-unit cap for an item: element count for arrays and records,
+/// octets for strings/bytes.
+fn cap_units(ty: DataType, tref: Option<&TypeRef>) -> Option<u32> {
+    match ty {
+        DataType::Record => tref.map(|t| t.count as u32),
+        DataType::Array(_, n) => Some(n as u32),
+        DataType::Text(n) | DataType::Bytes(n) => Some(n as u32),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn item<'d>(
+    d: &'d Dictionary,
+    name: &'d str,
+    offset_bits: u32,
+    ty: DataType,
+    type_ref: Option<&'d TypeRef>,
+    endianness: Option<Endianness>,
+    length: Option<&'d LenSource>,
+    terminator: Option<u8>,
+    cond: Option<&'d Cond>,
+    expr: Option<&'d Expr>,
+    tail: bool,
+    calibration: &'d Option<CalibrationRef>,
+    unit: Option<&'d str>,
+    enumeration: &'d [EnumEntry],
+    limits: Option<Limits>,
+    range: Option<[f64; 2]>,
+    default: Option<f64>,
+    description: Option<&'d str>,
+) -> Item<'d> {
+    Item {
+        name,
+        offset_bits,
+        ty,
+        type_ref,
+        endianness: endianness.unwrap_or(d.mission.endianness),
+        length,
+        terminator,
+        cond,
+        expr,
+        tail,
+        calibration: calibration.as_ref().and_then(|c| d.resolve(c)),
+        calibration_name: cal_name(calibration),
+        unit,
+        enumeration,
+        limits,
+        range,
+        default,
+        description,
+        span_bits: d.member_bits(ty, type_ref),
+        seq_unit_bits: d.member_seq_unit_bits(ty, type_ref),
+        cap_units: cap_units(ty, type_ref),
     }
 }
 
@@ -120,24 +208,27 @@ pub(crate) fn defs(d: &Dictionary) -> Vec<Def<'_>> {
                 p.fields
                     .iter()
                     .enumerate()
-                    .map(|(i, f)| Item {
-                        name: &f.name,
-                        offset_bits: f.offset_bits,
-                        ty: f.ty,
-                        endianness: f.endianness.unwrap_or(d.mission.endianness),
-                        length: f.length.as_ref(),
-                        terminator: f.terminator,
-                        cond: f.if_.as_ref(),
-                        expr: f.expr.as_ref(),
-                        tail: Some(i) == last_wire,
-                        calibration: f.calibration.as_ref().and_then(|c| d.resolve(c)),
-                        calibration_name: cal_name(&f.calibration),
-                        unit: f.unit.as_deref(),
-                        enumeration: &f.enumeration,
-                        limits: f.limits,
-                        range: None,
-                        default: None,
-                        description: f.description.as_deref(),
+                    .map(|(i, f)| {
+                        item(
+                            d,
+                            &f.name,
+                            f.offset_bits,
+                            f.ty,
+                            f.type_ref.as_ref(),
+                            f.endianness,
+                            f.length.as_ref(),
+                            f.terminator,
+                            f.if_.as_ref(),
+                            f.expr.as_ref(),
+                            Some(i) == last_wire,
+                            &f.calibration,
+                            f.unit.as_deref(),
+                            &f.enumeration,
+                            f.limits,
+                            None,
+                            None,
+                            f.description.as_deref(),
+                        )
                     })
                     .collect()
             },
@@ -157,29 +248,153 @@ pub(crate) fn defs(d: &Dictionary) -> Vec<Def<'_>> {
                 .args
                 .iter()
                 .enumerate()
-                .map(|(i, a)| Item {
-                    name: &a.name,
-                    offset_bits: a.offset_bits,
-                    ty: a.ty,
-                    endianness: a.endianness.unwrap_or(d.mission.endianness),
-                    length: a.length.as_ref(),
-                    terminator: a.terminator,
-                    cond: a.if_.as_ref(),
-                    expr: None,
-                    tail: i + 1 == c.args.len(),
-                    calibration: a.calibration.as_ref().and_then(|c| d.resolve(c)),
-                    calibration_name: cal_name(&a.calibration),
-                    unit: a.unit.as_deref(),
-                    enumeration: &a.enumeration,
-                    limits: None,
-                    range: a.range,
-                    default: a.default,
-                    description: a.description.as_deref(),
+                .map(|(i, a)| {
+                    item(
+                        d,
+                        &a.name,
+                        a.offset_bits,
+                        a.ty,
+                        a.type_ref.as_ref(),
+                        a.endianness,
+                        a.length.as_ref(),
+                        a.terminator,
+                        a.if_.as_ref(),
+                        None,
+                        i + 1 == c.args.len(),
+                        &a.calibration,
+                        a.unit.as_deref(),
+                        &a.enumeration,
+                        None,
+                        a.range,
+                        a.default,
+                        a.description.as_deref(),
+                    )
                 })
                 .collect(),
         });
     }
     out
+}
+
+/// The member-access suffix for decoded-key `path` inside a `[[type]]` —
+/// `.x`, `.inner.y`, `.sensors[2].x` — relative to one record instance.
+/// `None` when `path` does not resolve among `fields`.
+pub(crate) fn leaf_access(d: &Dictionary, fields: &[Field], path: &str) -> Option<String> {
+    d.resolve_path(fields, path)?;
+    let mut out = String::new();
+    for seg in path.split('.') {
+        match seg.split_once('[') {
+            Some((n, tail)) => {
+                let i: u64 = tail.strip_suffix(']')?.parse().ok()?;
+                let _ = write!(out, ".{n}[{i}]");
+            }
+            None => {
+                let _ = write!(out, ".{seg}");
+            }
+        }
+    }
+    Some(out)
+}
+
+/// One engineering-value leaf of a record member, flattened for the
+/// `_eng` helpers: `access` is an attribute path with `{iK}` slots, one
+/// per array/record dimension (`v->history[{i0}].x`).
+pub(crate) struct EngLeaf<'d> {
+    /// Function-name suffix joined by `_` (`history_x`, `pos_inner_y`).
+    pub suffix: String,
+    /// Dotted decoded-key path (`history.x`, `pos.inner.y`) — array
+    /// dimensions collapse, matching the flat eng map.
+    pub dotted: String,
+    /// Access template — generators prepend their receiver (`v->`).
+    pub access: String,
+    /// How many `{iK}` slots `access` carries (the eng fn's `size_t`
+    /// parameters, `i0`…`i{n-1}`).
+    pub indices: usize,
+    pub calibration: Option<&'d Calibration>,
+    pub calibration_name: Option<&'d str>,
+    pub unit: Option<&'d str>,
+    pub enumeration: &'d [EnumEntry],
+    /// The leaf carries an `if` — its value is `None` when absent.
+    pub conditional: bool,
+}
+
+/// Flattens a record member's eng surface: every scalar leaf that can
+/// carry an engineering value. `base` is the member's access path —
+/// `{f}` for a single record, `{f}[{i0}]` for an array member — `suffix`
+/// and `dotted` its name forms, and `depth` the count of index variables
+/// already in `base`. `f` is the type member being walked (`None` at the
+/// top, where the packet member's own annotations are meaningless).
+/// `names_of` maps each `[[type]]` to its members' generated identifiers
+/// (the same sequence the type's struct/dataclass declaration used).
+/// Returns the deepest index used.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eng_leaves<'d>(
+    d: &'d Dictionary,
+    base: &str,
+    suffix: &str,
+    dotted: &str,
+    f: Option<&'d Field>,
+    ty: DataType,
+    tref: Option<&'d TypeRef>,
+    en: Endianness,
+    depth: usize,
+    names_of: &dyn Fn(&'d NamedType) -> Vec<String>,
+    out: &mut Vec<EngLeaf<'d>>,
+) -> usize {
+    if ty == DataType::Record {
+        let Some(t) = tref else { return depth };
+        let Some(nt) = d.named_type(&t.name) else {
+            return depth;
+        };
+        let names = names_of(nt);
+        let mut max = depth;
+        for (i, lf) in nt.fields.iter().enumerate() {
+            let fname = names.get(i).map_or(lf.name.as_str(), String::as_str);
+            let mut sub = format!("{base}.{fname}");
+            let mut sub_depth = depth;
+            if lf.ty == DataType::Record && lf.type_ref.as_ref().is_some_and(|t| t.count > 1) {
+                sub = format!("{sub}[{{i{depth}}}]");
+                sub_depth += 1;
+            }
+            max = max.max(eng_leaves(
+                d,
+                &sub,
+                &format!("{suffix}_{}", lf.name),
+                &format!("{dotted}.{}", lf.name),
+                Some(lf),
+                lf.ty,
+                lf.type_ref.as_ref(),
+                lf.endianness.unwrap_or(en),
+                sub_depth,
+                names_of,
+                out,
+            ));
+        }
+        return max;
+    }
+    if ty.is_text() || matches!(ty, DataType::Bytes(_)) {
+        return depth;
+    }
+    let leaf_depth = match ty {
+        DataType::Array(..) => depth + 1,
+        _ => depth,
+    };
+    let access = match ty {
+        DataType::Array(..) => format!("{base}[{{i{depth}}}]"),
+        _ => base.to_string(),
+    };
+    out.push(EngLeaf {
+        suffix: suffix.to_string(),
+        dotted: dotted.to_string(),
+        access,
+        indices: leaf_depth,
+        calibration: f.and_then(|f| f.calibration.as_ref().and_then(|c| d.resolve(c))),
+        calibration_name: f.and_then(|f| cal_name(&f.calibration)),
+        unit: f.and_then(|f| f.unit.as_deref()),
+        enumeration: f.map(|f| f.enumeration.as_slice()).unwrap_or(&[]),
+        conditional: f.is_some_and(|f| f.if_.is_some()),
+    });
+    leaf_depth
 }
 
 /// `s` as an identifier: ASCII letters, digits and `_`, not starting with a

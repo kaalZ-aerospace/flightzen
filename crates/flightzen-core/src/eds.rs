@@ -316,6 +316,7 @@ impl Layout<'_, '_> {
             // Relative to the packet start here; rebased by the caller.
             offset_bits: self.cursor as u32,
             ty,
+            type_ref: None,
             endianness: endian,
             length: None,
             terminator: None,
@@ -897,6 +898,7 @@ pub fn import(sources: &[Source<'_>], opts: EdsOptions) -> Result<Imported, EdsE
                 description: None,
             },
             calibrations: Vec::new(),
+            types: Vec::new(),
             packets,
             commands: Vec::new(),
             signature: None,

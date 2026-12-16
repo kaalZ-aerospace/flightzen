@@ -1,6 +1,6 @@
 //! C99 header generation. See the [module docs](super).
 
-use super::{comment, defs, ident, num, unit_ident, Def};
+use super::{comment, defs, eng_leaves, ident, leaf_access, num, unit_ident, Def};
 use crate::model::*;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
@@ -241,12 +241,117 @@ static inline double {p}_table(const double (*pt)[2], size_t n, double raw) {{
         o.push('\n');
     }
 
+    // Named record types — C identifiers first, then the typedefs in
+    // dependency order (a type's own record members come first).
+    let mut type_names: BTreeMap<String, String> = BTreeMap::new();
+    let mut type_taken = BTreeSet::new();
+    for t in &d.types {
+        let id = ident(&t.name, C_KEYWORDS, &mut type_taken);
+        type_names.insert(t.name.clone(), format!("{p}_{id}"));
+    }
+    let mut emitted = BTreeSet::new();
+    for t in &d.types {
+        emit_type(&mut o, &p, d, &type_names, &mut emitted, t);
+    }
+    if !emitted.is_empty() {
+        o.push('\n');
+    }
+
     let mut type_ids = BTreeSet::new();
     for def in defs(d) {
-        write_def(&mut o, &p, &up, &def, &cal_fn, &unit_ty, &mut type_ids);
+        write_def(
+            &mut o,
+            &p,
+            &up,
+            d,
+            &def,
+            &cal_fn,
+            &unit_ty,
+            &type_names,
+            &mut type_ids,
+        );
     }
     let _ = writeln!(o, "#endif /* {up}_FLIGHTZEN_H */");
     o
+}
+
+/// Emits `typedef struct { … } {p}_{Type};` for `t`, recursing into
+/// record members first so inner types are complete before use.
+fn emit_type(
+    o: &mut String,
+    _p: &str,
+    d: &Dictionary,
+    names: &BTreeMap<String, String>,
+    done: &mut BTreeSet<String>,
+    t: &NamedType,
+) {
+    if done.contains(&t.name) {
+        return;
+    }
+    // Inner record types first (the load-time cycle check guarantees this
+    // terminates).
+    for f in &t.fields {
+        if f.ty == DataType::Record {
+            if let Some(inner) = f.type_ref.as_ref().and_then(|r| d.named_type(&r.name)) {
+                emit_type(o, _p, d, names, done, inner);
+            }
+        }
+    }
+    done.insert(t.name.clone());
+    let tn = &names[&t.name];
+    if let Some(desc) = &t.description {
+        let _ = writeln!(o, "/* {} */", comment(desc));
+    }
+    let _ = writeln!(o, "typedef struct {{");
+    let mut fnames = BTreeSet::new();
+    for f in &t.fields {
+        let fname = ident(&f.name, C_KEYWORDS, &mut fnames);
+        type_field_decl(o, names, f, &fname);
+    }
+    let _ = writeln!(o, "}} {tn};\n");
+}
+
+/// One `[[type.field]]` declaration inside a record typedef.
+fn type_field_decl(o: &mut String, names: &BTreeMap<String, String>, f: &Field, fname: &str) {
+    let mut notes = Vec::new();
+    if let Some(u) = &f.unit {
+        notes.push(format!("[{}]", comment(u)));
+    }
+    let c = if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" /* {} */", notes.join(" "))
+    };
+    match f.ty {
+        DataType::Record => {
+            let tref = f.type_ref.as_ref();
+            let tn = tref
+                .and_then(|t| names.get(&t.name))
+                .cloned()
+                .unwrap_or_else(|| "uint8_t".into());
+            let n = tref.map_or(1, |t| t.count as u32);
+            if n > 1 {
+                let _ = writeln!(o, "    {tn} {fname}[{n}];{c}");
+            } else {
+                let _ = writeln!(o, "    {tn} {fname};{c}");
+            }
+        }
+        DataType::Array(_, n) => {
+            let _ = writeln!(o, "    {} {fname}[{n}];{c}", c_type(f.ty.elem_dtype()));
+        }
+        DataType::Text(octets) => {
+            let _ = writeln!(o, "    char {fname}[{}];{c}", octets as u32 + 1);
+        }
+        DataType::Bytes(octets) => {
+            let _ = writeln!(o, "    uint8_t {fname}[{octets}];{c}");
+        }
+        _ => {
+            let _ = writeln!(o, "    {} {fname};{c}", c_type(f.ty));
+        }
+    }
+    if f.if_.is_some() {
+        let _ = writeln!(o, "    uint8_t {fname}_present; /* {fname} was present */");
+    }
 }
 
 fn cal_body(o: &mut String, p: &str, f: &str, c: &Calibration) {
@@ -327,14 +432,6 @@ fn write_expr_at(p: &str, endian: Endianness, ty: DataType, off: &str, v: &str) 
     format!("    {p}_put(data, {off}, {bits}u, {v});\n")
 }
 
-/// Octet cap of a variable member (lint restricts it to `u8[N]`/`string[N]`/`bytes[N]`).
-fn var_cap(ty: DataType) -> u32 {
-    match ty {
-        DataType::Array(_, n) | DataType::Text(n) | DataType::Bytes(n) => n as u32,
-        _ => 0,
-    }
-}
-
 /// Narrowest C integer type a `<f>_len` count needs: the cap bounds it.
 fn len_ty(cap: u32) -> &'static str {
     if cap <= u8::MAX as u32 {
@@ -375,10 +472,10 @@ fn cond_expr(def: &Def<'_>, names: &[String], at: &str, c: &Cond) -> String {
 /// Emits `uint32_t <f>_n` while decoding: source value, cap, and the octets
 /// actually present are all bounds. `len` is the packet buffer length.
 fn decode_count(o: &mut String, def: &Def<'_>, names: &[String], it: &super::Item<'_>, f: &str) {
-    let cap = var_cap(it.ty);
+    let cap = it.cap_units.unwrap_or(0);
     // Room in sequence units: element width for arrays, octets for
     // strings/bytes (the `unit == 8` form stays the readable one).
-    let unit = it.ty.seq_unit_bits();
+    let unit = it.seq_unit_bits;
     let room = if unit == 8 {
         format!(
             "(len > {}u ? len - {}u : 0u)",
@@ -430,7 +527,7 @@ fn encode_count(
     it: &super::Item<'_>,
     f: &str,
 ) {
-    let cap = var_cap(it.ty);
+    let cap = it.cap_units.unwrap_or(0);
     if it.terminator.is_some() {
         // `in->{f}_len` records the payload count; the span is it plus the
         // terminator octet.
@@ -581,13 +678,16 @@ fn emit_eval(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_def(
     o: &mut String,
     p: &str,
     up: &str,
+    d: &Dictionary,
     def: &Def<'_>,
     cal_fn: &[(String, String)],
     unit_ty: &BTreeMap<String, String>,
+    type_names: &BTreeMap<String, String>,
     type_ids: &mut BTreeSet<String>,
 ) {
     let id = ident(&def.name.to_ascii_lowercase(), C_KEYWORDS, type_ids);
@@ -664,10 +764,15 @@ fn write_def(
         if let Some(u) = it.unit {
             notes.push(format!("[{}]", comment(u)));
         }
-        let has_eng = !matches!(it.ty, DataType::Text(_) | DataType::Bytes(_))
-            && (it.calibration.is_some() || (it.unit.is_some() && it.enumeration.is_empty()));
+        let has_eng = !matches!(
+            it.ty,
+            DataType::Text(_) | DataType::Bytes(_) | DataType::Record
+        ) && (it.calibration.is_some()
+            || (it.unit.is_some() && it.enumeration.is_empty()));
         if has_eng {
             notes.push(format!("raw; engineering via {t}_{f}_eng()"));
+        } else if it.ty == DataType::Record {
+            notes.push("record; engineering via leaf _eng() helpers".into());
         }
         if let Some(desc) = it.description {
             notes.push(comment(desc));
@@ -688,6 +793,21 @@ fn write_def(
             DataType::Bytes(octets) => {
                 let _ = writeln!(o, "    uint8_t {f}[{octets}];{c}");
             }
+            DataType::Record => {
+                let tn = it
+                    .type_ref
+                    .and_then(|t| type_names.get(&t.name))
+                    .cloned()
+                    .unwrap_or_else(|| "uint8_t".into());
+                // `length` makes even a count-1 reference an array — the
+                // runtime count decides how many elements decode.
+                let n = it.type_ref.map_or(1, |t| t.count as u32);
+                if n > 1 || it.length.is_some() {
+                    let _ = writeln!(o, "    {tn} {f}[{n}];{c}");
+                } else {
+                    let _ = writeln!(o, "    {tn} {f};{c}");
+                }
+            }
             _ => {
                 let _ = writeln!(o, "    {} {f};{c}", c_type(it.ty));
             }
@@ -699,7 +819,7 @@ fn write_def(
             let _ = writeln!(
                 o,
                 "    {} {n}; /* decoded octet count for {f} */",
-                len_ty(var_cap(it.ty))
+                len_ty(it.cap_units.unwrap_or(0))
             );
         }
     }
@@ -807,6 +927,22 @@ fn write_def(
                     "    memset(out->{f}, 0, sizeof out->{f});\n    for (uint32_t i = 0; i < ({limit}); i++) out->{f}[i] = data[{byte0}u + i];"
                 );
             }
+            DataType::Record => {
+                let count = it.length.as_ref().map(|_| format!("{f}_n"));
+                record_decode(
+                    &mut body,
+                    p,
+                    d,
+                    type_names,
+                    &format!("out->{f}"),
+                    &format!("{}u", it.offset_bits),
+                    it.ty,
+                    it.type_ref,
+                    it.endianness,
+                    count.as_deref(),
+                    0,
+                );
+            }
             _ => {
                 let _ = writeln!(
                     body,
@@ -823,7 +959,11 @@ fn write_def(
             } else {
                 format!("{f}_n")
             };
-            let _ = writeln!(body, "    out->{n} = ({}){span};", len_ty(var_cap(it.ty)));
+            let _ = writeln!(
+                body,
+                "    out->{n} = ({}){span};",
+                len_ty(it.cap_units.unwrap_or(0))
+            );
         }
         if let Some(c) = &it.cond {
             let _ = writeln!(
@@ -839,6 +979,9 @@ fn write_def(
             match it.ty {
                 DataType::Array(..) | DataType::Text(_) | DataType::Bytes(_) => {
                     let _ = writeln!(o, "        memset(out->{f}, 0, sizeof out->{f});");
+                }
+                DataType::Record => {
+                    let _ = writeln!(o, "        memset(&out->{f}, 0, sizeof out->{f});");
                 }
                 _ => {
                     let _ = writeln!(o, "        out->{f} = 0;");
@@ -865,7 +1008,7 @@ fn write_def(
         .items
         .iter()
         .filter(|it| it.expr.is_none())
-        .map(|it| it.offset_bits as u64 + it.ty.bits() as u64)
+        .map(|it| it.offset_bits as u64 + it.span_bits)
         .max()
         .unwrap_or(0);
     let tail_need = def
@@ -873,12 +1016,12 @@ fn write_def(
         .iter()
         .zip(&names)
         .find(|(it, _)| {
-            it.offset_bits as u64 + it.ty.bits() as u64 == max_end
+            it.offset_bits as u64 + it.span_bits == max_end
                 && (it.length.is_some() || it.cond.is_some() || it.terminator.is_some())
         })
         .map(|(it, f)| {
             let absent = format!("{}u", it.offset_bits.div_ceil(8));
-            let unit = it.ty.seq_unit_bits();
+            let unit = it.seq_unit_bits;
             let present = if it.length.is_some() || it.terminator.is_some() {
                 if unit == 8 {
                     format!("{}u + {f}_n", it.offset_bits / 8)
@@ -886,7 +1029,7 @@ fn write_def(
                     format!("({}u + {f}_n * {unit}u + 7u) / 8u", it.offset_bits)
                 }
             } else {
-                format!("{absent} + {}u", it.ty.bits().div_ceil(8))
+                format!("{absent} + {}u", it.span_bits.div_ceil(8))
             };
             if it.cond.is_some() {
                 format!("in->{f}_present ? ({present}) : {absent}")
@@ -975,6 +1118,23 @@ fn write_def(
                     );
                 }
             }
+            DataType::Record => {
+                // `{f}_n` is the element count encode_count emitted.
+                let cnt = it.length.as_ref().map(|_| format!("{f}_n"));
+                record_encode(
+                    &mut body,
+                    p,
+                    d,
+                    type_names,
+                    &format!("in->{f}"),
+                    &format!("{}u", it.offset_bits),
+                    it.ty,
+                    it.type_ref,
+                    it.endianness,
+                    cnt.as_deref(),
+                    0,
+                );
+            }
             _ => body.push_str(&write_expr(
                 p,
                 it.endianness,
@@ -1000,7 +1160,7 @@ fn write_def(
         o.push_str("    memset(c, 0, sizeof *c);\n");
         for (it, f) in def.items.iter().zip(&names) {
             match (it.default, it.calibration) {
-                (Some(v), None) if it.ty.count().is_none() && !it.ty.is_text() => {
+                (Some(v), None) if it.cap_units.is_none() && !it.ty.is_text() => {
                     let _ = writeln!(o, "    c->{f} = ({}){};", c_type(it.ty), num(v));
                 }
                 (Some(_), Some(_)) => {
@@ -1013,6 +1173,10 @@ fn write_def(
     }
 
     for (it, f) in def.items.iter().zip(&names) {
+        if it.ty == DataType::Record {
+            emit_record_eng(o, p, &t, d, it, f, cal_fn, unit_ty);
+            continue;
+        }
         if it.ty.is_text() {
             continue;
         }
@@ -1085,6 +1249,427 @@ fn write_def(
                         );
                     }
                 }
+            }
+        }
+    }
+}
+
+/// C identifiers for a `[[type]]`'s members, in declaration order — the
+/// same sequence `type_field_decl` used, so decode/encode agree.
+fn type_member_names(nt: &NamedType) -> Vec<String> {
+    let mut taken = BTreeSet::new();
+    nt.fields
+        .iter()
+        .map(|f| ident(&f.name, C_KEYWORDS, &mut taken))
+        .collect()
+}
+
+/// C expression for a `[[type]]` leaf's `if` condition: operands are
+/// sibling leaves of the same record instance (`{access}{suffix}`).
+fn leaf_cond(d: &Dictionary, fields: &[Field], access: &str, c: &Cond) -> String {
+    let place = d.resolve_path(fields, &c.member);
+    let suffix = leaf_access(d, fields, &c.member).unwrap_or_default();
+    let v = c.value;
+    if place.is_some_and(|p| p.ty == DataType::Uint(64)) {
+        if v < 0 {
+            return if c.test(0) { "1u".into() } else { "0u".into() };
+        }
+        return format!(
+            "((uint64_t){access}{suffix} {} (uint64_t){v})",
+            c.op.as_str()
+        );
+    }
+    format!("((int64_t){access}{suffix} {} (int64_t){v})", c.op.as_str())
+}
+
+/// Emits decode reads for a record member: one instance at `access`
+/// (a C lvalue like `out->position` or `out->history[r0]`) starting at
+/// wire bit `bit` (a C expression), looping `count` times for array
+/// members — the fixed `Vec3[K]` count or the runtime `{f}_n` of a
+/// `length` member. `depth` keeps nested loop variables distinct.
+#[allow(clippy::too_many_arguments)]
+fn record_decode(
+    o: &mut String,
+    p: &str,
+    d: &Dictionary,
+    tnames: &BTreeMap<String, String>,
+    access: &str,
+    bit: &str,
+    ty: DataType,
+    tref: Option<&TypeRef>,
+    en: Endianness,
+    count: Option<&str>,
+    depth: usize,
+) {
+    let Some(tref) = tref else { return };
+    let Some(nt) = d.named_type(&tref.name) else {
+        return;
+    };
+    let span = d.type_span(&tref.name).unwrap_or(0);
+    if tref.count <= 1 && count.is_none() {
+        record_fields_decode(o, p, d, tnames, access, bit, nt, en, depth);
+        return;
+    }
+    let n = count.map_or_else(|| tref.count.to_string(), ToString::to_string);
+    let _ = writeln!(
+        o,
+        "    for (uint32_t r{depth} = 0; r{depth} < {n}; r{depth}++) {{"
+    );
+    record_fields_decode(
+        o,
+        p,
+        d,
+        tnames,
+        &format!("{access}[r{depth}]"),
+        &format!("({bit}) + (uint64_t)r{depth} * {span}u"),
+        nt,
+        en,
+        depth + 1,
+    );
+    o.push_str("    }\n");
+    let _ = ty;
+}
+
+/// The per-leaf decode body for one record instance — no loop of its
+/// own; array members recurse through `record_decode`.
+#[allow(clippy::too_many_arguments)]
+fn record_fields_decode(
+    o: &mut String,
+    p: &str,
+    d: &Dictionary,
+    tnames: &BTreeMap<String, String>,
+    access: &str,
+    bit: &str,
+    nt: &NamedType,
+    en: Endianness,
+    depth: usize,
+) {
+    let names = type_member_names(nt);
+    for (f, fname) in nt.fields.iter().zip(&names) {
+        let fen = f.endianness.unwrap_or(en);
+        let fbit = format!("({bit}) + {}u", f.offset_bits);
+        let faccess = format!("{access}.{fname}");
+        let mut body = String::new();
+        leaf_decode(&mut body, p, d, tnames, &faccess, &fbit, f, fen, depth);
+        if let Some(c) = &f.if_ {
+            let cond = leaf_cond(d, &nt.fields, access, c);
+            let _ = writeln!(
+                o,
+                "    {access}.{fname}_present = {cond};\n    if ({access}.{fname}_present) {{"
+            );
+            // `_present` lives beside the leaf inside the record struct —
+            // the access is `{access}.{fname}_present`, not `{faccess}`.
+            for line in body.lines() {
+                let _ = writeln!(o, "    {line}");
+            }
+            let _ = writeln!(o, "    }} else {{");
+            match f.ty {
+                DataType::Array(..) | DataType::Text(_) | DataType::Bytes(_) => {
+                    let _ = writeln!(o, "        memset({faccess}, 0, sizeof {faccess});");
+                }
+                DataType::Record => {
+                    let _ = writeln!(o, "        memset(&{faccess}, 0, sizeof {faccess});");
+                }
+                _ => {
+                    let _ = writeln!(o, "        {faccess} = 0;");
+                }
+            }
+            let _ = writeln!(o, "    }}");
+        } else {
+            o.push_str(&body);
+        }
+    }
+}
+
+/// Decode reads for one non-conditional leaf at `{access}` / bit `bit`.
+#[allow(clippy::too_many_arguments)]
+fn leaf_decode(
+    o: &mut String,
+    p: &str,
+    d: &Dictionary,
+    tnames: &BTreeMap<String, String>,
+    access: &str,
+    bit: &str,
+    f: &Field,
+    en: Endianness,
+    depth: usize,
+) {
+    match f.ty {
+        DataType::Record => record_decode(
+            o,
+            p,
+            d,
+            tnames,
+            access,
+            bit,
+            f.ty,
+            f.type_ref.as_ref(),
+            en,
+            None,
+            depth,
+        ),
+        DataType::Array(elem, n) => {
+            let ebits = elem.dtype().bits() as u64;
+            for i in 0..n {
+                let _ = writeln!(
+                    o,
+                    "    {access}[{i}] = {};",
+                    read_expr_at(
+                        p,
+                        en,
+                        elem.dtype(),
+                        &format!("({bit}) + {}u", i as u64 * ebits)
+                    )
+                );
+            }
+        }
+        DataType::Text(octets) => {
+            let _ = writeln!(
+                o,
+                "    memset({access}, 0, {});\n    for (uint32_t i = 0; i < {octets}u && data[(({bit}) >> 3u) + i]; i++) {access}[i] = (char)data[(({bit}) >> 3u) + i];",
+                octets as u32 + 1
+            );
+        }
+        DataType::Bytes(octets) => {
+            let _ = writeln!(
+                o,
+                "    memset({access}, 0, sizeof {access});\n    for (uint32_t i = 0; i < {octets}u; i++) {access}[i] = data[(({bit}) >> 3u) + i];"
+            );
+        }
+        _ => {
+            let _ = writeln!(o, "    {access} = {};", read_expr_at(p, en, f.ty, bit));
+        }
+    }
+}
+
+/// Encode mirror of [`record_decode`]: writes each leaf from
+/// `{access}` (a `const` lvalue path like `in->position`) at wire bit
+/// `bit`.
+#[allow(clippy::too_many_arguments)]
+fn record_encode(
+    o: &mut String,
+    p: &str,
+    d: &Dictionary,
+    tnames: &BTreeMap<String, String>,
+    access: &str,
+    bit: &str,
+    ty: DataType,
+    tref: Option<&TypeRef>,
+    en: Endianness,
+    count: Option<&str>,
+    depth: usize,
+) {
+    let Some(tref) = tref else { return };
+    let Some(nt) = d.named_type(&tref.name) else {
+        return;
+    };
+    let span = d.type_span(&tref.name).unwrap_or(0);
+    if tref.count <= 1 && count.is_none() {
+        record_fields_encode(o, p, d, tnames, access, bit, nt, en, depth);
+        return;
+    }
+    let n = count.map_or_else(|| tref.count.to_string(), ToString::to_string);
+    let _ = writeln!(
+        o,
+        "    for (uint32_t r{depth} = 0; r{depth} < {n}; r{depth}++) {{"
+    );
+    record_fields_encode(
+        o,
+        p,
+        d,
+        tnames,
+        &format!("{access}[r{depth}]"),
+        &format!("({bit}) + (uint64_t)r{depth} * {span}u"),
+        nt,
+        en,
+        depth + 1,
+    );
+    o.push_str("    }\n");
+    let _ = ty;
+}
+
+/// The per-leaf encode body for one record instance.
+#[allow(clippy::too_many_arguments)]
+fn record_fields_encode(
+    o: &mut String,
+    p: &str,
+    d: &Dictionary,
+    tnames: &BTreeMap<String, String>,
+    access: &str,
+    bit: &str,
+    nt: &NamedType,
+    en: Endianness,
+    depth: usize,
+) {
+    let names = type_member_names(nt);
+    for (f, fname) in nt.fields.iter().zip(&names) {
+        let fen = f.endianness.unwrap_or(en);
+        let fbit = format!("({bit}) + {}u", f.offset_bits);
+        let faccess = format!("{access}.{fname}");
+        let mut body = String::new();
+        leaf_encode(&mut body, p, d, tnames, &faccess, &fbit, f, fen, depth);
+        if f.if_.is_some() {
+            // Encode gates on the `_present` flag decode set — absent
+            // leaves leave their wire bits zeroed.
+            let _ = writeln!(o, "    if ({access}.{fname}_present) {{");
+            for line in body.lines() {
+                let _ = writeln!(o, "    {line}");
+            }
+            let _ = writeln!(o, "    }}");
+        } else {
+            o.push_str(&body);
+        }
+    }
+}
+
+/// Encode writes for one leaf at `{access}` / bit `bit`.
+#[allow(clippy::too_many_arguments)]
+fn leaf_encode(
+    o: &mut String,
+    p: &str,
+    d: &Dictionary,
+    tnames: &BTreeMap<String, String>,
+    access: &str,
+    bit: &str,
+    f: &Field,
+    en: Endianness,
+    depth: usize,
+) {
+    match f.ty {
+        DataType::Record => record_encode(
+            o,
+            p,
+            d,
+            tnames,
+            access,
+            bit,
+            f.ty,
+            f.type_ref.as_ref(),
+            en,
+            None,
+            depth,
+        ),
+        DataType::Array(elem, n) => {
+            let ebits = elem.dtype().bits() as u64;
+            for i in 0..n {
+                o.push_str(&write_expr_at(
+                    p,
+                    en,
+                    elem.dtype(),
+                    &format!("({bit}) + {}u", i as u64 * ebits),
+                    &format!("{access}[{i}]"),
+                ));
+            }
+        }
+        DataType::Text(octets) => {
+            let _ = writeln!(
+                o,
+                "    for (uint32_t i = 0; i < {octets}u && {access}[i]; i++) data[(({bit}) >> 3u) + i] = (uint8_t){access}[i];"
+            );
+        }
+        DataType::Bytes(octets) => {
+            let _ = writeln!(
+                o,
+                "    for (uint32_t i = 0; i < {octets}u; i++) data[(({bit}) >> 3u) + i] = {access}[i];"
+            );
+        }
+        _ => {
+            o.push_str(&write_expr_at(p, en, f.ty, bit, access));
+        }
+    }
+}
+
+/// `_eng` helpers for a record member's leaves — one function per leaf
+/// that qualifies (a calibration, or a declared unit on an unenumerated
+/// leaf), named `{t}_{f}_{leaf}_eng` with one `size_t` per array
+/// dimension on the leaf's access path.
+#[allow(clippy::too_many_arguments)]
+fn emit_record_eng(
+    o: &mut String,
+    p: &str,
+    t: &str,
+    d: &Dictionary,
+    it: &super::Item<'_>,
+    f: &str,
+    cal_fn: &[(String, String)],
+    unit_ty: &BTreeMap<String, String>,
+) {
+    let mut leaves = Vec::new();
+    // An array member's own element index is `i0` in the access path.
+    let is_array = it.length.is_some() || it.type_ref.is_some_and(|t| t.count > 1);
+    let base = if is_array {
+        format!("{f}[{{i0}}]")
+    } else {
+        f.to_string()
+    };
+    let depth = usize::from(is_array);
+    eng_leaves(
+        d,
+        &base,
+        f,
+        f,
+        None,
+        it.ty,
+        it.type_ref,
+        it.endianness,
+        depth,
+        &|nt| type_member_names(nt),
+        &mut leaves,
+    );
+    let mut fnames = BTreeSet::new();
+    for leaf in leaves {
+        let qualifies =
+            leaf.calibration.is_some() || (leaf.unit.is_some() && leaf.enumeration.is_empty());
+        if !qualifies {
+            continue;
+        }
+        let ut = leaf.unit.and_then(|u| {
+            if leaf.calibration.is_some() || leaf.enumeration.is_empty() {
+                unit_ty.get(u)
+            } else {
+                None
+            }
+        });
+        let eng_ty = ut.map_or_else(|| "double".to_string(), |u| format!("{p}_{u}"));
+        let wrap = |expr: String| match ut {
+            Some(_) => format!("({eng_ty}){{ .v = {expr} }}"),
+            None => expr,
+        };
+        let sfx = ident(&leaf.suffix, C_KEYWORDS, &mut fnames);
+        let mut acc = leaf.access;
+        for k in 0..leaf.indices {
+            acc = acc.replace(&format!("{{i{k}}}"), &format!("i{k}"));
+        }
+        let params = (0..leaf.indices)
+            .map(|k| format!(", size_t i{k}"))
+            .collect::<String>();
+        let access = format!("v->{acc}");
+        match leaf.calibration {
+            Some(cal) => {
+                let named = leaf
+                    .calibration_name
+                    .and_then(|n| cal_fn.iter().find(|(k, _)| k == n))
+                    .map(|(_, f)| f.clone());
+                let func = match named {
+                    Some(f) => f,
+                    None => {
+                        let f2 = format!("{t}_{sfx}_cal");
+                        cal_body(o, p, &f2, cal);
+                        f2
+                    }
+                };
+                let _ = writeln!(
+                    o,
+                    "static inline {eng_ty} {t}_{sfx}_eng(const {t}_t *v{params}) {{ return {}; }}\n",
+                    wrap(format!("{func}((double){access})"))
+                );
+            }
+            None => {
+                let _ = writeln!(
+                    o,
+                    "static inline {eng_ty} {t}_{sfx}_eng(const {t}_t *v{params}) {{ return {}; }}\n",
+                    wrap(format!("(double){access}"))
+                );
             }
         }
     }
