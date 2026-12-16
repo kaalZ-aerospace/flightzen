@@ -117,6 +117,25 @@ fn var_cap(ty: DataType, tref: Option<&TypeRef>) -> Option<u16> {
     }
 }
 
+fn gcd(a: u64, b: u64) -> u64 {
+    let (mut a, mut b) = (a, b);
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
+/// Step between `RestOfPacket` counts the decoder recovers unchanged.
+/// The member starts on an octet boundary (FZ018) and runs to the packet
+/// tail, so decode sees `count * unit_bits` bits of room: the count only
+/// round-trips when that span fills whole octets — `count` must be a
+/// multiple of `8 / gcd(unit, 8)` (1 for octet-divisible units).
+fn rest_step(unit_bits: u64) -> u64 {
+    8 / gcd(unit_bits.max(1), 8)
+}
+
 /// A raw value of `ty` that satisfies `cond` — the range edge nearest the
 /// comparison point — or `None` when the domain can't satisfy it (lint
 /// already warns; the member just stays absent in traffic).
@@ -250,6 +269,14 @@ pub struct Sim<'d> {
 }
 
 impl<'d> Sim<'d> {
+    /// A `RestOfPacket` count decode recovers unchanged — snapped to
+    /// `rest_step` so the member's span fills whole octets.
+    fn rest_count(&mut self, cap: u16, unit_bits: u64) -> u16 {
+        let step = rest_step(unit_bits);
+        let units = cap as u64 / step;
+        (self.rng.below(units + 1) * step) as u16
+    }
+
     /// A generator with a fixed seed — deterministic output.
     pub fn new(dict: &'d Dictionary) -> Self {
         Self::with_seed(dict, 0)
@@ -314,7 +341,10 @@ impl<'d> Sim<'d> {
                         n
                     }
                 }
-                LenSource::RestOfPacket => self.rng.below(cap as u64 + 1),
+                LenSource::RestOfPacket => {
+                    let u = self.dict.member_seq_unit_bits(f.ty, f.type_ref.as_ref());
+                    u64::from(self.rest_count(cap, u))
+                }
             } as u16;
             counts.insert(f.name.clone(), count);
         }
@@ -337,7 +367,7 @@ impl<'d> Sim<'d> {
         }
         // The last *wire* member (derived members carry no span).
         let last_wire = p.fields.iter().rposition(|f| f.expr.is_none());
-        let user_len = p.length_bytes.unwrap_or_else(|| {
+        let span_of = |counts: &BTreeMap<String, u16>| {
             span(p.fields.iter().enumerate().filter_map(|(i, f)| {
                 (f.expr.is_none()).then_some((
                     f.offset_bits,
@@ -350,7 +380,26 @@ impl<'d> Sim<'d> {
                     ),
                 ))
             }))
-        });
+        };
+        let mut user_len = p.length_bytes.unwrap_or_else(|| span_of(&counts));
+        // A packet whose every member drew zero span still needs one data
+        // octet on the wire (`primary` pads it) — and a `RestOfPacket`
+        // tail would read that pad as member bits. Give the tail the
+        // smallest count decode recovers instead.
+        if user_len == 0 {
+            if let Some(f) = p
+                .fields
+                .iter()
+                .find(|f| matches!(f.length, Some(LenSource::RestOfPacket)))
+            {
+                let u = self.dict.member_seq_unit_bits(f.ty, f.type_ref.as_ref());
+                let step = rest_step(u);
+                if var_cap(f.ty, f.type_ref.as_ref()).is_some_and(|cap| step <= u64::from(cap)) {
+                    counts.insert(f.name.clone(), step as u16);
+                    user_len = span_of(&counts);
+                }
+            }
+        }
         let mut user = vec![0u8; user_len as usize];
         // Scalar member values already written — condition sources and
         // derived-member operands (a derived member's evaluated raw is
@@ -487,7 +536,10 @@ impl<'d> Sim<'d> {
                         n
                     }
                 }
-                LenSource::RestOfPacket => self.rng.below(cap as u64 + 1),
+                LenSource::RestOfPacket => {
+                    let u = self.dict.member_seq_unit_bits(a.ty, a.type_ref.as_ref());
+                    u64::from(self.rest_count(cap, u))
+                }
             } as u16;
             counts.insert(a.name.clone(), count);
         }
@@ -508,8 +560,7 @@ impl<'d> Sim<'d> {
                 }
             }
         }
-        let mut user = vec![
-            0u8;
+        let span_of = |counts: &BTreeMap<String, u16>| {
             span(c.args.iter().enumerate().map(|(i, a)| {
                 (
                     a.offset_bits,
@@ -521,8 +572,26 @@ impl<'d> Sim<'d> {
                         counts.get(&a.name).copied(),
                     ),
                 )
-            })) as usize
-        ];
+            }))
+        };
+        let mut user_len = span_of(&counts);
+        // Same empty-packet guard as `packet`: a lone `RestOfPacket` tail
+        // that drew zero would read `primary`'s pad octet as member bits.
+        if user_len == 0 {
+            if let Some(a) = c
+                .args
+                .iter()
+                .find(|a| matches!(a.length, Some(LenSource::RestOfPacket)))
+            {
+                let u = self.dict.member_seq_unit_bits(a.ty, a.type_ref.as_ref());
+                let step = rest_step(u);
+                if var_cap(a.ty, a.type_ref.as_ref()).is_some_and(|cap| step <= u64::from(cap)) {
+                    counts.insert(a.name.clone(), step as u16);
+                    user_len = span_of(&counts);
+                }
+            }
+        }
+        let mut user = vec![0u8; user_len as usize];
         let mut drawn: BTreeMap<String, i128> = BTreeMap::new();
         let end =
             |a: &Argument| a.offset_bits as u64 + self.dict.member_bits(a.ty, a.type_ref.as_ref());
@@ -1156,6 +1225,69 @@ subservice = 1
                 panic!("anomaly event: {e:?}")
             };
             assert!(p.anomalies.is_empty(), "{:?}", p.anomalies);
+        }
+    }
+
+    /// `length = "packet"` tails: decode recovers the count from the bits
+    /// that remain, so sim may only emit counts whose span fills whole
+    /// octets — including the all-zero draw, where `primary`'s mandatory
+    /// pad octet would otherwise read back as member bits.
+    #[test]
+    fn rest_of_packet_counts_decode_cleanly() {
+        let d = dict::from_str(
+            r#"
+[mission]
+name = "REST"
+version = "1.0.0"
+endianness = "big"
+
+[[packet]]
+name = "HK"
+apid = 0x10
+secondary_header = "none"
+  [[packet.field]]
+  name = "wide"
+  offset_bits = 0
+  type = "u16[8]"
+  length = "packet"
+
+[[packet]]
+name = "BITS"
+apid = 0x11
+secondary_header = "none"
+  [[packet.field]]
+  name = "flags"
+  offset_bits = 0
+  type = "u1[16]"
+  length = "packet"
+
+[[command]]
+name = "DUMP"
+apid = 0x20
+secondary_header = "none"
+  [[command.arg]]
+  name = "blob"
+  offset_bits = 0
+  type = "u32[4]"
+  length = "packet"
+"#,
+        )
+        .unwrap();
+        for seed in 0..50u64 {
+            let mut sim = Sim::with_seed(&d, seed);
+            let mut stream = Vec::new();
+            stream.extend(sim.packet(&d.packets[0]).unwrap());
+            stream.extend(sim.packet(&d.packets[1]).unwrap());
+            stream.extend(sim.command(&d.commands[0]).unwrap());
+            let mut dec = Decoder::new(&d);
+            let events = dec.decode_packets(&stream);
+            assert_eq!(events.len(), 3, "seed {seed}");
+            for e in &events {
+                let crate::decode::Event::Packet(p) = e else {
+                    panic!("anomaly event: {e:?}")
+                };
+                assert!(p.anomalies.is_empty(), "seed {seed}: {:?}", p.anomalies);
+            }
         }
     }
 
