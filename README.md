@@ -24,6 +24,7 @@ FlightZen treats your telemetry and telecommand definitions like source code. Ke
 
 | Command | What it does | Status |
 | :--- | :--- | :--- |
+| `flightzen init` | Scaffold a starter dictionary — `[mission]` block plus `--packet`/`--command` stubs — lint-clean out of the box | ✅ |
 | `flightzen lint` | Overlapping bit fields, APID collisions, impossible lengths, endianness mistakes, missing units, non-monotonic calibrations, out-of-range limits | ✅ |
 | `flightzen decode` | Space packets or TM/AOS frames to JSONL/CSV; flags `CRC_FAIL`, `SEQ_GAP`, `LEN_MISMATCH` | ✅ |
 | `flightzen import` | Spreadsheet ICD (CSV / XLSX), XTCE 1.2/1.3 or cFS EDS (`.xml`), an F Prime JSON dictionary (`.json`), or C header structs (`.h`) to `.flightzen`; anything the source can say that the model cannot is reported, never guessed | ✅ |

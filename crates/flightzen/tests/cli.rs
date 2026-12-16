@@ -631,6 +631,63 @@ fn fmt_check() {
 }
 
 #[test]
+fn init_scaffolds_a_lint_clean_dictionary() {
+    let dir = std::env::temp_dir().join(format!("fz-init-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("sat.flightzen");
+    let f = file.to_str().unwrap();
+
+    // Refuses to overwrite without --force.
+    assert_eq!(
+        fz(&[
+            "init",
+            f,
+            "--packet",
+            "HK=0x100",
+            "--command",
+            "RESET=0x300"
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(fz(&["init", f]).status.code(), Some(2));
+
+    // The scaffold lints clean out of the box.
+    assert_eq!(fz(&["lint", f]).status.code(), Some(0));
+
+    // --force rewrites; names and options land in the file.
+    assert_eq!(
+        fz(&[
+            "init",
+            f,
+            "--force",
+            "--name",
+            "KaalSat-1",
+            "--endianness",
+            "little",
+            "--spacecraft-id",
+            "0x2A",
+            "--packet",
+            "TLM=0x101",
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("name = \"KaalSat-1\""), "{text}");
+    assert!(text.contains("endianness = \"little\""), "{text}");
+    assert!(text.contains("spacecraft_id = 0x002A"), "{text}");
+    assert!(text.contains("name = \"TLM\""), "{text}");
+    assert!(text.contains("apid = 257"), "{text}");
+    assert!(!text.contains("name = \"HK\""), "{text}");
+    assert_eq!(fz(&["lint", f]).status.code(), Some(0));
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn usage_errors() {
     assert_eq!(fz(&["frobnicate"]).status.code(), Some(2));
     assert_eq!(fz(&["decode"]).status.code(), Some(2));

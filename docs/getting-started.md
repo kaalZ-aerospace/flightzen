@@ -76,6 +76,15 @@ units, non-monotonic calibrations, out-of-range limits.
 
 ## 4. Write your first dictionary
 
+Starting from nothing? `flightzen init` writes a lint-clean starter —
+a `[mission]` block plus optional packet/command stubs:
+
+```console
+$ flightzen init my-sat.flightzen --name MY-SAT --packet EPS_HK=0x064
+wrote my-sat.flightzen: MY-SAT v0.1.0 — 1 packet(s), 0 command(s)
+next: flightzen lint my-sat.flightzen
+```
+
 A `.flightzen` file is strict TOML. Minimal working example — save as
 `my-sat.flightzen`:
 

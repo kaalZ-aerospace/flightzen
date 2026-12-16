@@ -1,6 +1,6 @@
 # The `.flightzen` dictionary format (model v0)
 
-A `.flightzen` file is TOML. It describes one mission: its onboard conventions, telemetry packets, telecommands and shared calibrations. FlightZen's loader is strict: unknown keys and wrong types are errors, so typos never pass silently. Semantic problems are reported by `flightzen lint`.
+A `.flightzen` file is TOML. It describes one mission: its onboard conventions, telemetry packets, telecommands and shared calibrations. FlightZen's loader is strict: unknown keys and wrong types are errors, so typos never pass silently. Semantic problems are reported by `flightzen lint`. Starting from nothing? `flightzen init` writes a lint-clean starter — a `[mission]` block plus optional `--packet`/`--command` stubs — to fill in.
 
 Model v0 is frozen: keys are only ever added. Supported TOML: tables, arrays of tables, dotted keys, strings, integers (decimal, `0x`, `0o`, `0b`, `_`), floats, booleans, arrays, inline tables. Date-time values are not used (epochs are strings).
 
