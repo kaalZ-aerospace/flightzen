@@ -1010,9 +1010,9 @@ pub fn from_table(root: &Table) -> R<Dictionary> {
 /// One component already merged via `import`, for cycle and duplicate checks.
 fn norm_path(p: &str) -> String {
     // Textual only — `.`/`..` segments collapse, `\` is a separator, and a
-    // `C:` drive prefix counts as absolute. Not a filesystem canonicalization.
-    let abs = p.starts_with('/')
-        || (p.len() >= 2 && p.as_bytes()[1] == b':' && p[2..].starts_with(['/', '\\']));
+    // `C:` drive prefix or `\\` UNC counts as absolute. Not a filesystem
+    // canonicalization.
+    let unix_abs = p.starts_with('/');
     let mut parts: Vec<&str> = Vec::new();
     for seg in p.split(['/', '\\']) {
         match seg {
@@ -1023,7 +1023,16 @@ fn norm_path(p: &str) -> String {
             s => parts.push(s),
         }
     }
-    format!("{}{}", if abs { "/" } else { "" }, parts.join("/"))
+    // Re-emit the root only for a leading `/`; `C:/…` and `//host/…` are
+    // already absolute on Windows and must not gain a stray root.
+    let prefix = if unix_abs {
+        "/"
+    } else if p.starts_with("\\\\") {
+        "//"
+    } else {
+        ""
+    };
+    format!("{prefix}{}", parts.join("/"))
 }
 
 /// Parent directory of a normalized path (`""` when it has none).
@@ -1037,7 +1046,8 @@ fn dir_of(p: &str) -> String {
 /// `base` joined with an import path (absolute imports win).
 fn join_path(base: &str, imp: &str) -> String {
     let is_abs = imp.starts_with('/')
-        || (imp.len() >= 2 && imp.as_bytes()[1] == b':' && imp[2..].starts_with(['/', '\\']));
+        || imp.starts_with("\\\\")
+        || (imp.len() >= 3 && imp.as_bytes()[1] == b':' && imp[2..].starts_with(['/', '\\']));
     if is_abs || base.is_empty() {
         norm_path(imp)
     } else {
@@ -2211,6 +2221,48 @@ apid = 0x060
         let e = compose(SAT, "sat.flightzen", &mut fs(&[])).unwrap_err();
         assert!(e.path.contains("import"), "{e}");
         assert!(e.message.contains("not found"), "{e}");
+    }
+
+    #[test]
+    fn compose_resolves_windows_paths() {
+        // `C:\dir\sat.flightzen` must not gain a stray `/` root when its
+        // `import` list resolves — the resolved path goes to the reader
+        // verbatim.
+        let files = [
+            ("C:/proj/shared/cals.flightzen", CALS),
+            ("C:/proj/bus.flightzen", BUS),
+            ("C:/proj/sat.flightzen", SAT),
+        ];
+        let mut seen = Vec::new();
+        let d = compose(SAT, "C:\\proj\\sat.flightzen", &mut |p| {
+            seen.push(p.to_string());
+            files
+                .iter()
+                .find(|(k, _)| *k == p)
+                .map(|(_, v)| v.to_string())
+                .ok_or_else(|| format!("{p}: not found"))
+        })
+        .unwrap();
+        assert_eq!(d.packets.len(), 2);
+        assert!(
+            seen.iter().any(|p| p == "C:/proj/bus.flightzen"),
+            "{seen:?}"
+        );
+
+        // A `\\host\share` UNC import path stays absolute.
+        let unc = "import = ['\\\\host\\share\\bus.flightzen']\n[mission]\nname = \"U\"\nversion = \"1.0.0\"\nendianness = \"big\"\n";
+        let mut seen = Vec::new();
+        let d = compose(unc, "D:\\proj\\u.flightzen", &mut |p| {
+            seen.push(p.to_string());
+            if p == "//host/share/bus.flightzen" {
+                Ok(BUS.to_string())
+            } else {
+                Err(format!("{p}: not found"))
+            }
+        })
+        .unwrap();
+        assert_eq!(d.packets.len(), 1);
+        assert_eq!(seen, ["//host/share/bus.flightzen"]);
     }
 
     #[test]
