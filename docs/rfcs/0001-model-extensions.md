@@ -1,6 +1,7 @@
 # RFC 0001 — Model extensions: variable arrays, named types, byte blocks
 
-**Status:** Draft — awaiting approval before implementation
+**Status:** Approved with changes (PR #14 review) — implementation in the
+PR order below
 **Target:** v0.4.0 · all changes additive to model v0 (see the stability
 commitment in `docs/dictionary-format.md`)
 
@@ -56,8 +57,10 @@ type — `u16[8]`, `i32[4]`, `f32[16]`, `u1[64]` — not just `u8[N]`.
   octet count coincide — existing dictionaries are unaffected).
 - `length = "packet"` still means "rest of application data"; for a
   non-octet element type the element count is
-  `floor(remaining_bits / element_bits)` and any partial tail octet is
-  ignored (no `Malformed` — a short tail is ordinary packing).
+  `floor(remaining_bits / element_bits)`. A partial tail (leftover bits
+  that cannot form an element) is **never silent** — the event carries a
+  non-fatal `PARTIAL_TAIL` anomaly naming the member and the leftover
+  bit count.
 - The cap-vs-runtime discipline is unchanged: an interior variable
   member reserves its whole cap; only a wire-last member's span shrinks
   to the runtime count.
@@ -77,9 +80,11 @@ type — `u16[8]`, `i32[4]`, `f32[16]`, `u1[64]` — not just `u8[N]`.
   element-width changes are breaking.
 - **decode:** runtime count clamps to cap and to octets present, exactly
   as `u8[N]` does today; emits `name[i]` per element.
-- **gen C:** `uint8_t <f>_len`; element-wise loops bounded by `min(count,
-  cap, octets present)` — the same codegen shape `u8[N]` uses, now
-  parameterized by element width.
+- **gen C:** the `<f>_len` accessor's integer type is sized from the
+  **cap**: `uint8_t` for cap ≤ 255, `uint16_t` for cap ≤ 65535 (a
+  `u16[512]` or `bytes[512]` member needs 16 bits). Element-wise loops
+  bounded by `min(count, cap, octets present)` — the same codegen shape
+  `u8[N]` uses, now parameterized by element width.
 - **gen Python:** same, emitting `list` (or `bytearray` for `u8`/`bytes`).
 - **gen XTCE 1.3:** `EndingIndex/DynamicValue` already exists for
   `u8[N]`; it now covers `u16[N]`+ — `DynamicValue` counts elements, so
@@ -163,13 +168,28 @@ composition uses).
   "Inner"` — as long as `Inner` is fixed-width.
 - Values are emitted with **dotted flat keys** — `position.x`,
   `history[2].z` — consistent with the existing `name[i]` array keys.
-  Each leaf applies its own calibration/unit/enum/limits.
+  Each leaf applies its own calibration/unit/enum/limits. To keep
+  dotted keys unambiguous, `.` and `[` become **forbidden characters in
+  every member, type and argument name** — a new lint finding, and a
+  load error on dictionaries that use them (no v0 dictionary could
+  have used them legally: decode would already have produced ambiguous
+  keys — see *Name charset* below).
 - `id` members, derived `expr` members and presence conditions may read
   a dotted leaf name; the leaf must resolve to a scalar (a lint rule
   names "record member" vs "leaf").
 - A record member's *own* `calibration`/`unit`/`limits`/`enum` are
   meaningless (its value is a group) — FZ0xx lint finding, not silently
   kept.
+- **Endianness.** Leaf members resolve endianness exactly like packet
+  members: an explicit `endianness` key on the type member wins;
+  otherwise the member inherits the endianness of the **containing
+  packet** (its mission default). When a `[[type]]` arrives through
+  `import` from a fragment that declared a different `[mission]
+  endianness`, the existing merge rule applies — fragment endianness is
+  materialized as an explicit `endianness` on the type's multi-octet
+  members at merge time — so a record keeps its source byte order in
+  whatever packet uses it. Tests cover: big-endian packet using a
+  little-endian-sourced type, and the converse.
 
 ### Model (additive)
 
@@ -195,6 +215,9 @@ composition uses).
 - **diff:** adding a member to a used `[[type]]` is **breaking** (every
   packet containing it shifts); adding an unused `[[type]]` is minor;
   removing a used type is breaking; widening a leaf's span is breaking.
+  A change to a *used* `[[type]]` reports the **blast radius** — the
+  diff lists every packet and command that references the type, not
+  only the type itself.
 - **decode:** leaf values as `outer.inner` / `outer[i].inner` keys; a
   record member contributes no value of its own.
 - **explain:** record members print a bounded sub-table (name → the
@@ -207,14 +230,39 @@ composition uses).
   *struct* surface is in the decode struct, same split as today).
 - **gen XTCE:** `AggregateParameterType`/`AggregateArgumentType` with
   `MemberList` — native, both XTCE versions; arrays of records are
-  `ArrayType` of an aggregate ref with `EndingIndex`.
+  `ArrayType` of an aggregate ref with `EndingIndex`. **PR-3 merge
+  condition:** XTCE 1.2 and 1.3 export → re-import must round-trip
+  every record shape the agreement harness generates; any shape
+  `Aggregate*` cannot carry is reported in the PR description, not
+  silently dropped.
 - **importers:** EDS `ContainerDataType` entries and F Prime
-  serializable-typed members map to `[[type]]` + reference (replacing
-  today's `_`-joined flattening — a flagged, documented representation
-  change); XTCE `Aggregate*` types map to `[[type]]`; C-header nested
-  `struct` members map to `[[type]]` + reference; CSV/XLSX flatten with
+  serializable-typed members map to `[[type]]` + reference; XTCE
+  `Aggregate*` types map to `[[type]]`; C-header nested `struct`
+  members map to `[[type]]` + reference; CSV/XLSX flatten with
   dotted names on import and keep `note:` (a flat sheet cannot express
   reuse — honest lossy path, unchanged).
+
+### Importer representation change — `--flatten` and `fmt --migrate`
+
+Replacing `_`-joined flattening (`accel_x`, `history_2_z`) with
+`[[type]]` + dotted keys changes the decoded key names for identical
+source documents. That is a representation change to importers, and it
+ships with an escape hatch and a migration path:
+
+- `flightzen import --flatten` keeps the old behaviour for **at least
+  one release**: EDS containers and F Prime serializables emit `_`-joined
+  flat members exactly as v0.3 did, with a `# flattened: <TypeName>`
+  marker comment per group so the run stays machine-recognisable. The
+  flag is documented as deprecated on arrival; the release notes say
+  when it goes away.
+- `flightzen fmt --migrate` rewrites an *existing* `.flightzen` file: it
+  folds marker-annotated `_`-joined member runs (and unmarked runs whose
+  shape matches a `[[type]]` already in the file) into `[[type]]` +
+  references, and leaves everything else byte-identical. `--check`
+  reports what would change. This is the promised migration path for
+  users who imported under v0.3.
+- CHANGELOG: this lands as a **"Changed"** entry (importer output for
+  EDS/F Prime sources), not "Added" — the user-visible names move.
 
 ## (c) Byte blocks and terminated strings
 
@@ -250,6 +298,11 @@ terminator = 0            # ends at the first NUL; span is runtime
   shrink; interior members still reserve the cap). `terminator` and
   `length` are mutually exclusive on one member — a member has one
   length rule.
+- **Missing terminator:** if no terminator octet appears within the
+  cap (or within the octets actually present for a wire-last member),
+  the span is the cap and the event carries a non-fatal
+  `TERMINATOR_MISSING` anomaly naming the member. Never silent — a
+  terminator that didn't arrive is a wire fact worth flagging.
 - XTCE: `TerminationChar` already exists on export — `terminator` is
   its dictionary-facing surface; import maps `TerminationChar` and
   `LeadingSize` onto `terminator`/`length` respectively instead of
@@ -262,6 +315,10 @@ terminator = 0            # ends at the first NUL; span is runtime
 - **Additive to model v0:** all new keys optional; a v0 dictionary is
   unchanged in meaning and in `fmt` output. New `DataType` variants are
   unreachable from a v0 file.
+- **Name charset:** `.` and `[` are forbidden in member, `[[type]]` and
+  argument names — new lint finding plus a load-time error, so decoded
+  dotted keys (`position.x`, `history[2].z`) can never be ambiguous
+  with a literal member name. (`]` is equally forbidden for symmetry.)
 - **Lint codes:** new findings take fresh FZ numbers (FZ018 stays the
   variable-member rule; a new code names record misuse); codes are
   stable per the stability commitment.
@@ -270,9 +327,15 @@ terminator = 0            # ends at the first NUL; span is runtime
 - **Agreement/fuzz:** `tests/common` strategies generate records,
   wide-element variable arrays, `bytes` and `terminator` members; the
   agreement harness asserts bit-identical C/Python/Rust decode for them.
-- **Signature/verify:** `[signature]` canonical form covers `[[type]]`
-  sections automatically (they are part of the model text). `verify`
-  is not touched (ADR-0004 hold).
+- **Signature:** `[signature]` canonical form covers `[[type]]`
+  sections automatically (they are part of the model text).
+- **verify (ADR-0026):** `verify` stays in scope as the **golden-file
+  check only** — decode a recorded capture, diff against a committed
+  golden file. Its fixture coverage is *extended* for this RFC: golden
+  files must exercise the new value shapes — dotted leaf keys
+  (`position.x`, `history[2].z`) and `bytes` `0x…` raw values — so a
+  regression in either is caught by the gate itself. Nothing else about
+  `verify` changes.
 
 ## Explicitly out of scope
 
@@ -285,7 +348,13 @@ terminator = 0            # ends at the first NUL; span is runtime
 
 ## Implementation order (small PRs)
 
-1. `bytes[N]` + `terminator` (smallest seam — type + LenSource-adjacent).
-2. `length` on `scalar[N]` of any width + importer array fixes.
-3. `[[type]]` records + `type_ref` + per-surface codegen/importers.
+1. `bytes[N]` + `terminator` (smallest seam — type + LenSource-adjacent)
+   including `TERMINATOR_MISSING` and the name-charset rule.
+2. `length` on `scalar[N]` of any width + importer array fixes,
+   including `PARTIAL_TAIL`.
+3. `[[type]]` records + `type_ref` + per-surface codegen/importers,
+   `import --flatten` and `fmt --migrate`. **Merge condition:** XTCE
+   1.2 *and* 1.3 export → re-import round-trips every record shape the
+   agreement harness generates; any shape `Aggregate*` cannot carry is
+   reported in the PR description.
 4. `docs/coverage.md` from the importer run.
