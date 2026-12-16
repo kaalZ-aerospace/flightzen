@@ -109,7 +109,7 @@ fn masked_float(v: f64, ty: DataType) -> Raw {
 /// Hard cap in octets/elements for a variable member.
 fn var_cap(ty: DataType) -> Option<u16> {
     match ty {
-        DataType::Array(Scalar::Uint(8), n) | DataType::Text(n) => Some(n),
+        DataType::Array(Scalar::Uint(8), n) | DataType::Text(n) | DataType::Bytes(n) => Some(n),
         _ => None,
     }
 }
@@ -163,6 +163,17 @@ fn span<'a>(members: impl Iterator<Item = (u32, u64)> + 'a) -> u32 {
         .max()
         .unwrap_or(0)
         .div_ceil(8) as u32
+}
+
+/// One member's wire descriptor for `write_member`: where it sits, its
+/// type, the runtime count when variable, and its terminator.
+#[derive(Clone, Copy)]
+struct WireMember {
+    offset_bits: u32,
+    ty: DataType,
+    count: Option<u16>,
+    terminator: Option<u8>,
+    endianness: Option<crate::model::Endianness>,
 }
 
 /// Stateful traffic generator: per-APID sequence counts and the onboard
@@ -219,6 +230,13 @@ impl<'d> Sim<'d> {
         let mut counts = BTreeMap::new();
         let mut len_values = BTreeMap::new();
         for f in &p.fields {
+            // A `terminator` member draws its span: a payload of 0..cap-1
+            // octets then the terminator octet (span = payload + 1).
+            if f.terminator.is_some() {
+                let cap = var_cap(f.ty).unwrap_or(1);
+                let span = self.rng.below(cap as u64) as u16 + 1;
+                counts.insert(f.name.clone(), span);
+            }
             let (Some(src), Some(cap)) = (f.length.as_ref(), var_cap(f.ty)) else {
                 continue;
             };
@@ -262,7 +280,7 @@ impl<'d> Sim<'d> {
                     f.offset_bits,
                     wire_bits(
                         f.ty,
-                        f.length.is_some() && Some(i) == last_wire,
+                        (f.length.is_some() || f.terminator.is_some()) && Some(i) == last_wire,
                         counts.get(&f.name).copied(),
                     ),
                 ))
@@ -310,10 +328,13 @@ impl<'d> Sim<'d> {
             let scalar = f.ty.scalar().is_some();
             self.write_member(
                 &mut user,
-                f.offset_bits,
-                f.ty,
-                counts.get(&f.name).copied(),
-                f.endianness,
+                &WireMember {
+                    offset_bits: f.offset_bits,
+                    ty: f.ty,
+                    count: counts.get(&f.name).copied(),
+                    terminator: f.terminator,
+                    endianness: f.endianness,
+                },
                 |s, ty| {
                     let r = s.field_raw(f, p, ty, forced);
                     if scalar {
@@ -372,6 +393,11 @@ impl<'d> Sim<'d> {
         let mut counts = BTreeMap::new();
         let mut len_values = BTreeMap::new();
         for a in &c.args {
+            if a.terminator.is_some() {
+                let cap = var_cap(a.ty).unwrap_or(1);
+                let span = self.rng.below(cap as u64) as u16 + 1;
+                counts.insert(a.name.clone(), span);
+            }
             let (Some(src), Some(cap)) = (a.length.as_ref(), var_cap(a.ty)) else {
                 continue;
             };
@@ -414,7 +440,7 @@ impl<'d> Sim<'d> {
                     a.offset_bits,
                     wire_bits(
                         a.ty,
-                        a.length.is_some() && i + 1 == c.args.len(),
+                        (a.length.is_some() || a.terminator.is_some()) && i + 1 == c.args.len(),
                         counts.get(&a.name).copied(),
                     ),
                 )
@@ -441,10 +467,13 @@ impl<'d> Sim<'d> {
             let scalar = a.ty.scalar().is_some();
             self.write_member(
                 &mut user,
-                a.offset_bits,
-                a.ty,
-                counts.get(&a.name).copied(),
-                a.endianness,
+                &WireMember {
+                    offset_bits: a.offset_bits,
+                    ty: a.ty,
+                    count: counts.get(&a.name).copied(),
+                    terminator: a.terminator,
+                    endianness: a.endianness,
+                },
                 |s, ty| {
                     let r = s.arg_raw(a, c, ty, forced);
                     if scalar {
@@ -481,12 +510,16 @@ impl<'d> Sim<'d> {
     fn write_member(
         &mut self,
         buf: &mut [u8],
-        offset_bits: u32,
-        ty: DataType,
-        count: Option<u16>,
-        endianness: Option<crate::model::Endianness>,
+        m: &WireMember,
         mut draw: impl FnMut(&mut Self, DataType) -> Raw,
     ) -> Result<(), bits::BitError> {
+        let WireMember {
+            offset_bits,
+            ty,
+            count,
+            terminator,
+            endianness,
+        } = *m;
         let endian = endianness.unwrap_or(self.dict.mission.endianness);
         match ty {
             DataType::Array(elem, cap) => {
@@ -504,14 +537,62 @@ impl<'d> Sim<'d> {
                 Ok(())
             }
             DataType::Text(cap) => {
-                let octets = count.unwrap_or(cap);
+                // `count` for a terminator member is the whole span —
+                // payload octets then the terminator itself.
+                let octets = if terminator.is_some() {
+                    count.unwrap_or(cap).saturating_sub(1)
+                } else {
+                    count.unwrap_or(cap)
+                };
                 bits::write(
                     buf,
                     offset_bits as u64,
                     DataType::Text(octets),
                     endian,
-                    Raw::Text(self.text(octets)),
-                )
+                    Raw::Text(self.text(octets, terminator)),
+                )?;
+                if let Some(t) = terminator {
+                    bits::write(
+                        buf,
+                        offset_bits as u64 + octets as u64 * 8,
+                        DataType::Uint(8),
+                        endian,
+                        Raw::Uint(t as u64),
+                    )?;
+                }
+                Ok(())
+            }
+            DataType::Bytes(cap) => {
+                let octets = if terminator.is_some() {
+                    count.unwrap_or(cap).saturating_sub(1)
+                } else {
+                    count.unwrap_or(cap)
+                };
+                let blob: alloc::vec::Vec<u8> = (0..octets)
+                    .map(|_| loop {
+                        let b = self.rng.next() as u8;
+                        if Some(b) != terminator {
+                            break b;
+                        }
+                    })
+                    .collect();
+                bits::write(
+                    buf,
+                    offset_bits as u64,
+                    DataType::Bytes(octets),
+                    endian,
+                    Raw::Bytes(alloc::format!("0x{}", crate::hex::encode(&blob))),
+                )?;
+                if let Some(t) = terminator {
+                    bits::write(
+                        buf,
+                        offset_bits as u64 + octets as u64 * 8,
+                        DataType::Uint(8),
+                        endian,
+                        Raw::Uint(t as u64),
+                    )?;
+                }
+                Ok(())
             }
             scalar => bits::write(buf, offset_bits as u64, scalar, endian, draw(self, scalar)),
         }
@@ -519,11 +600,17 @@ impl<'d> Sim<'d> {
 
     /// Printable ASCII text for a `string[N]` field (shorter than the field,
     /// so decoders see NUL padding after it).
-    fn text(&mut self, octets: u16) -> alloc::string::String {
+    fn text(&mut self, octets: u16, terminator: Option<u8>) -> alloc::string::String {
         const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-";
+        // A payload must never contain its own terminator octet.
         let n = self.rng.below(octets.max(1) as u64) as usize;
         (0..n)
-            .map(|_| ABC[self.rng.below(ABC.len() as u64) as usize] as char)
+            .map(|_| loop {
+                let b = ABC[self.rng.below(ABC.len() as u64) as usize];
+                if Some(b) != terminator {
+                    break b as char;
+                }
+            })
             .collect()
     }
 

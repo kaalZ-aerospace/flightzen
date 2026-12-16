@@ -40,6 +40,7 @@ fn raw_str(r: Raw) -> String {
         Raw::Int(i) => i.to_string(),
         Raw::Float(f) => format!("{f:?}"),
         Raw::Text(s) => s,
+        Raw::Bytes(h) => h,
     }
 }
 

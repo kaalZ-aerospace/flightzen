@@ -1493,7 +1493,9 @@ impl<'d> Layout<'d> {
             let full_name = match (prefix.is_empty(), m.name.is_empty()) {
                 (_, true) => prefix.to_string(),
                 (true, false) => m.name.clone(),
-                (false, false) => format!("{prefix}.{}", m.name),
+                // `_`-joined like the other importers: `.` is reserved for
+                // decoded keys (FZ023).
+                (false, false) => format!("{prefix}_{}", m.name),
             };
             if let Some(w) = m.bits {
                 let R::Scalar(dt, en) = &r else {
@@ -1844,6 +1846,7 @@ pub fn import(files: &[Source<'_>], opts: CHeaderOptions) -> Result<Imported, CH
                     ty: s.ty,
                     endianness: None,
                     length: None,
+                    terminator: None,
                     if_: None,
                     calibration: None,
                     unit: s.unit,
@@ -1871,6 +1874,7 @@ pub fn import(files: &[Source<'_>], opts: CHeaderOptions) -> Result<Imported, CH
                     ty: s.ty,
                     endianness: None,
                     length: None,
+                    terminator: None,
                     if_: None,
                     expr: None,
                     calibration: None,

@@ -19,6 +19,8 @@ Every member becomes a `Parameter`/`Argument`, a `*ParameterType`/
 | `type` (integers, floats, `u1`) | `Integer`/`Float`/`Enumerated`/`Boolean` type + `IntegerDataEncoding`/`FloatDataEncoding` with `sizeInBits`, `encoding`, `byteOrder` (always explicit) |
 | `scalar[N]` array | `ArrayParameterType`/`ArrayArgumentType`, one `Dimension`, fixed `StartingIndex`/`EndingIndex`, `ArrayParameterRefEntry`/`ArrayArgumentRefEntry` |
 | `string[N]` | `StringParameterType`/`StringArgumentType`, `Fixed` `SizeInBits` = `8 * N` |
+| `bytes[N]` | `BinaryParameterType`/`BinaryArgumentType`, `FixedSizeInBits` = `8 * N`, `BinaryDataEncoding` |
+| `terminator` | `TerminationChar` in the member's `StringDataEncoding`/`BinaryDataEncoding` in **1.3**; `FlightZen:terminator` ancillary in **1.2** (where `TerminationChar` is string-only) |
 | `endianness` | `byteOrder` on the member's own encoding |
 | `calibration` | `DefaultCalibrator`: `PolynomialCalibrator` (orders ≤ 16) or order-1 `SplineCalibrator` |
 | `limits` | `DefaultAlarm/StaticAlarmRanges` (`WarningRange`, `CriticalRange`) |
@@ -34,7 +36,8 @@ Every member becomes a `Parameter`/`Argument`, a `*ParameterType`/
 
 `FlightZen:` ancillary names are the compatibility contract:
 `FlightZen:name`, `FlightZen:length`, `FlightZen:cap`, `FlightZen:if`,
-`FlightZen:expr`, `FlightZen:derived`, `FlightZen:enum`. Importers that
+`FlightZen:expr`, `FlightZen:derived`, `FlightZen:enum`,
+`FlightZen:terminator`. Importers that
 don't know them see an ordinary XTCE document; FlightZen's own importer
 restores the model from them.
 
@@ -50,7 +53,7 @@ The member drops out; everything else is unaffected.
   integer member) without a `FlightZen:cap` bound — *last entry only*;
   mid-container it is a hard error.
 - Any member whose type is unsupported **but declares a bit size** —
-  e.g. `BinaryParameterType` with a fixed size, an odd integer encoding
+  e.g. an odd integer encoding
   (`onesComplement`, `signMagnitude`), a non-IEEE float, an integer
   wider than 64 bits. The span is kept; the member is skipped.
 
@@ -81,8 +84,9 @@ The layout cannot be trusted; nothing is guessed. `flightzen import`
 exits non-zero naming the construct:
 
 - Unsupported member **without** a declared bit size: aggregates,
-  `AbsoluteTime`/`RelativeTime`, leading-size or unsized strings,
-  multi-dimensional or unindexed arrays, a `DynamicValue` bound that is
+  `AbsoluteTime`/`RelativeTime`, unsized strings or binary blocks, a
+  `LeadingSize` wider than `u64`, multi-dimensional or unindexed
+  arrays, a `DynamicValue` bound that is
   not `count - 1` of an integer member, a variable string not `8 *
   count` shaped.
 - An entry kind other than `ParameterRefEntry` / `ArrayParameterRefEntry`

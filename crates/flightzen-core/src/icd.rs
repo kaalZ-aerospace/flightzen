@@ -367,7 +367,7 @@ pub fn import_rows(rows: &[Vec<String>], mission: MissionInfo) -> Result<Importe
             Some(k) => return Err(e(format!("kind `{k}` must be tm or tc"))),
         };
         let pname = req(Col::Packet, "packet name")?.to_string();
-        let name = req(Col::Name, "parameter name")?.to_string();
+        let name = sanitize_name(req(Col::Name, "parameter name")?);
         let ty_s = req(Col::Type, "type")?;
         let ty = normalize_type(ty_s).ok_or_else(|| e(format!("unknown type `{ty_s}`")))?;
         let offset_bits = match (
@@ -436,6 +436,7 @@ pub fn import_rows(rows: &[Vec<String>], mission: MissionInfo) -> Result<Importe
                 ty,
                 endianness,
                 length: None,
+                terminator: None,
                 if_: None,
                 calibration,
                 unit,
@@ -483,6 +484,7 @@ pub fn import_rows(rows: &[Vec<String>], mission: MissionInfo) -> Result<Importe
                 ty,
                 endianness,
                 length: None,
+                terminator: None,
                 if_: None,
                 expr: None,
                 calibration,

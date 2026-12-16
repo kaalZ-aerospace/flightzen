@@ -143,7 +143,7 @@ fn scalar(desc: &Value) -> Option<DataType> {
 impl Layout<'_, '_> {
     fn push(&mut self, name: String, ty: DataType, en: Vec<EnumEntry>, d: Option<String>) {
         self.slots.push(Slot {
-            name,
+            name: sanitize_name(&name),
             offset_bits: self.cursor,
             ty,
             length: None,
@@ -207,7 +207,7 @@ impl Layout<'_, '_> {
                     ));
                     return Ok(Placed::Variable);
                 }
-                let len = format!("{name}_len");
+                let len = sanitize_name(&format!("{name}_len"));
                 self.push(len.clone(), DataType::Uint(sb as u8), Vec::new(), None);
                 self.push(
                     name.to_string(),
@@ -506,6 +506,7 @@ fn to_field(s: Slot) -> Field {
         ty: s.ty,
         endianness: None,
         length: s.length,
+        terminator: None,
         if_: None,
         expr: None,
         calibration: None,
@@ -627,10 +628,12 @@ pub fn import(text: &str, opts: FprimeOptions) -> Result<Imported, FprimeError> 
                 };
                 let before = l.slots.len();
                 let placed = l.place(cname, t, annotation(ch), 0)?;
-                // Limits apply to a scalar channel only.
-                if l.slots.len() == before + 1 && l.slots[before].name == cname {
+                // Limits apply to a scalar channel only. Slot names are
+                // already sanitized; the channel name may carry dots.
+                let sname = sanitize_name(cname);
+                if l.slots.len() == before + 1 && l.slots[before].name == sname {
                     if let Some(lim) = limits(l.cx, &owner, ch) {
-                        lims.push((cname.to_string(), lim));
+                        lims.push((sname, lim));
                     }
                 }
                 if let Placed::Variable = placed {
@@ -758,6 +761,7 @@ pub fn import(text: &str, opts: FprimeOptions) -> Result<Imported, FprimeError> 
                         ty: s.ty,
                         endianness: None,
                         length: s.length,
+                        terminator: None,
                         if_: None,
                         calibration: None,
                         unit: None,

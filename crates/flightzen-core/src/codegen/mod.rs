@@ -30,6 +30,9 @@ pub(crate) struct Item<'d> {
     pub ty: DataType,
     pub endianness: Endianness,
     pub length: Option<&'d LenSource>,
+    /// Terminator octet of a `string[N]`/`bytes[N]` item (exclusive with
+    /// `length`): the wire span ends at the first match, inclusive.
+    pub terminator: Option<u8>,
     /// Presence condition (`if = "src op v"`), referencing an earlier item.
     pub cond: Option<&'d Cond>,
     /// Derived expression (`expr = "a * 2"`): the item has no wire span —
@@ -81,7 +84,7 @@ impl Def<'_> {
             .iter()
             .filter(|i| i.expr.is_none())
             .map(|i| {
-                if i.tail && (i.length.is_some() || i.cond.is_some()) {
+                if i.tail && (i.length.is_some() || i.cond.is_some() || i.terminator.is_some()) {
                     i.offset_bits as u64
                 } else {
                     i.offset_bits as u64 + i.ty.bits() as u64
@@ -123,6 +126,7 @@ pub(crate) fn defs(d: &Dictionary) -> Vec<Def<'_>> {
                         ty: f.ty,
                         endianness: f.endianness.unwrap_or(d.mission.endianness),
                         length: f.length.as_ref(),
+                        terminator: f.terminator,
                         cond: f.if_.as_ref(),
                         expr: f.expr.as_ref(),
                         tail: Some(i) == last_wire,
@@ -159,6 +163,7 @@ pub(crate) fn defs(d: &Dictionary) -> Vec<Def<'_>> {
                     ty: a.ty,
                     endianness: a.endianness.unwrap_or(d.mission.endianness),
                     length: a.length.as_ref(),
+                    terminator: a.terminator,
                     cond: a.if_.as_ref(),
                     expr: None,
                     tail: i + 1 == c.args.len(),

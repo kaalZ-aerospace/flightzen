@@ -75,57 +75,57 @@ fn layout_follows_the_fprime_header() {
     assert_eq!(at(&d, "EpsHk", "packet_id"), (16, DataType::Uint(16)));
     assert_eq!(at(&d, "EpsHk", "time_context"), (48, DataType::Uint(8)));
     assert_eq!(at(&d, "EpsHk", "time_useconds"), (88, DataType::Uint(32)));
-    assert_eq!(at(&d, "EpsHk", "Kz.eps.Mode"), (120, DataType::Int(8)));
+    assert_eq!(at(&d, "EpsHk", "Kz_eps_Mode"), (120, DataType::Int(8)));
     // Struct members by index, member arrays as one `scalar[N]`, bool as u8.
-    assert_eq!(at(&d, "EpsHk", "Kz.eps.Batt.voltage"), (128, DataType::F32));
+    assert_eq!(at(&d, "EpsHk", "Kz_eps_Batt_voltage"), (128, DataType::F32));
     assert_eq!(
-        at(&d, "EpsHk", "Kz.eps.Batt.cells"),
+        at(&d, "EpsHk", "Kz_eps_Batt_cells"),
         (160, DataType::Array(Scalar::Uint(16), 4))
     );
     assert_eq!(
-        at(&d, "EpsHk", "Kz.eps.Batt.healthy"),
+        at(&d, "EpsHk", "Kz_eps_Batt_healthy"),
         (224, DataType::Uint(8))
     );
-    assert_eq!(at(&d, "EpsHk", "Kz.eps.Temp"), (232, DataType::F64));
-    assert_eq!(at(&d, "EpsHk", "Kz.eps.Count"), (296, DataType::Uint(32)));
+    assert_eq!(at(&d, "EpsHk", "Kz_eps_Temp"), (232, DataType::F64));
+    assert_eq!(at(&d, "EpsHk", "Kz_eps_Count"), (296, DataType::Uint(32)));
     // The string channel is `u16` count + `string[8]` counting from it.
     assert_eq!(
-        at(&d, "EpsHk", "Kz.eps.Label_len"),
+        at(&d, "EpsHk", "Kz_eps_Label_len"),
         (328, DataType::Uint(16))
     );
-    assert_eq!(at(&d, "EpsHk", "Kz.eps.Label"), (344, DataType::Text(8)));
+    assert_eq!(at(&d, "EpsHk", "Kz_eps_Label"), (344, DataType::Text(8)));
     assert_eq!(
         d.packets[0]
             .fields
             .iter()
-            .find(|f| f.name == "Kz.eps.Label")
+            .find(|f| f.name == "Kz_eps_Label")
             .unwrap()
             .length,
-        Some(LenSource::Member("Kz.eps.Label_len".into()))
+        Some(LenSource::Member("Kz_eps_Label_len".into()))
     );
     let eps = &d.packets[0];
     let f = |n: &str| eps.fields.iter().find(|f| f.name == n).unwrap();
     assert_eq!(
-        f("Kz.eps.Temp").limits,
+        f("Kz_eps_Temp").limits,
         Some(Limits {
             warn: Some([-10.0, 40.0]),
             alarm: Some([-20.0, 60.0]),
         })
     );
-    assert_eq!(f("Kz.eps.Count").limits, None);
-    assert_eq!(f("Kz.eps.Mode").enumeration[0].raw, -1);
-    assert_eq!(f("Kz.eps.Batt.healthy").enumeration[1].raw, 255);
+    assert_eq!(f("Kz_eps_Count").limits, None);
+    assert_eq!(f("Kz_eps_Mode").enumeration[0].raw, -1);
+    assert_eq!(f("Kz_eps_Batt_healthy").enumeration[1].raw, 255);
     assert_eq!(
-        f("Kz.eps.Temp").description.as_deref(),
+        f("Kz_eps_Temp").description.as_deref(),
         Some("Board temperature")
     );
     // `Rate` (f32[3]) and `Dump` (u8[100]) are single array fields.
     assert_eq!(
-        at(&d, "AdcsHk", "Kz.adcs.Rate"),
+        at(&d, "AdcsHk", "Kz_adcs_Rate"),
         (120, DataType::Array(Scalar::F32, 3))
     );
     assert_eq!(
-        at(&d, "AdcsHk", "Kz.adcs.Dump"),
+        at(&d, "AdcsHk", "Kz_adcs_Dump"),
         (216, DataType::Array(Scalar::Uint(8), 100))
     );
     // Events: 32-bit event ID; the member after a string cannot be placed.
@@ -241,15 +241,15 @@ fn decodes_packets_told_apart_by_id() {
             .unwrap()
             .clone()
     };
-    assert_eq!(v(0, "Kz.eps.Mode").state, Some("SAFE"));
-    assert_eq!(elem(0, "Kz.eps.Batt.cells", 3).raw, Raw::Uint(3303));
-    assert_eq!(v(0, "Kz.eps.Batt.healthy").state, Some("TRUE"));
-    assert_eq!(v(0, "Kz.eps.Temp").eng, Some(45.0));
-    assert!(v(0, "Kz.eps.Temp").limit.is_some());
-    assert_eq!(v(0, "Kz.eps.Count").raw, Raw::Uint(7));
-    assert_eq!(v(0, "Kz.eps.Label").raw, Raw::Text("ok!!".into()));
+    assert_eq!(v(0, "Kz_eps_Mode").state, Some("SAFE"));
+    assert_eq!(elem(0, "Kz_eps_Batt_cells", 3).raw, Raw::Uint(3303));
+    assert_eq!(v(0, "Kz_eps_Batt_healthy").state, Some("TRUE"));
+    assert_eq!(v(0, "Kz_eps_Temp").eng, Some(45.0));
+    assert!(v(0, "Kz_eps_Temp").limit.is_some());
+    assert_eq!(v(0, "Kz_eps_Count").raw, Raw::Uint(7));
+    assert_eq!(v(0, "Kz_eps_Label").raw, Raw::Text("ok!!".into()));
     assert_eq!(v(0, "time_seconds").raw, Raw::Uint(1000));
-    assert_eq!(elem(1, "Kz.adcs.Rate", 1).eng, Some(-0.25));
+    assert_eq!(elem(1, "Kz_adcs_Rate", 1).eng, Some(-0.25));
     assert_eq!(v(2, "voltage").eng, Some(6.0));
 }
 
@@ -264,11 +264,11 @@ fn reads_the_fpp_reference_dictionary() {
         (0, DataType::Uint(32))
     );
     assert_eq!(
-        at(d, "MyTlmPacket1", "Module1.myFirstC1.TlmChannel1"),
+        at(d, "MyTlmPacket1", "Module1_myFirstC1_TlmChannel1"),
         (136, DataType::F64)
     );
     assert_eq!(
-        at(d, "MyTlmPacket1", "Module1.myFirstC1.TlmChannel2"),
+        at(d, "MyTlmPacket1", "Module1_myFirstC1_TlmChannel2"),
         (200, DataType::F32)
     );
     let p = &d.packets[0];

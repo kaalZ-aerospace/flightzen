@@ -312,12 +312,13 @@ impl Layout<'_, '_> {
         desc: Option<String>,
     ) {
         self.fields.push(Field {
-            name,
+            name: sanitize_name(&name),
             // Relative to the packet start here; rebased by the caller.
             offset_bits: self.cursor as u32,
             ty,
             endianness: endian,
             length: None,
+            terminator: None,
             if_: None,
             expr: None,
             calibration: None,

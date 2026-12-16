@@ -372,6 +372,7 @@ const FIELD_KEYS: &[&str] = &[
     "type",
     "endianness",
     "length",
+    "terminator",
     "if",
     "expr",
     "calibration",
@@ -398,6 +399,7 @@ const ARG_KEYS: &[&str] = &[
     "type",
     "endianness",
     "length",
+    "terminator",
     "if",
     "calibration",
     "unit",
@@ -636,6 +638,19 @@ fn expr(v: Option<&Value>, path: &Obj<'_>) -> R<Option<Expr>> {
     })
 }
 
+/// A member/argument name — `.`, `[` and `]` are reserved for the dotted
+/// and indexed keys decoded values carry (`position.x`, `a[2]`).
+fn member_name(o: &Obj<'_>) -> R<String> {
+    let name = o.req_str("name")?;
+    if let Some(c) = name.chars().find(|c| matches!(c, '.' | '[' | ']')) {
+        return err(
+            &o.sub("name"),
+            format!("`{c}` is not allowed in member names — reserved for decoded keys"),
+        );
+    }
+    Ok(name)
+}
+
 fn field(v: &Value, path: String) -> R<Field> {
     let o = Obj::new(v, path, FIELD_KEYS)?;
     let expr = expr(o.get("expr"), &o)?;
@@ -650,7 +665,7 @@ fn field(v: &Value, path: String) -> R<Field> {
         }
     }
     Ok(Field {
-        name: o.req_str("name")?,
+        name: member_name(&o)?,
         offset_bits: if expr.is_some() {
             0
         } else {
@@ -662,6 +677,7 @@ fn field(v: &Value, path: String) -> R<Field> {
             .map(|s| endianness(&s, &o.sub("endianness")))
             .transpose()?,
         length: len_source(o.get("length"), &o)?,
+        terminator: o.int("terminator", 0, 255)?.map(|v| v as u8),
         if_: cond(o.get("if"), &o)?,
         expr,
         calibration: calibration_ref(o.get("calibration"), &o.sub("calibration"))?,
@@ -710,7 +726,7 @@ fn packet(v: &Value, i: usize) -> R<Packet> {
 fn argument(v: &Value, path: String) -> R<Argument> {
     let o = Obj::new(v, path, ARG_KEYS)?;
     Ok(Argument {
-        name: o.req_str("name")?,
+        name: member_name(&o)?,
         offset_bits: o.req_int("offset_bits", 0, u32::MAX as i64)? as u32,
         ty: data_type(&o)?,
         endianness: o
@@ -718,6 +734,7 @@ fn argument(v: &Value, path: String) -> R<Argument> {
             .map(|s| endianness(&s, &o.sub("endianness")))
             .transpose()?,
         length: len_source(o.get("length"), &o)?,
+        terminator: o.int("terminator", 0, 255)?.map(|v| v as u8),
         if_: cond(o.get("if"), &o)?,
         calibration: calibration_ref(o.get("calibration"), &o.sub("calibration"))?,
         unit: o.str_("unit")?,
@@ -1220,6 +1237,9 @@ pub fn to_string(d: &Dictionary) -> String {
                     Some(LenSource::RestOfPacket) => w.s("length", "packet"),
                     None => {}
                 }
+                if let Some(t) = f.terminator {
+                    w.kv("terminator", t);
+                }
             }
             if let Some(c) = &f.if_ {
                 w.s("if", &c.to_string());
@@ -1273,6 +1293,9 @@ pub fn to_string(d: &Dictionary) -> String {
                 Some(LenSource::Member(n)) => w.s("length", n),
                 Some(LenSource::RestOfPacket) => w.s("length", "packet"),
                 None => {}
+            }
+            if let Some(t) = a.terminator {
+                w.kv("terminator", t);
             }
             if let Some(c) = &a.if_ {
                 w.s("if", &c.to_string());

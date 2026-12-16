@@ -455,8 +455,12 @@ pub struct Field {
     /// Overrides the mission default byte order.
     pub endianness: Option<Endianness>,
     /// Runtime element/octet count source for a capped `u8[N]` or
-    /// `string[N]` member.
+    /// `string[N]`/`bytes[N]` member.
     pub length: Option<LenSource>,
+    /// Terminator octet for a `string[N]`/`bytes[N]` member: the runtime
+    /// span ends at the first matching octet (inclusive). Mutually
+    /// exclusive with `length`.
+    pub terminator: Option<u8>,
     /// Presence condition (`if = "mode == 2"`): the member decodes only
     /// when the named earlier member's raw value satisfies it. `None` =
     /// always present.
@@ -885,8 +889,11 @@ pub struct Argument {
     pub ty: DataType,
     pub endianness: Option<Endianness>,
     /// Runtime element/octet count source for a capped `u8[N]` or
-    /// `string[N]` member.
+    /// `string[N]`/`bytes[N]` member.
     pub length: Option<LenSource>,
+    /// Terminator octet for a `string[N]`/`bytes[N]` member, as on
+    /// [`Field::terminator`].
+    pub terminator: Option<u8>,
     /// Presence condition (`if = "mode == 2"`), as on [`Field`].
     pub if_: Option<Cond>,
     pub calibration: Option<CalibrationRef>,
@@ -916,6 +923,9 @@ pub enum DataType {
     /// Octet-aligned text of `octets` bytes, `string[32]`-style. Decoded up
     /// to the first NUL octet; bytes beyond are padding.
     Text(u16),
+    /// Opaque octet block of `octets` bytes, `bytes[512]`-style: one blob
+    /// value (`raw` is a `0x…` hex string), no engineering value.
+    Bytes(u16),
 }
 
 /// Element type of an array field — every scalar wire type.
@@ -972,7 +982,7 @@ impl DataType {
             Self::F32 => 32,
             Self::F64 => 64,
             Self::Array(e, n) => e.dtype().bits() * n as u32,
-            Self::Text(o) => o as u32 * 8,
+            Self::Text(o) | Self::Bytes(o) => o as u32 * 8,
         }
     }
 
@@ -981,7 +991,7 @@ impl DataType {
     pub fn elem_dtype(self) -> DataType {
         match self {
             Self::Array(e, _) => e.dtype(),
-            Self::Text(_) => Self::Uint(8),
+            Self::Text(_) | Self::Bytes(_) => Self::Uint(8),
             scalar => scalar,
         }
     }
@@ -1006,13 +1016,15 @@ impl DataType {
     }
 
     /// Parses `u1`..`u64`, `i2`..`i64`, `f32`, `f64`, a fixed array
-    /// `u8[16]`/`f32[4]` (scalar elements, count ≥ 1) or a string
-    /// `string[32]` (octets ≥ 1).
+    /// `u8[16]`/`f32[4]` (scalar elements, count ≥ 1), a string
+    /// `string[32]` or an opaque block `bytes[512]` (octets ≥ 1).
     pub fn parse(s: &str) -> Option<Self> {
         if let Some((head, tail)) = s.split_once('[') {
             let n = parse_count(tail.strip_suffix(']')?)?;
             return if head == "string" {
                 Some(Self::Text(n))
+            } else if head == "bytes" {
+                Some(Self::Bytes(n))
             } else {
                 Some(Self::Array(Scalar::parse(head)?, n))
             };
@@ -1046,7 +1058,7 @@ impl DataType {
             Self::F32 => (f32::MIN as f64, f32::MAX as f64),
             Self::F64 => (f64::MIN, f64::MAX),
             Self::Array(e, _) => e.dtype().raw_range(),
-            Self::Text(_) => Self::Uint(8).raw_range(),
+            Self::Text(_) | Self::Bytes(_) => Self::Uint(8).raw_range(),
         }
     }
 
@@ -1063,7 +1075,10 @@ impl DataType {
     /// True when the type can be variable-length: a capped sequence of
     /// octets (`u8[N]` or `string[N]`).
     pub fn is_capped_octets(self) -> bool {
-        matches!(self, Self::Array(Scalar::Uint(8), _) | Self::Text(_))
+        matches!(
+            self,
+            Self::Array(Scalar::Uint(8), _) | Self::Text(_) | Self::Bytes(_)
+        )
     }
 }
 
@@ -1076,6 +1091,7 @@ impl fmt::Display for DataType {
             Self::F64 => f.write_str("f64"),
             Self::Array(e, n) => write!(f, "{e}[{n}]"),
             Self::Text(o) => write!(f, "string[{o}]"),
+            Self::Bytes(o) => write!(f, "bytes[{o}]"),
         }
     }
 }
@@ -1086,6 +1102,16 @@ pub(crate) fn max_unsigned(bits: u8) -> u64 {
     } else {
         (1u64 << bits) - 1
     }
+}
+
+/// Maps a source-format name onto a legal member name: `.`, `[` and `]`
+/// are reserved for the dotted and indexed keys decoded values carry
+/// (`position.x`, `a[2]` — FZ023). Importers run every member, type and
+/// argument name through this.
+pub fn sanitize_name(n: &str) -> String {
+    n.chars()
+        .map(|c| if matches!(c, '.' | '[' | ']') { '_' } else { c })
+        .collect()
 }
 
 /// Either an inline calibration or a reference to a `[[calibration]]` by name.

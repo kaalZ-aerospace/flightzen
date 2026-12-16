@@ -55,6 +55,7 @@ pub fn data_type() -> impl Strategy<Value = DataType> {
         2 => (scalar_type(), 1u16..=17)
             .prop_map(|(t, n)| DataType::Array(t.scalar().unwrap(), n)),
         1 => (1u16..=33).prop_map(DataType::Text),
+        1 => (1u16..=33).prop_map(DataType::Bytes),
     ]
 }
 
@@ -80,6 +81,14 @@ pub fn raw_for(ty: DataType) -> BoxedStrategy<Raw> {
             .boxed(),
         DataType::Text(o) => proptest::collection::vec("[A-Z0-9-]", 0..=(o as usize))
             .prop_map(|v| Raw::Text(v.into_iter().collect()))
+            .boxed(),
+        DataType::Bytes(o) => proptest::collection::vec(any::<u8>(), o as usize)
+            .prop_map(|v| {
+                Raw::Bytes(format!(
+                    "0x{}",
+                    v.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                ))
+            })
             .boxed(),
         DataType::Array(..) => unreachable!("arrays are decomposed elementwise"),
     }
@@ -156,6 +165,7 @@ pub fn field() -> impl Strategy<Value = Field> {
                 ty,
                 endianness,
                 length: None,
+                terminator: None,
                 if_: None,
                 expr: None,
                 calibration,
@@ -370,6 +380,7 @@ pub fn argument() -> impl Strategy<Value = Argument> {
                 ty,
                 endianness: None,
                 length: None,
+                terminator: None,
                 if_: None,
                 calibration,
                 unit,

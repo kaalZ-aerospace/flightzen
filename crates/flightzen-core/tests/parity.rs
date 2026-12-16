@@ -91,17 +91,26 @@ const CASES: &[(&str, Case)] = &[
             golden: include_str!("../../../fixtures/parity/derived/golden.jsonl"),
         },
     ),
+    (
+        "bytes",
+        Case {
+            dict: include_str!("../../../fixtures/parity/bytes/dict.flightzen"),
+            capture: include_str!("../../../fixtures/parity/bytes/capture.hex"),
+            golden: include_str!("../../../fixtures/parity/bytes/golden.jsonl"),
+        },
+    ),
 ];
 
 /// One decoded event as the generated-code drivers see it.
-/// `(member name, type, length source, maybe-absent, calibrated,
-/// enumerated, unit-declared)` in dictionary order — "maybe-absent"
-/// covers both `if` and `expr` members, which generated code exposes
-/// behind a presence gate.
+/// `(member name, type, length source, terminator, maybe-absent,
+/// calibrated, enumerated, unit-declared)` in dictionary order —
+/// "maybe-absent" covers both `if` and `expr` members, which generated
+/// code exposes behind a presence gate.
 type MemberRow<'d> = (
     &'d str,
     DataType,
     Option<&'d LenSource>,
+    Option<u8>,
     bool,
     bool,
     bool,
@@ -127,12 +136,8 @@ fn routed<'d>(d: &'d Dictionary, bytes: &[u8]) -> Vec<Route<'d>> {
         let Some(def) = ev.definition else {
             panic!("apid {:#05x}: no definition matched", sp.header.apid)
         };
-        assert!(
-            ev.anomalies.is_empty(),
-            "{}: {:?}",
-            def.name(),
-            ev.anomalies
-        );
+        // Anomalies (a missed terminator, a short tail) are golden-side
+        // data — generated code decodes the same members regardless.
         let (name, sh, items) = match def {
             Definition::Telemetry(p) => (
                 p.name.as_str(),
@@ -144,6 +149,7 @@ fn routed<'d>(d: &'d Dictionary, bytes: &[u8]) -> Vec<Route<'d>> {
                             f.name.as_str(),
                             f.ty,
                             f.length.as_ref(),
+                            f.terminator,
                             f.if_.is_some() || f.expr.is_some(),
                             f.calibration.is_some(),
                             !f.enumeration.is_empty(),
@@ -162,6 +168,7 @@ fn routed<'d>(d: &'d Dictionary, bytes: &[u8]) -> Vec<Route<'d>> {
                             a.name.as_str(),
                             a.ty,
                             a.length.as_ref(),
+                            a.terminator,
                             a.if_.is_some(),
                             a.calibration.is_some(),
                             !a.enumeration.is_empty(),
@@ -271,8 +278,9 @@ fn c_driver(prefix: &str, routes: &[Route<'_>]) -> String {
          static void js(const char *s) { printf(\"\\\"%s\\\"\", s); }\n\
          static void num_u(uint64_t v) { printf(\"%\" PRIu64, v); }\n\
          static void num_i(int64_t v) { printf(\"%\" PRId64, v); }\n\
-         static void jnum(double f) { if (isfinite(f)) printf(\"%.17g\", f); else printf(\"null\"); }\n\n\
-         int main(void) {\n  (void)js; (void)num_u; (void)num_i; (void)jnum;\n",
+         static void jnum(double f) { if (isfinite(f)) printf(\"%.17g\", f); else printf(\"null\"); }\n\
+         static void hexn(const uint8_t *p, uint32_t n) { printf(\"\\\"0x\"); for (uint32_t i = 0; i < n; i++) printf(\"%02x\", p[i]); printf(\"\\\"\"); }\n\n\
+         int main(void) {\n  (void)js; (void)num_u; (void)num_i; (void)jnum; (void)hexn;\n",
     );
     for (i, r) in routes.iter().enumerate() {
         let ty = format!("{}_{}", prefix, r.name.to_ascii_lowercase());
@@ -286,7 +294,7 @@ fn c_driver(prefix: &str, routes: &[Route<'_>]) -> String {
             bytes.join(","),
             r.name
         );
-        for (f, t, len, cond, cal, en, un) in r.items.iter() {
+        for (f, t, len, term, cond, cal, en, un) in r.items.iter() {
             // A conditional member's keys exist only when its `_present`
             // flag says the member was on the wire.
             let mut body = String::new();
@@ -343,6 +351,26 @@ fn c_driver(prefix: &str, routes: &[Route<'_>]) -> String {
                         );
                     }
                 }
+                (DataType::Bytes(cap), _) => {
+                    // `0x`-hex over the payload octets: the runtime count
+                    // for a sourced member, `{f}_len` for a packet-rest or
+                    // terminator member, the cap otherwise.
+                    let payload = match (len, term) {
+                        (Some(LenSource::Member(n)), _) => format!(
+                            "hexn(v.{f}, ((uint64_t)v.{n} > {cap}u ? {cap}u : (uint32_t)v.{n}))"
+                        ),
+                        (Some(LenSource::RestOfPacket), _) | (_, Some(_)) => {
+                            format!("hexn(v.{f}, v.{f}_len)")
+                        }
+                        (None, _) => format!("hexn(v.{f}, {cap})"),
+                    };
+                    let _ = writeln!(
+                        body,
+                        "    if (!first) printf(\",\");\n    first = 0;\n    \
+                         js(\"{f}\"); printf(\":{{\\\"raw\\\":\"); {payload}; \
+                         printf(\",\\\"eng\\\":null}}\");"
+                    );
+                }
                 _ => {
                     let (raw, eng) = match t {
                         DataType::Text(_) => (format!("js(v.{f})"), "printf(\"null\")".into()),
@@ -396,12 +424,19 @@ fn python_driver(module: &str, routes: &[Route<'_>]) -> String {
     );
     let _ = writeln!(s, "import {module} as m\n");
     for r in routes {
+        // A missed terminator leaves `{f}_len` at the cap — re-encoding
+        // that span can't tell cap-payload from cap-minus-one, so the
+        // round-trip assertion applies only to definable-spans members.
+        let roundtrip = if r.items.iter().any(|it| it.3.is_some()) {
+            String::new()
+        } else {
+            format!("assert m.{}.decode(p.encode()) == p\n", camel(r.name))
+        };
         let _ = writeln!(
             s,
             "p = m.{cls}.decode(bytes.fromhex('{hex}'))\n\
              e = p.eng()\n\
-             assert m.{cls}.decode(p.encode()) == p\n\
-             vals = {{}}",
+             {roundtrip}vals = {{}}",
             cls = camel(r.name),
             hex = r
                 .data
@@ -409,7 +444,7 @@ fn python_driver(module: &str, routes: &[Route<'_>]) -> String {
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>(),
         );
-        for (f, t, len, cond, _, _, _) in r.items.iter() {
+        for (f, t, len, _, cond, _, _, _) in r.items.iter() {
             // One `f[i]` key per element — a variable member's decoded list
             // already holds exactly the runtime count. A conditional member
             // is None when absent, so its keys stay out entirely.
@@ -439,7 +474,15 @@ fn python_driver(module: &str, routes: &[Route<'_>]) -> String {
                     }
                 },
                 DataType::Text(_) => {
+                    // A terminator member stores its payload already
+                    // stripped; a NUL-padded span needs the split.
                     let _ = writeln!(s, "{ind}vals[{f:?}] = {{'raw': p.{f}, 'eng': None}}");
+                }
+                DataType::Bytes(_) => {
+                    let _ = writeln!(
+                        s,
+                        "{ind}vals[{f:?}] = {{'raw': '0x' + p.{f}.hex(), 'eng': None}}"
+                    );
                 }
                 _ => {
                     let _ = writeln!(

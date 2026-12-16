@@ -426,10 +426,12 @@ fn decode_expr(it: &Item<'_>, ty: DataType, off: &str) -> String {
     }
 }
 
-/// Octet cap of a variable member (lint restricts it to `u8[N]`/`string[N]`).
+/// Octet cap of a variable member (lint restricts it to `u8[N]`/`string[N]`/`bytes[N]`).
 fn var_cap(ty: DataType) -> Option<u32> {
     match ty {
-        DataType::Array(Scalar::Uint(8), n) | DataType::Text(n) => Some(n as u32),
+        DataType::Array(Scalar::Uint(8), n) | DataType::Text(n) | DataType::Bytes(n) => {
+            Some(n as u32)
+        }
         _ => None,
     }
 }
@@ -455,6 +457,11 @@ fn member_decode(it: &Item<'_>, count: Option<&str>) -> String {
             format!(
                 "data[{b0}:{b0} + {octets}].split(b\"\\x00\")[0].decode(\"utf-8\", \"replace\")"
             )
+        }
+        DataType::Bytes(octets) => {
+            let b0 = it.offset_bits / 8;
+            let octets = count.map_or_else(|| octets.to_string(), ToString::to_string);
+            format!("bytes(data[{b0}:{b0} + {octets}])")
         }
         _ => decode_expr(it, it.ty, &format!("{}", it.offset_bits)),
     }
@@ -498,10 +505,28 @@ fn member_encode(it: &Item<'_>, f: &str, count: Option<&str>) -> String {
         }
         DataType::Text(octets) => {
             let b0 = it.offset_bits / 8;
+            if let Some(t) = it.terminator {
+                // `_n` is the span: payload octets then the terminator.
+                return format!(
+                    "        for _i, _c in enumerate(self.{f}.encode(\"utf-8\", \"replace\")[:{count} - 1]):\n            buf[{b0} + _i] = _c\n        buf[{b0} + {count} - 1] = {t}\n",
+                    count = count.unwrap_or("1")
+                );
+            }
             let octets = count.map_or_else(|| octets.to_string(), ToString::to_string);
             format!(
                 "        for _i, _c in enumerate(self.{f}.encode(\"utf-8\", \"replace\")[:{octets}]):\n            buf[{b0} + _i] = _c\n"
             )
+        }
+        DataType::Bytes(octets) => {
+            let b0 = it.offset_bits / 8;
+            if let Some(t) = it.terminator {
+                return format!(
+                    "        buf[{b0}:{b0} + {count} - 1] = self.{f}[:{count} - 1]\n        buf[{b0} + {count} - 1] = {t}\n",
+                    count = count.unwrap_or("1")
+                );
+            }
+            let octets = count.map_or_else(|| octets.to_string(), ToString::to_string);
+            format!("        buf[{b0}:{b0} + {octets}] = self.{f}[:{octets}]\n")
         }
         _ => put(
             "        ",
@@ -519,10 +544,11 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>, unit_ty: &BTreeMap<Stri
         .iter()
         .map(|it| ident(it.name, PY_KEYWORDS, &mut fids))
         .collect();
-    // Packet-rest arrays/strings need an explicit decoded octet count.
+    // Packet-rest arrays/strings and terminator members need an explicit
+    // decoded octet count.
     let mut count_names: Vec<Option<String>> = vec![None; def.items.len()];
     for (i, it) in def.items.iter().enumerate() {
-        if matches!(it.length, Some(LenSource::RestOfPacket)) {
+        if matches!(it.length, Some(LenSource::RestOfPacket)) || it.terminator.is_some() {
             count_names[i] = Some(ident(&format!("{}_len", names[i]), PY_KEYWORDS, &mut fids));
         }
     }
@@ -613,6 +639,7 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>, unit_ty: &BTreeMap<Stri
                 )
             }
             DataType::Text(_) => ("str", lit("")),
+            DataType::Bytes(n) => ("bytes", format!("bytes({n})")),
             DataType::F32 | DataType::F64 => ("float", "0.0".into()),
             _ => ("int", "0".into()),
         };
@@ -658,6 +685,17 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>, unit_ty: &BTreeMap<Stri
         o.push_str("        return cls()\n");
     } else {
         for (i, (it, _f)) in def.items.iter().zip(&names).enumerate() {
+            if let Some(t) = it.terminator {
+                // Scan the capped window for the terminator octet: `_n{i}`
+                // is the wire span (payload + terminator), `_t{i}` flags
+                // the hit so the value can drop the delimiter.
+                let b0 = it.offset_bits / 8;
+                let cap = var_cap(it.ty).unwrap_or(0);
+                let _ = writeln!(
+                    o,
+                    "        _s{i} = data[{b0}:{b0} + min({cap}, max(len(data) - {b0}, 0))]\n        _h{i} = _s{i}.find(bytes([{t}]))\n        _n{i} = (_h{i} + 1) if _h{i} >= 0 else len(_s{i})\n        _t{i} = 1 if _h{i} >= 0 else 0"
+                );
+            }
             let count = it.length.as_ref().map(|src| {
                 let room = format!("max(len(data) - {}, 0)", it.offset_bits / 8);
                 let raw = match src {
@@ -679,7 +717,11 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>, unit_ty: &BTreeMap<Stri
             if let Some(c) = count {
                 let _ = writeln!(o, "        {c}");
             }
-            let count_expr = it.length.as_ref().map(|_| format!("_n{i}"));
+            let count_expr = if it.terminator.is_some() {
+                Some(format!("(_n{i} - _t{i})"))
+            } else {
+                it.length.as_ref().map(|_| format!("_n{i}"))
+            };
             if let Some(e) = it.expr {
                 // A derived member reads nothing — a nested function keeps
                 // the absent paths (condition, operand, zero divisor) local.
@@ -766,9 +808,16 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>, unit_ty: &BTreeMap<Stri
             }
             let _ = writeln!(o, "        _v{i} = {d}");
             if let Some(n) = &count_names[i] {
+                // `{f}_len` is the payload count: span minus the
+                // terminator octet when one is set.
+                let span = if it.terminator.is_some() {
+                    format!("_n{i} - _t{i}")
+                } else {
+                    format!("_n{i}")
+                };
                 let _ = writeln!(
                     o,
-                    "        _v{i}len = _n{i} if _v{i} is not None else 0  # {n}"
+                    "        _v{i}len = {span} if _v{i} is not None else 0  # {n}"
                 );
             }
         }
@@ -784,6 +833,17 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>, unit_ty: &BTreeMap<Stri
 
     o.push_str("\n    def encode(self) -> bytes:\n");
     for (i, (it, f)) in def.items.iter().zip(&names).enumerate() {
+        if let Some(_t) = it.terminator {
+            // A decoded `{f}_len` records the payload count; the span is
+            // it plus the terminator octet (a missed terminator re-encodes
+            // as an empty payload — its cap-full value never fit).
+            let _ = writeln!(
+                o,
+                "        _n{i} = (self.{n} + 1) if self.{n} else min(len(self.{f}) + 1, {cap})\n        if _n{i} < 1 or _n{i} > {cap}:\n            raise ValueError(\"{f} span is outside its cap\")",
+                n = count_names[i].as_deref().unwrap_or("0"),
+                cap = var_cap(it.ty).unwrap_or(0)
+            );
+        }
         if let Some(src) = it.length {
             let raw = match src {
                 LenSource::Member(name) => {
@@ -820,11 +880,11 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>, unit_ty: &BTreeMap<Stri
         .enumerate()
         .find(|(_, it)| {
             it.offset_bits as u64 + it.ty.bits() as u64 == max_end
-                && (it.length.is_some() || it.cond.is_some())
+                && (it.length.is_some() || it.cond.is_some() || it.terminator.is_some())
         })
         .map(|(i, it)| {
             let absent = format!("{}", it.offset_bits.div_ceil(8));
-            let present = if it.length.is_some() {
+            let present = if it.length.is_some() || it.terminator.is_some() {
                 format!("{} + _n{i}", it.offset_bits / 8)
             } else {
                 format!("{absent} + {}", it.ty.bits().div_ceil(8))
@@ -847,7 +907,11 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>, unit_ty: &BTreeMap<Stri
         if it.expr.is_some() {
             continue; // derived members carry no wire span
         }
-        let count = it.length.as_ref().map(|_| format!("_n{i}"));
+        let count = if it.terminator.is_some() {
+            Some(format!("_n{i}"))
+        } else {
+            it.length.as_ref().map(|_| format!("_n{i}"))
+        };
         let body = member_encode(it, f, count.as_deref());
         if it.cond.is_some() {
             let _ = writeln!(o, "        if self.{f} is not None:");
@@ -881,7 +945,7 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>, unit_ty: &BTreeMap<Stri
             None => e,
         };
         let mut v = match (it.calibration, it.enumeration.is_empty()) {
-            _ if it.ty.is_text() => "None".into(),
+            _ if it.ty.is_text() || matches!(it.ty, DataType::Bytes(_)) => "None".into(),
             (Some(c), _) if it.ty.count().is_some() => {
                 format!(
                     "[{} for _x in self.{f}]",

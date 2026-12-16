@@ -102,7 +102,7 @@ fn raw_text(r: &Raw) -> String {
         Raw::Uint(u) => u.to_string(),
         Raw::Int(i) => i.to_string(),
         Raw::Float(f) => format!("{f:?}"),
-        Raw::Text(s) => format!("{s:?}"),
+        Raw::Text(s) | Raw::Bytes(s) => format!("{s:?}"),
     }
 }
 
@@ -155,6 +155,9 @@ fn anomaly_text(a: &Anomaly) -> String {
         Anomaly::VcDiscarded { vcid, octets } => {
             format!("VC_DISCARDED: VC {vcid} dropped {octets} octets while resynchronising")
         }
+        Anomaly::TerminatorMissing { field } => format!(
+            "TERMINATOR_MISSING: member #{field} reached its cap without the terminator octet"
+        ),
     }
 }
 
