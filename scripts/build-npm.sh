@@ -11,6 +11,7 @@ cp target/wasm32-unknown-unknown/release/flightzen_wasm.wasm npm/flightzen.wasm
 
 if [ "${1:-}" != "--no-test" ]; then
   node npm/smoke.mjs
+  node npm/mcp-smoke.mjs
 fi
 
 mkdir -p target/npm

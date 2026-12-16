@@ -6,11 +6,13 @@
   "type": "module",
   "main": "./index.mjs",
   "bin": {
-    "flightzen": "./bin/flightzen.mjs"
+    "flightzen": "./bin/flightzen.mjs",
+    "flightzen-mcp": "./bin/flightzen-mcp.mjs"
   },
   "files": [
     "index.mjs",
     "bin/flightzen.mjs",
+    "bin/flightzen-mcp.mjs",
     "flightzen.wasm",
     "README.md",
     "LICENSE"

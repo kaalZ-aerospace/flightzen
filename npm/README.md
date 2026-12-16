@@ -40,6 +40,20 @@ For the full native CLI (frames simulation, `verify`, `book`, `import`,
 `sign`, CSV output) install the platform binary from the
 [releases page](https://github.com/kaalZ-aerospace/flightzen/releases).
 
+## MCP server
+
+`flightzen-mcp` exposes the same tools to MCP hosts (Claude, Windsurf,
+Cursor, ...) over stdio — no dependencies, no network:
+
+```json
+{ "mcpServers": { "flightzen": {
+    "command": "npx", "args": ["-y", "-p", "flightzen", "flightzen-mcp"] } } }
+```
+
+Tools: `lint`, `decode` (packets or transfer frames), `explain`, `diff`,
+`fmt`, `gen`. Dictionaries and data are passed as text/hex strings, so it
+works anywhere the agent can read files.
+
 ## Notes
 
 - Event objects are exactly the `flightzen decode --format jsonl` shape —
