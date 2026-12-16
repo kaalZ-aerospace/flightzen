@@ -475,3 +475,31 @@ pub(crate) fn num(f: f64) -> String {
 pub(crate) fn comment(s: &str) -> String {
     s.replace("*/", "* /").replace(['\n', '\r'], " ")
 }
+
+/// `[[type]]`s in dependency order — a type's record members first.
+pub(crate) fn type_order(d: &Dictionary) -> Vec<&NamedType> {
+    fn visit<'a>(
+        d: &'a Dictionary,
+        t: &'a NamedType,
+        done: &mut BTreeSet<String>,
+        out: &mut Vec<&'a NamedType>,
+    ) {
+        if !done.insert(t.name.clone()) {
+            return;
+        }
+        for f in &t.fields {
+            if f.ty == DataType::Record {
+                if let Some(inner) = f.type_ref.as_ref().and_then(|r| d.named_type(&r.name)) {
+                    visit(d, inner, done, out);
+                }
+            }
+        }
+        out.push(t);
+    }
+    let mut done = BTreeSet::new();
+    let mut out = Vec::new();
+    for t in &d.types {
+        visit(d, t, &mut done, &mut out);
+    }
+    out
+}

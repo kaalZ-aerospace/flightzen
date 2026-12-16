@@ -23,7 +23,7 @@
 //! packet name as a prefix. Argument names are scoped to their command and
 //! kept as written; their types get the command name as a prefix when shared.
 
-use super::{defs, num, Def, Item};
+use super::{defs, num, type_order, Def, Item};
 use crate::model::*;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
@@ -419,9 +419,31 @@ fn type_elems(
     extra: &str,
     v13: bool,
     dyn_ref: Option<&str>,
-) -> String {
+) -> (String, String) {
     let mut o = String::new();
     match it.ty {
+        DataType::Record => {
+            let tref = it.type_ref.expect("Record item without type_ref");
+            let agg = agg_name(&tref.name);
+            // A single fixed record needs no array wrapper: the Parameter's
+            // typeRef names the aggregate directly.
+            if tref.count <= 1 && it.length.is_none() {
+                return (String::new(), agg);
+            }
+            // `Vec3[4]` / variable `Vec3`: an ArrayType whose element is the
+            // shared aggregate (XTCE aggregates cannot be array members).
+            let end = match dyn_ref {
+                Some(r) => format!(
+                    "<xtce:DynamicValue>{r}<xtce:LinearAdjustment intercept=\"-1\"/></xtce:DynamicValue>"
+                ),
+                None => format!("<xtce:FixedValue>{}</xtce:FixedValue>", tref.count - 1),
+            };
+            let _ = writeln!(
+                o,
+                "      <xtce:Array{k}Type name=\"{n}_T\" numberOfDimensions=\"1\" arrayTypeRef=\"{agg}\"><xtce:DimensionList><xtce:Dimension><xtce:StartingIndex><xtce:FixedValue>0</xtce:FixedValue></xtce:StartingIndex><xtce:EndingIndex>{end}</xtce:EndingIndex></xtce:Dimension></xtce:DimensionList></xtce:Array{k}Type>"
+            );
+            (o, format!("{n}_T"))
+        }
         DataType::Array(elem, cnt) => {
             let eit = Item {
                 name: it.name,
@@ -464,6 +486,7 @@ fn type_elems(
                 o,
                 "      <xtce:Array{k}Type name=\"{n}_T\" numberOfDimensions=\"1\" arrayTypeRef=\"{n}_E\"><xtce:DimensionList><xtce:Dimension><xtce:StartingIndex><xtce:FixedValue>0</xtce:FixedValue></xtce:StartingIndex><xtce:EndingIndex>{end}</xtce:EndingIndex></xtce:Dimension></xtce:DimensionList></xtce:Array{k}Type>"
             );
+            (o, format!("{n}_T"))
         }
         _ => {
             let (kind, inner, attrs) = type_xml(it, it.ty, v13, dyn_ref);
@@ -471,9 +494,180 @@ fn type_elems(
                 o,
                 "      <xtce:{kind}{k}Type name=\"{n}_T\"{attrs}>{inner}{extra}</xtce:{kind}{k}Type>"
             );
+            (o, format!("{n}_T"))
         }
     }
+}
+
+/// XTCE name of the aggregate type element for a `[[type]]` — `fz_` keeps
+/// it clear of member-derived type names.
+fn agg_name(name: &str) -> String {
+    format!("fz_Agg_{}", xname(name))
+}
+
+/// An `Item` view of a `[[type]]` leaf `Field` for `type_xml` /
+/// `type_elems`: the leaf's own annotations (cal/unit/enum/limits) ride
+/// the named type so the aggregate's `Member typeRef` stays bare.
+fn leaf_item<'d>(d: &'d Dictionary, f: &'d Field) -> Item<'d> {
+    let en = f.endianness.unwrap_or(d.mission.endianness);
+    Item {
+        name: "",
+        offset_bits: 0,
+        ty: f.ty,
+        type_ref: f.type_ref.as_ref(),
+        endianness: en,
+        length: None,
+        terminator: None,
+        cond: None,
+        expr: None,
+        tail: false,
+        calibration: f.calibration.as_ref().and_then(|c| d.resolve(c)),
+        calibration_name: None,
+        unit: f.unit.as_deref(),
+        enumeration: &f.enumeration,
+        limits: f.limits,
+        range: None,
+        default: None,
+        description: None,
+        span_bits: d.member_bits(f.ty, f.type_ref.as_ref()),
+        seq_unit_bits: d.member_seq_unit_bits(f.ty, f.type_ref.as_ref()),
+        cap_units: None,
+    }
+}
+
+/// The `*Type` elements `[[type]]` records need in one type set: named leaf
+/// types first (each aggregate `Member` `typeRef`s one), then the
+/// aggregates themselves in dependency order. Only types reachable from
+/// `defs_`'s record items — plus the record types those types nest — are
+/// emitted, so an unused `[[type]]` stays out of the document.
+fn record_type_set(d: &Dictionary, defs_: &[&Def<'_>], arg: bool, v13: bool) -> String {
+    let mut used: BTreeSet<String> = BTreeSet::new();
+    let mut stack: Vec<String> = defs_
+        .iter()
+        .flat_map(|p| p.items.iter())
+        .filter(|it| it.ty == DataType::Record)
+        .filter_map(|it| it.type_ref.map(|t| t.name.clone()))
+        .collect();
+    while let Some(n) = stack.pop() {
+        if !used.insert(n.clone()) {
+            continue;
+        }
+        if let Some(t) = d.named_type(&n) {
+            for f in &t.fields {
+                if f.ty == DataType::Record {
+                    if let Some(r) = &f.type_ref {
+                        stack.push(r.name.clone());
+                    }
+                }
+            }
+        }
+    }
+    if used.is_empty() {
+        return String::new();
+    }
+    // Leaf wire types keyed by everything `type_xml` emits — type,
+    // endianness and the cal/unit/enum/limits annotations a `[[type]]`
+    // leaf may carry — so two `f32` leaves with different units get
+    // different types.
+    let mut leaves: BTreeMap<String, &Field> = BTreeMap::new();
+    for name in &used {
+        if let Some(t) = d.named_type(name) {
+            for f in &t.fields {
+                if f.ty == DataType::Record {
+                    continue;
+                }
+                let en = f.endianness.unwrap_or(d.mission.endianness);
+                leaves
+                    .entry(format!(
+                        "{}|{en:?}|{:?}|{:?}|{:?}|{:?}",
+                        f.ty, f.calibration, f.unit, f.enumeration, f.limits
+                    ))
+                    .or_insert(f);
+            }
+        }
+    }
+    let leaf_names: BTreeMap<String, String> = leaves
+        .keys()
+        .enumerate()
+        .map(|(i, k)| (k.clone(), format!("fz_L{i}")))
+        .collect();
+    let k = if arg { "Argument" } else { "Parameter" };
+    let mut o = String::new();
+    for (key, f) in &leaves {
+        let ln = &leaf_names[key];
+        let extra = f.limits.as_ref().map(alarm_xml).unwrap_or_default();
+        o.push_str(&type_elems(ln, &leaf_item(d, f), k, &extra, v13, None).0);
+    }
+    for t in type_order(d) {
+        if !used.contains(&t.name) {
+            continue;
+        }
+        let desc = t
+            .description
+            .as_ref()
+            .map(|s| format!(" shortDescription=\"{}\"", esc(s)))
+            .unwrap_or_default();
+        let _ = writeln!(
+            o,
+            "      <xtce:Aggregate{k}Type name=\"{}\"{desc}>",
+            esc(&agg_name(&t.name))
+        );
+        o.push_str("        <xtce:MemberList>\n");
+        for f in &t.fields {
+            let tref = if f.ty == DataType::Record {
+                f.type_ref.as_ref().map(|r| agg_name(&r.name))
+            } else {
+                let en = f.endianness.unwrap_or(d.mission.endianness);
+                leaf_names
+                    .get(&format!(
+                        "{}|{en:?}|{:?}|{:?}|{:?}|{:?}",
+                        f.ty, f.calibration, f.unit, f.enumeration, f.limits
+                    ))
+                    .map(|l| format!("{l}_T"))
+            };
+            let Some(r) = tref else { continue };
+            let anc = f
+                .if_
+                .as_ref()
+                .map(|c| {
+                    format!(
+                        "<xtce:AncillaryDataSet><xtce:AncillaryData name=\"FlightZen:if\">{}</xtce:AncillaryData></xtce:AncillaryDataSet>",
+                        esc(&c.to_string())
+                    )
+                })
+                .unwrap_or_default();
+            let _ = writeln!(
+                o,
+                "          <xtce:Member name=\"{}\" typeRef=\"{r}\">{anc}</xtce:Member>",
+                esc(&xname(&f.name))
+            );
+        }
+        o.push_str("        </xtce:MemberList>\n      </xtce:Aggregate");
+        o.push_str(&format!("{k}Type>\n"));
+    }
     o
+}
+
+/// Whether the item needs an `Array*RefEntry` rather than a plain
+/// `*RefEntry`: any `scalar[N]` array, plus record arrays (`Vec3[4]`,
+/// variable `Vec3`). A single fixed record is scalar-shaped on the wire.
+fn array_entry(it: &Item<'_>) -> bool {
+    it.ty.count().is_some()
+        || (it.ty == DataType::Record
+            && it
+                .type_ref
+                .is_some_and(|t| t.count > 1 || it.length.is_some()))
+}
+
+/// The `*TypeRef` name an item's Parameter/Argument should carry: the
+/// aggregate for a bare record, `{n}_T` for everything else.
+fn type_ref_name(n: &str, it: &Item<'_>) -> String {
+    match it.ty {
+        DataType::Record if it.type_ref.is_some_and(|t| t.count <= 1) && it.length.is_none() => {
+            agg_name(&it.type_ref.unwrap().name)
+        }
+        _ => format!("{n}_T"),
+    }
 }
 
 fn alarm_xml(l: &Limits) -> String {
@@ -659,6 +853,7 @@ fn gen(d: &Dictionary, v13: bool) -> String {
     for b in &hdr_bits {
         o.push_str(&int_type(&format!("fz_U{b}"), *b, false));
     }
+    o.push_str(&record_type_set(d, &tm, false, v13));
     for (di, p) in tm.iter().enumerate() {
         for (ii, it) in p.items.iter().enumerate() {
             let n = &pnames[&(di, ii)];
@@ -667,14 +862,8 @@ fn gen(d: &Dictionary, v13: bool) -> String {
                 .then(|| native_tail(p, it))
                 .flatten()
                 .map(|si| inst_ref(false, &pnames[&(di, si)]));
-            o.push_str(&type_elems(
-                &esc(n),
-                it,
-                "Parameter",
-                &alarm,
-                v13,
-                dyn_ref.as_deref(),
-            ));
+            let (xml, _) = type_elems(&esc(n), it, "Parameter", &alarm, v13, dyn_ref.as_deref());
+            o.push_str(&xml);
         }
     }
     o.push_str("    </xtce:ParameterTypeSet>\n    <xtce:ParameterSet>\n");
@@ -709,19 +898,22 @@ fn gen(d: &Dictionary, v13: bool) -> String {
             // A natively-dynamic array leaves its cap in `FlightZen:cap`.
             let cap = match (v13 && native_tail(p, it).is_some(), it.ty) {
                 (true, DataType::Array(_, c)) => Some(c),
+                (true, DataType::Record) => it.type_ref.map(|t| t.count),
                 _ => None,
             };
             match item_ancillary(&pnames[&(di, ii)], it, cap, v13) {
                 Some(a) => {
                     let _ = writeln!(
                         o,
-                        "      <xtce:Parameter name=\"{n}\" parameterTypeRef=\"{n}_T\"{desc}>{a}</xtce:Parameter>"
+                        "      <xtce:Parameter name=\"{n}\" parameterTypeRef=\"{}\"{desc}>{a}</xtce:Parameter>",
+                        type_ref_name(&n, it)
                     );
                 }
                 None => {
                     let _ = writeln!(
                         o,
-                        "      <xtce:Parameter name=\"{n}\" parameterTypeRef=\"{n}_T\"{desc}/>"
+                        "      <xtce:Parameter name=\"{n}\" parameterTypeRef=\"{}\"{desc}/>",
+                        type_ref_name(&n, it)
                     );
                 }
             }
@@ -791,7 +983,7 @@ fn gen(d: &Dictionary, v13: bool) -> String {
         for i in order {
             let it = &p.items[i];
             let n = esc(&pnames[&(di, i)]);
-            let entry = if it.ty.count().is_some() {
+            let entry = if array_entry(it) {
                 "ArrayParameterRefEntry"
             } else {
                 "ParameterRefEntry"
@@ -824,7 +1016,7 @@ fn gen(d: &Dictionary, v13: bool) -> String {
                     );
                 }
             }
-            cursor = it.offset_bits + it.ty.bits();
+            cursor = u32::try_from(u64::from(it.offset_bits) + it.span_bits).unwrap_or(u32::MAX);
         }
         o.push_str("        </xtce:EntryList>\n");
         let base = if p.secondary_header == SecondaryHeader::PusTmV2 {
@@ -869,6 +1061,7 @@ fn gen(d: &Dictionary, v13: bool) -> String {
         for b in &abits {
             o.push_str(&int_type(&format!("fz_U{b}a"), *b, true));
         }
+        o.push_str(&record_type_set(d, &tc, true, v13));
         // Argument names are scoped to their meta-command's ArgumentList —
         // resolve them up front: a dynamic size inside a type refers to its
         // count argument by that local name.
@@ -893,14 +1086,8 @@ fn gen(d: &Dictionary, v13: bool) -> String {
                     .then(|| native_tail(c, it))
                     .flatten()
                     .map(|si| inst_ref(true, &lnames[di][si]));
-                o.push_str(&type_elems(
-                    &esc(n),
-                    it,
-                    "Argument",
-                    &range,
-                    v13,
-                    dyn_ref.as_deref(),
-                ));
+                let (xml, _) = type_elems(&esc(n), it, "Argument", &range, v13, dyn_ref.as_deref());
+                o.push_str(&xml);
             }
         }
         o.push_str("    </xtce:ArgumentTypeSet>\n    <xtce:MetaCommandSet>\n");
@@ -995,19 +1182,22 @@ fn gen(d: &Dictionary, v13: bool) -> String {
                     }
                     let cap = match (v13 && native_tail(c, it).is_some(), it.ty) {
                         (true, DataType::Array(_, c)) => Some(c),
+                        (true, DataType::Record) => it.type_ref.map(|t| t.count),
                         _ => None,
                     };
                     match item_ancillary(&lnames[ii], it, cap, v13) {
                         Some(a) => {
                             let _ = writeln!(
                                 o,
-                                "          <xtce:Argument name=\"{n}\" argumentTypeRef=\"{t}_T\"{attrs}>{a}</xtce:Argument>"
+                                "          <xtce:Argument name=\"{n}\" argumentTypeRef=\"{}\"{attrs}>{a}</xtce:Argument>",
+                                type_ref_name(&t, it)
                             );
                         }
                         None => {
                             let _ = writeln!(
                                 o,
-                                "          <xtce:Argument name=\"{n}\" argumentTypeRef=\"{t}_T\"{attrs}/>"
+                                "          <xtce:Argument name=\"{n}\" argumentTypeRef=\"{}\"{attrs}/>",
+                                type_ref_name(&t, it)
                             );
                         }
                     }
@@ -1026,7 +1216,7 @@ fn gen(d: &Dictionary, v13: bool) -> String {
             for i in order {
                 let it = &c.items[i];
                 let n = esc(&lnames[i]);
-                let entry = if it.ty.count().is_some() {
+                let entry = if array_entry(it) {
                     "ArrayArgumentRefEntry"
                 } else {
                     "ArgumentRefEntry"
@@ -1057,7 +1247,8 @@ fn gen(d: &Dictionary, v13: bool) -> String {
                         );
                     }
                 }
-                cursor = it.offset_bits + it.ty.bits();
+                cursor =
+                    u32::try_from(u64::from(it.offset_bits) + it.span_bits).unwrap_or(u32::MAX);
             }
             let _ = writeln!(
                 o,

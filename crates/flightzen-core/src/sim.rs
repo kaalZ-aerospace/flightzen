@@ -567,13 +567,21 @@ impl<'d> Sim<'d> {
                             dm.d_default(),
                             dm.d_ty().count().is_none() && !dm.d_ty().is_text(),
                         ) {
-                            return match dm.d_ty() {
+                            let r = match dm.d_ty() {
                                 DataType::Uint(_) | DataType::Int(_) => {
                                     masked_int(d as i64 as u64, dm.d_ty())
                                 }
                                 DataType::F32 => Raw::Float(d as f32 as f64),
                                 _ => Raw::Float(d),
                             };
+                            // The default is the drawn raw: `length`, `if`
+                            // and `expr` sources read it like any other.
+                            if dm.d_ty().scalar().is_some() {
+                                if let Some(v) = r.as_i128() {
+                                    drawn.insert(q.to_string(), v);
+                                }
+                            }
+                            return r;
                         }
                     }
                     let cal = dm.d_cal().and_then(|r| s.dict.resolve(r));

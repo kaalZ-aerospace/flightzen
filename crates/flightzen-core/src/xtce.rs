@@ -56,7 +56,7 @@
 use crate::icd::Imported;
 use crate::model::*;
 use crate::xml::{self, Element};
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -121,6 +121,12 @@ struct Ty {
     leading: Option<u8>,
     /// Size in bits even when the type is unsupported, if XTCE gives it.
     bits: Option<u32>,
+    /// `Aggregate*Type` members — a record `[[type]]` on import.
+    record: Option<Vec<RecMember>>,
+    /// The type's own XTCE name (needed to resolve record spans lazily).
+    name: String,
+    /// `shortDescription` on the type element.
+    desc: Option<String>,
     unsupported: Option<String>,
     endianness: Option<Endianness>,
     calibration: Option<Calibration>,
@@ -128,6 +134,15 @@ struct Ty {
     limits: Option<Limits>,
     range: Option<[f64; 2]>,
     enumeration: Vec<EnumEntry>,
+}
+
+/// One `<Member>` of an `Aggregate*Type`: a record field whose wire type is
+/// another named type (`tref`), with an optional `FlightZen:if` gate.
+#[derive(Debug, Clone)]
+struct RecMember {
+    name: String,
+    tref: String,
+    if_: Option<Cond>,
 }
 
 /// A named item (parameter or argument) with its type name.
@@ -476,7 +491,67 @@ fn resolved<'a>(ty: &'a Ty, item: &Item, d: &'a Defs<'a>) -> Option<(DataType, &
 
 /// Fixed size in bits, resolving arrays through their element type.
 fn fixed_bits(ty: &Ty, item: &Item, d: &Defs<'_>) -> Option<u32> {
-    resolved(ty, item, d).map(|(t, _)| t.bits()).or(ty.bits)
+    resolved(ty, item, d)
+        .map(|(t, _)| t.bits())
+        .or(ty.bits)
+        .or_else(|| named_ty_bits(d, &ty.name, 0))
+}
+
+/// Bit span of a named type, resolving aggregates member-by-member and
+/// arrays through their element — the lazy counterpart of `Ty::bits` for
+/// the shapes that have no single encoding element.
+fn named_ty_bits(d: &Defs<'_>, name: &str, depth: u32) -> Option<u32> {
+    if depth > 32 {
+        return None;
+    }
+    let t = d.types.get(name).or_else(|| d.arg_types.get(name))?;
+    if let Some(members) = &t.record {
+        let mut sum = 0u64;
+        for m in members {
+            sum = sum.checked_add(u64::from(named_ty_bits(d, &m.tref, depth + 1)?))?;
+        }
+        return u32::try_from(sum).ok();
+    }
+    if let Some((elem, cnt)) = &t.array {
+        let e = d.types.get(elem).or_else(|| d.arg_types.get(elem))?;
+        if e.record.is_some() {
+            return named_ty_bits(d, elem, depth + 1).and_then(|b| b.checked_mul(u32::from(*cnt)));
+        }
+        return e.raw.map(|r| r.bits().saturating_mul(u32::from(*cnt)));
+    }
+    t.raw.map(|r| r.bits()).or(t.bits)
+}
+
+/// The dictionary `[[type]]` name an `Aggregate*Type` maps to: our exports
+/// prefix with `fz_Agg_`; foreign aggregates keep their (sanitized) name.
+fn agg_dict_name(xtce_name: &str) -> String {
+    sanitize_name(xtce_name.strip_prefix("fz_Agg_").unwrap_or(xtce_name))
+}
+
+/// `(type name, count)` when `ty_name` resolves to a record — directly or
+/// as a fixed/dynamic array of one — for a parameter/argument item.
+fn record_shape(d: &Defs<'_>, ty_name: &str, item: &Item) -> Option<(String, u16)> {
+    let t = d.types.get(ty_name).or_else(|| d.arg_types.get(ty_name))?;
+    let is_rec = |n: &str| {
+        d.types
+            .get(n)
+            .or_else(|| d.arg_types.get(n))
+            .is_some_and(|e| e.record.is_some())
+    };
+    if t.record.is_some() {
+        return Some((agg_dict_name(ty_name), 1));
+    }
+    if let Some((elem, cnt)) = &t.array {
+        if is_rec(elem) {
+            return Some((agg_dict_name(elem), *cnt));
+        }
+    }
+    if let Some(elem) = &t.array_dyn {
+        if is_rec(elem) {
+            return item.cap.map(|c| (agg_dict_name(elem), c));
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -637,6 +712,9 @@ fn parse_type(t: &Element, cx: &mut Ctx) -> Ty {
         terminator: None,
         leading: None,
         bits: None,
+        record: None,
+        name: name.to_string(),
+        desc: t.attr("shortDescription").map(str::to_string),
         unsupported: None,
         endianness: None,
         calibration: None,
@@ -707,6 +785,40 @@ fn parse_type(t: &Element, cx: &mut Ctx) -> Ty {
             }
             _ => ty.unsupported = Some(format!("{what}: {dims}-dimensional arrays unsupported")),
         }
+        return ty;
+    }
+    if kind == "Aggregate" {
+        let mut members = Vec::new();
+        if let Some(ml) = t.child("MemberList") {
+            for m in ml.children_named("Member") {
+                let (Some(mn), Some(tr)) = (m.attr("name"), m.attr("typeRef")) else {
+                    cx.note(format!("{what}: member without name/typeRef ignored"));
+                    continue;
+                };
+                let if_ = m
+                    .child("AncillaryDataSet")
+                    .and_then(|s| {
+                        s.children_named("AncillaryData")
+                            .find(|a| a.attr("name") == Some("FlightZen:if"))
+                    })
+                    .map(|a| a.text.trim().to_string())
+                    .and_then(|s| match Cond::parse(&s) {
+                        Some(c) => Some(c),
+                        None => {
+                            cx.note(format!(
+                                "{what}: member `{mn}`: malformed `FlightZen:if` `{s}` dropped"
+                            ));
+                            None
+                        }
+                    });
+                members.push(RecMember {
+                    name: mn.to_string(),
+                    tref: short(tr).to_string(),
+                    if_,
+                });
+            }
+        }
+        ty.record = Some(members);
         return ty;
     }
     let int_enc = t.child("IntegerDataEncoding");
@@ -1319,6 +1431,148 @@ fn restricted_octet<'a>(
     })
 }
 
+/// Resolves one aggregate `Member` to a record `Field` plus its bit span.
+/// `mission_en` drops a leaf endianness that merely restates the mission
+/// default, so a round-trip does not sprout explicit `endianness` keys.
+fn member_field(
+    d: &Defs<'_>,
+    m: &RecMember,
+    offset: u32,
+    depth: u32,
+    mission_en: Endianness,
+    cx: &mut Ctx,
+    what: &str,
+) -> Option<(Field, u32)> {
+    let t = d.types.get(&m.tref).or_else(|| d.arg_types.get(&m.tref))?;
+    let base = Field {
+        name: sanitize_name(&m.name),
+        offset_bits: offset,
+        ty: DataType::Uint(1),
+        type_ref: None,
+        endianness: None,
+        length: None,
+        terminator: None,
+        if_: m.if_.clone(),
+        expr: None,
+        calibration: None,
+        unit: None,
+        limits: None,
+        enumeration: Vec::new(),
+        description: None,
+    };
+    if t.record.is_some() {
+        let span = named_ty_bits(d, &m.tref, depth + 1)?;
+        return Some((
+            Field {
+                ty: DataType::Record,
+                type_ref: Some(TypeRef {
+                    name: agg_dict_name(&m.tref),
+                    count: 1,
+                }),
+                ..base
+            },
+            span,
+        ));
+    }
+    if let Some((elem, cnt)) = &t.array {
+        let e = d.types.get(elem).or_else(|| d.arg_types.get(elem))?;
+        if e.record.is_some() {
+            let span = named_ty_bits(d, &m.tref, depth + 1)?;
+            return Some((
+                Field {
+                    ty: DataType::Record,
+                    type_ref: Some(TypeRef {
+                        name: agg_dict_name(elem),
+                        count: *cnt,
+                    }),
+                    ..base
+                },
+                span,
+            ));
+        }
+        let s = e.raw.and_then(DataType::scalar)?;
+        let span = s.dtype().bits().saturating_mul(u32::from(*cnt));
+        return Some((
+            Field {
+                ty: DataType::Array(s, *cnt),
+                endianness: e.endianness.filter(|en| *en != mission_en),
+                calibration: e.calibration.clone().map(CalibrationRef::Inline),
+                unit: e.unit.clone(),
+                limits: e.limits,
+                enumeration: e.enumeration.clone(),
+                ..base
+            },
+            span,
+        ));
+    }
+    if t.array_dyn.is_some() {
+        cx.note(format!(
+            "{what}: member `{}` has a dynamic array bound; `[[type]]` members must be fixed-width",
+            m.name
+        ));
+        return None;
+    }
+    let raw = t.raw?;
+    Some((
+        Field {
+            ty: raw,
+            endianness: t.endianness.filter(|en| *en != mission_en),
+            calibration: t.calibration.clone().map(CalibrationRef::Inline),
+            unit: t.unit.clone(),
+            limits: t.limits,
+            enumeration: t.enumeration.clone(),
+            ..base
+        },
+        raw.bits(),
+    ))
+}
+
+/// The `[[type]]` records an XTCE document declares: every `Aggregate*Type`
+/// in either type set, parameter-side first so a shared name keeps its
+/// first definition (matching `insert_unique`).
+fn build_types(d: &Defs<'_>, mission_en: Endianness, cx: &mut Ctx) -> Vec<NamedType> {
+    let mut aggs: Vec<(&String, &Ty)> = d
+        .types
+        .iter()
+        .chain(d.arg_types.iter())
+        .filter(|(_, t)| t.record.is_some())
+        .collect();
+    aggs.sort_by(|a, b| a.0.cmp(b.0));
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (xtce_name, ty) in aggs {
+        let dict_name = agg_dict_name(xtce_name);
+        if !seen.insert(dict_name.clone()) {
+            cx.note(format!(
+                "type `{dict_name}` is defined by more than one aggregate; the first is used"
+            ));
+            continue;
+        }
+        let members = ty.record.clone().unwrap_or_default();
+        let what = format!("type `{xtce_name}`");
+        let mut fields = Vec::new();
+        let mut off = 0u32;
+        for m in &members {
+            match member_field(d, m, off, 0, mission_en, cx, &what) {
+                Some((f, span)) => {
+                    off += span;
+                    fields.push(f);
+                }
+                None => cx.note(format!(
+                    "{what}: member `{}` skipped (type `{}` unresolved)",
+                    m.name, m.tref
+                )),
+            }
+        }
+        out.push(NamedType {
+            name: dict_name,
+            fields,
+            description: ty.desc.clone(),
+        });
+    }
+    out
+}
+
 fn field_from(p: &Placed, origin: u32, item: &Item, raw: DataType, ty: &Ty) -> Field {
     Field {
         name: item
@@ -1483,6 +1737,47 @@ fn import_packets(
                     "packet `{name}`: field `{}` skipped (dynamic array has no declared bound; needs FlightZen:cap)",
                     p.name
                 ));
+                continue;
+            }
+            if let Some((tname, count)) = record_shape(d, &item.ty, item) {
+                fields.push(Field {
+                    name: item
+                        .fz_name
+                        .clone()
+                        .unwrap_or_else(|| sanitize_name(&p.name)),
+                    offset_bits: p.start - origin,
+                    ty: DataType::Record,
+                    type_ref: Some(TypeRef { name: tname, count }),
+                    endianness: None,
+                    length: item.length.clone().or_else(|| {
+                        ty.dyn_src.clone().map(|s| {
+                            let n = d
+                                .params
+                                .get(&s)
+                                .and_then(|i| i.fz_name.clone())
+                                .unwrap_or(s);
+                            LenSource::Member(sanitize_name(&n))
+                        })
+                    }),
+                    terminator: None,
+                    if_: item.fz_cond.clone().or_else(|| {
+                        p.cond.as_ref().map(|c| Cond {
+                            member: d
+                                .params
+                                .get(&c.member)
+                                .and_then(|i| i.fz_name.clone())
+                                .unwrap_or_else(|| sanitize_name(&c.member)),
+                            op: c.op,
+                            value: c.value,
+                        })
+                    }),
+                    expr: None,
+                    calibration: None,
+                    unit: None,
+                    limits: None,
+                    enumeration: Vec::new(),
+                    description: item.description.clone(),
+                });
                 continue;
             }
             match resolved(ty, item, d) {
@@ -1893,6 +2188,45 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
                 ));
                 continue;
             }
+            if let Some((tname, count)) = record_shape(d, &item.ty, item) {
+                args.push(Argument {
+                    name: item
+                        .fz_name
+                        .clone()
+                        .unwrap_or_else(|| sanitize_name(&p.name)),
+                    offset_bits: p.start - origin,
+                    ty: DataType::Record,
+                    type_ref: Some(TypeRef { name: tname, count }),
+                    endianness: None,
+                    length: item.length.clone().or_else(|| {
+                        ty.dyn_src.clone().map(|s| {
+                            let n = args_decl
+                                .get(&s)
+                                .and_then(|(i, _)| i.fz_name.clone())
+                                .unwrap_or(s);
+                            LenSource::Member(sanitize_name(&n))
+                        })
+                    }),
+                    terminator: None,
+                    if_: item.fz_cond.clone().or_else(|| {
+                        p.cond.as_ref().map(|c| Cond {
+                            member: args_decl
+                                .get(&c.member)
+                                .and_then(|(i, _)| i.fz_name.clone())
+                                .unwrap_or_else(|| sanitize_name(&c.member)),
+                            op: c.op,
+                            value: c.value,
+                        })
+                    }),
+                    calibration: None,
+                    unit: None,
+                    range: None,
+                    enumeration: Vec::new(),
+                    default: None,
+                    description: item.description.clone(),
+                });
+                continue;
+            }
             let Some((raw, atty)) = resolved(&ty, item, d) else {
                 cx.note(format!(
                     "command `{name}`: argument `{}` skipped (array element type unresolved)",
@@ -2018,6 +2352,8 @@ pub fn import(text: &str, opts: XtceOptions) -> Result<Imported, XtceError> {
     let mut cx = Ctx { notes: Vec::new() };
     let mut d = Defs::default();
     collect(&root, &mut d, &mut cx);
+    let mission_en = opts.endianness.unwrap_or(Endianness::Big);
+    let types = build_types(&d, mission_en, &mut cx);
     let packets = import_packets(&d, opts.time_code.as_ref(), &mut cx)?;
     let commands = import_commands(&d, &mut cx)?;
     let xtce_version = root.child("Header").and_then(|h| h.attr("version"));
@@ -2044,14 +2380,14 @@ pub fn import(text: &str, opts: XtceOptions) -> Result<Imported, XtceError> {
             mission: Mission {
                 name,
                 version,
-                endianness: opts.endianness.unwrap_or(Endianness::Big),
+                endianness: mission_en,
                 time_code: opts.time_code,
                 spacecraft_id: None,
                 frame: None,
                 description: description(&root),
             },
             calibrations: Vec::new(),
-            types: Vec::new(),
+            types,
             packets,
             commands,
             signature: None,

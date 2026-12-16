@@ -1,6 +1,6 @@
 //! Python module generation. See the [module docs](super).
 
-use super::{comment, defs, eng_leaves, ident, num, unit_ident, Def, Item};
+use super::{comment, defs, eng_leaves, ident, num, type_order, unit_ident, Def, Item};
 use crate::model::*;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
@@ -672,34 +672,6 @@ fn field_names(nt: &NamedType) -> Vec<String> {
         .iter()
         .map(|f| ident(&f.name, PY_KEYWORDS, &mut taken))
         .collect()
-}
-
-/// `[[type]]`s in dependency order — a type's record members first.
-fn type_order(d: &Dictionary) -> Vec<&NamedType> {
-    fn visit<'a>(
-        d: &'a Dictionary,
-        t: &'a NamedType,
-        done: &mut BTreeSet<String>,
-        out: &mut Vec<&'a NamedType>,
-    ) {
-        if !done.insert(t.name.clone()) {
-            return;
-        }
-        for f in &t.fields {
-            if f.ty == DataType::Record {
-                if let Some(inner) = f.type_ref.as_ref().and_then(|r| d.named_type(&r.name)) {
-                    visit(d, inner, done, out);
-                }
-            }
-        }
-        out.push(t);
-    }
-    let mut done = BTreeSet::new();
-    let mut out = Vec::new();
-    for t in &d.types {
-        visit(d, t, &mut done, &mut out);
-    }
-    out
 }
 
 /// A record leaf's `if` condition as a Python expression over `data`:
