@@ -103,14 +103,17 @@ Ordered by dependency; each item must keep the harness green.
   16-bit SCID, 0–7-octet VC counts, TFDZ construction rules, truncated
   frames, Proximity-1 CRC-32). `decode`/`verify`/`explain`/`sim --frames`
   cover all four through a protocol-neutral packet extractor.
-- ~~npm packaging, MCP server,~~ flown-mission heritage.
+- ~~npm packaging, MCP server, flown-mission heritage.~~
   *npm shipped:* the `flightzen` package is the WASM build of
   flightzen-core — `lint`/`decode`/`explain`/`diff`/`fmt`/`gen` as plain-JSON
   JS calls in Node ≥ 18 or a browser, plus an `npx flightzen` shim;
   `npm.yml` publishes via npm trusted publishing (manual dispatch, like
   `pypi.yml`). *MCP shipped:* `flightzen-mcp` (in the same package) puts
   those tools in agent hosts over MCP stdio — zero-dep NDJSON-RPC,
-  `docs/mcp.md`.
+  `docs/mcp.md`. *Heritage shipped:* `docs/heritage.md` records the flown
+  lineage of the formats FlightZen handles — cFE/cFS (40+ NASA missions
+  since LRO), F Prime (Ingenuity and JPL CubeSats), CCSDS links and PUS-C —
+  sourced, with disclaimers about what it does not claim.
 
 ## Do not build
 

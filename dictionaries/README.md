@@ -39,3 +39,7 @@ flightzen import fixtures/fprime/fpp/FirstTopTopologyDictionary.json
 
 CI lints every `dictionaries/*.flightzen` file (`lint` in
 `crates/flightzen-core/tests/dictionaries.rs`).
+
+The flight heritage behind these formats — cFE/cFS missions, F Prime on
+Ingenuity, the CCSDS/PUS lineage — is recorded in
+[docs/heritage.md](../docs/heritage.md).

@@ -14,6 +14,12 @@ All notable changes to FlightZen. The format follows [Keep a Changelog](https://
   2025-06-18; dictionaries and data travel as strings so it runs under any
   host sandbox. Covered by `npm/mcp-smoke.mjs` in `scripts/build-npm.sh`;
   documented in `docs/mcp.md`.
+- **`docs/heritage.md`**: the flown-mission heritage behind the formats
+  FlightZen reads and writes — cFE/cFS (LRO 2009, GPM 2014, 40+ NASA
+  missions), F Prime (Ingenuity Mars Helicopter, RapidScat, ASTERIA,
+  Lunar Flashlight, NEA Scout), the four CCSDS link protocols and PUS-C —
+  with sources, and the honest disclaimers (the tool has not flown; the
+  curated dictionaries are the public reference sheets, not flight ICDs).
 - **`dictionaries/`**: the curated dictionary set — `cfe.flightzen` (NASA cFE ES + TIME packets, imported from the vendored Apache-2.0 EDS sheets), `fprime-ref.flightzen` (the FPP reference topology dictionary, Apache-2.0) and `pus-services.flightzen` (a hand-written PUS-C services skeleton: S1 reports, S3 housekeeping, S8 functions, S17 test). `dictionaries/README.md` states the curation policy (provenance in every header; faithful to source including its gaps; skeletons marked) and a test lints every file.
 - **Importer completeness for arrays and strings.** The EDS, F Prime and C-header importers predated `scalar[N]`/`string[N]` and expanded or skipped what the model can now hold; they now emit it: an `ArrayDataType`/FPP `array`/C `type m[N]` of a scalar element becomes one `scalar[N]` field (C multi-dimension members fold flat; `enum`/`bool` elements keep their states), an EDS `StringDataType` and a C `char s[N]` become `string[N]`, and an F Prime `string` becomes a `FwSizeStoreType` count member plus a `length`-counted `string[N]` — after which nothing can be placed, since the wire size is the count (members after it are reported skipped in a note). Non-scalar array elements still expand up to 64 elements, then keep their space with a note.
 
