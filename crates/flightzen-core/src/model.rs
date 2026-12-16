@@ -18,6 +18,7 @@
 //!   overwritten.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -80,6 +81,43 @@ impl Dictionary {
         self.packets.iter().map(|p| p.fields.len()).sum()
     }
 
+    /// Drops `[[type]]` records no packet or command member reaches —
+    /// importers can register a type while laying out a member that is
+    /// later skipped. Transitive: a referenced type's own record members
+    /// keep their types alive.
+    pub fn retain_reachable_types(&mut self) {
+        let mut keep: BTreeSet<String> = BTreeSet::new();
+        let mut stack: Vec<String> = Vec::new();
+        let mut seed = |r: &Option<TypeRef>| {
+            if let Some(t) = r {
+                stack.push(t.name.clone());
+            }
+        };
+        for p in &self.packets {
+            for f in &p.fields {
+                seed(&f.type_ref);
+            }
+        }
+        for c in &self.commands {
+            for a in &c.args {
+                seed(&a.type_ref);
+            }
+        }
+        while let Some(n) = stack.pop() {
+            if !keep.insert(n.clone()) {
+                continue;
+            }
+            if let Some(t) = self.named_type(&n) {
+                for f in &t.fields {
+                    if let Some(r) = &f.type_ref {
+                        stack.push(r.name.clone());
+                    }
+                }
+            }
+        }
+        self.types.retain(|t| keep.contains(&t.name));
+    }
+
     /// Looks up a `[[type]]` by name.
     pub fn named_type(&self, name: &str) -> Option<&NamedType> {
         self.types.iter().find(|t| t.name == name)
@@ -91,11 +129,13 @@ impl Dictionary {
     /// are a load error, so the recursion always terminates.
     pub fn type_span(&self, name: &str) -> Option<u64> {
         self.named_type(name).map(|t| {
-            t.fields
-                .iter()
-                .map(|f| f.offset_bits as u64 + self.member_bits(f.ty, f.type_ref.as_ref()))
-                .max()
-                .unwrap_or(0)
+            t.size_bits.unwrap_or_else(|| {
+                t.fields
+                    .iter()
+                    .map(|f| f.offset_bits as u64 + self.member_bits(f.ty, f.type_ref.as_ref()))
+                    .max()
+                    .unwrap_or(0)
+            })
         })
     }
 
@@ -615,6 +655,10 @@ pub struct NamedType {
     pub name: String,
     pub fields: Vec<Field>,
     pub description: Option<String>,
+    /// Wire span in bits when it exceeds the last member's end — tail
+    /// padding an importer knows about (C alignment, a trailing EDS
+    /// `PaddingEntry`). `None` means "max member end".
+    pub size_bits: Option<u64>,
 }
 
 /// A member's reference to a `[[type]]`: `type = "Vec3"` is `count: 1`,

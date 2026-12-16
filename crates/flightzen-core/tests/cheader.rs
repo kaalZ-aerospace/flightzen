@@ -7,7 +7,6 @@ use flightzen_core::cheader::{import, CHeaderOptions};
 use flightzen_core::decode::{Decoder, Event};
 use flightzen_core::eds::Source;
 use flightzen_core::{dict, hex, lint, DataType, Dictionary, Endianness, Scalar, SecondaryHeader};
-use std::collections::BTreeMap;
 
 const EPS_H: &str = include_str!("../../../fixtures/c/kz-sim-1-eps.h");
 const MINI_H: &str = include_str!("../../../fixtures/c/kz-mini.h");
@@ -71,27 +70,60 @@ fn imports_the_annotated_structs() {
         f("batt_temp").description.as_deref(),
         Some("raw thermistor count")
     );
-    assert_eq!(f("sa_7_current").unit.as_deref(), Some("mA"));
+    // `SaString_t sa[8]` is a record array; its members live in `[[type]]`.
+    let sa = f("sa");
+    assert_eq!(sa.ty, DataType::Record);
+    assert_eq!(
+        sa.type_ref.as_ref().map(|t| (t.name.as_str(), t.count)),
+        Some(("SaString_t", 8))
+    );
+    let sa_t = d
+        .types
+        .iter()
+        .find(|t| t.name == "SaString_t")
+        .expect("SaString_t type");
+    assert_eq!(sa_t.fields.len(), 2);
+    assert_eq!(sa_t.fields[0].unit.as_deref(), Some("mV"));
     let diags = lint::lint(&d);
     assert_eq!(lint::error_count(&diags), 0, "{diags:?}");
     let text = dict::to_string(&d);
     assert_eq!(dict::to_string(&dict::from_str(&text).unwrap()), text);
 }
 
-/// Every field as (offset, type, enum labels), in offset order.
+/// Every leaf as (offset, type, enum labels), in offset order — record
+/// members expanded through their `[[type]]` so a dictionary with and
+/// without records compares bit-for-bit.
 fn layout(d: &Dictionary) -> Vec<(u32, DataType, Vec<String>)> {
+    fn walk(
+        d: &Dictionary,
+        members: &[flightzen_core::Field],
+        base: u32,
+        out: &mut Vec<(u32, DataType, Vec<String>)>,
+    ) {
+        for f in members {
+            if let Some(tref) = &f.type_ref {
+                let t = d.named_type(&tref.name).expect("record type");
+                let span = d.type_span(&t.name).expect("record span") as u32;
+                for i in 0..tref.count.max(1) {
+                    walk(
+                        d,
+                        &t.fields,
+                        base + f.offset_bits + u32::from(i) * span,
+                        out,
+                    );
+                }
+            } else {
+                out.push((
+                    base + f.offset_bits,
+                    f.ty,
+                    f.enumeration.iter().map(|e| e.label.clone()).collect(),
+                ));
+            }
+        }
+    }
     let p = d.packets.iter().find(|p| p.name == "EPS_HK").unwrap();
-    let mut v: Vec<_> = p
-        .fields
-        .iter()
-        .map(|f| {
-            (
-                f.offset_bits,
-                f.ty,
-                f.enumeration.iter().map(|e| e.label.clone()).collect(),
-            )
-        })
-        .collect();
+    let mut v = Vec::new();
+    walk(d, &p.fields, 0, &mut v);
     v.sort_by_key(|x| x.0);
     v
 }
@@ -103,14 +135,10 @@ fn eps_layout_matches_the_reference_bit_for_bit() {
     assert_eq!(layout(&d), layout(&reference));
 }
 
-/// Raw values and states of EPS_HK packets, keyed by field offset.
-fn eps_values(d: &Dictionary) -> Vec<BTreeMap<u32, String>> {
-    let p = d.packets.iter().find(|p| p.name == "EPS_HK").unwrap();
-    let offset: BTreeMap<&str, u32> = p
-        .fields
-        .iter()
-        .map(|f| (f.name.as_str(), f.offset_bits))
-        .collect();
+/// Raw values and states of EPS_HK packets, in decode order — record
+/// leaves (`sa[0].voltage`) and flat fields (`sa_0_voltage`) emit the same
+/// sequence, so the two representations compare directly.
+fn eps_values(d: &Dictionary) -> Vec<Vec<String>> {
     let bytes = hex::decode(NOMINAL).unwrap();
     let mut dec = Decoder::new(d);
     dec.decode_packets(&bytes)
@@ -122,10 +150,7 @@ fn eps_values(d: &Dictionary) -> Vec<BTreeMap<u32, String>> {
         .map(|pk| {
             pk.values
                 .iter()
-                .filter_map(|v| {
-                    let o = offset.get(v.name.as_ref())?;
-                    Some((*o, format!("{:?}", (&v.raw, v.state))))
-                })
+                .map(|v| format!("{:?}", (&v.raw, v.state)))
                 .collect()
         })
         .collect()
@@ -171,7 +196,27 @@ fn natural_alignment_and_little_endian_bit_fields() {
     assert_eq!(at("temp"), (64, DataType::Int(16)));
     // `cell_t cells[4]` folds into one `u16[4]` array.
     assert_eq!(at("cells"), (80, DataType::Array(Scalar::Uint(16), 4)));
-    assert_eq!(at("rate_z"), (208, DataType::F32));
+    // `struct vec3 rate` is a `vec3` record at the same offset.
+    assert_eq!(at("rate"), (144, DataType::Record));
+    let rate = p
+        .fields
+        .iter()
+        .find(|f| f.name == "rate")
+        .unwrap()
+        .type_ref
+        .as_ref()
+        .unwrap()
+        .name
+        .clone();
+    assert_eq!(rate, "vec3");
+    let vec3 = r
+        .dictionary
+        .types
+        .iter()
+        .find(|t| t.name == "vec3")
+        .expect("vec3 type");
+    assert_eq!(vec3.fields.len(), 3);
+    assert!(vec3.fields.iter().all(|f| f.ty == DataType::F32));
     assert_eq!(at("mode"), (240, DataType::Int(32)));
     // `char label[8]` is a fixed string; `big` is a `u8[100]` array.
     assert_eq!(at("label"), (272, DataType::Text(8)));
@@ -266,4 +311,17 @@ fn truncated_headers_never_panic() {
             }
         }
     }
+}
+
+#[test]
+fn flatten_keeps_joined_names() {
+    let mut opts = kz_opts();
+    opts.flatten = true;
+    let r = import(&[src("kz-sim-1-eps.h", EPS_H)], opts).unwrap();
+    let d = &r.dictionary;
+    assert!(d.types.is_empty());
+    let p = d.packets.iter().find(|p| p.name == "EPS_HK").unwrap();
+    // The v0.3 `_`-joined member names.
+    assert!(p.fields.iter().any(|f| f.name == "sa_0_voltage"));
+    assert!(p.fields.iter().any(|f| f.name == "sa_7_current"));
 }

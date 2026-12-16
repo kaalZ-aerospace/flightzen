@@ -750,6 +750,9 @@ fn named_type(v: &Value, i: usize) -> R<NamedType> {
         name,
         fields,
         description: o.str_("description")?,
+        size_bits: o
+            .int("size_bits", 1, i64::from(u32::MAX))?
+            .map(|v| v as u64),
     })
 }
 
@@ -887,7 +890,7 @@ fn command(v: &Value, i: usize) -> R<Command> {
     })
 }
 
-const TYPE_KEYS: &[&str] = &["name", "description", "field"];
+const TYPE_KEYS: &[&str] = &["name", "description", "size_bits", "field"];
 const ROOT_KEYS: &[&str] = &[
     "mission",
     "calibration",
@@ -1366,6 +1369,17 @@ pub fn to_string(d: &Dictionary) -> String {
         w.out.push_str("\n[[type]]\n");
         w.s("name", &t.name);
         w.opt_s("description", &t.description);
+        // `size_bits` only when it says more than the members do —
+        // trailing padding an importer knows about.
+        let natural = t
+            .fields
+            .iter()
+            .map(|f| f.offset_bits as u64 + d.member_bits(f.ty, f.type_ref.as_ref()))
+            .max()
+            .unwrap_or(0);
+        if t.size_bits.is_some_and(|b| b > natural) {
+            w.kv("size_bits", t.size_bits.unwrap());
+        }
         for f in &t.fields {
             w.indent = "";
             w.out.push_str("\n  [[type.field]]\n");

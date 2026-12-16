@@ -42,7 +42,7 @@ use crate::eds::MAX_EXPANDED_ARRAY;
 use crate::icd::Imported;
 use crate::json::{self, Value};
 use crate::model::*;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -78,6 +78,9 @@ fn err<T>(message: impl Into<String>) -> Result<T, FprimeError> {
 pub struct FprimeOptions {
     pub name: Option<String>,
     pub version: Option<Version>,
+    /// Keep the pre-`[[type]]` `member_member` names instead of emitting
+    /// record types (deprecated emission, kept for one release).
+    pub flatten: bool,
 }
 
 /// Deepest alias / struct / array nesting followed.
@@ -89,6 +92,16 @@ struct Ctx<'a> {
     bool_false: i64,
     size_store_bits: u32,
     notes: Vec<String>,
+    flatten: bool,
+    /// `qualifiedName` → (dictionary type name, span in bits) for structs
+    /// already laid out as `[[type]]` records.
+    record_types: BTreeMap<String, (String, u64)>,
+    /// Struct qualified names currently being laid out (cycle guard).
+    record_busy: BTreeSet<String>,
+    /// Dictionary type names already taken.
+    record_names: BTreeSet<String>,
+    /// `[[type]]` records emitted so far, in discovery order.
+    record_list: Vec<NamedType>,
 }
 
 impl Ctx<'_> {
@@ -153,6 +166,105 @@ impl Layout<'_, '_> {
             description: d,
         });
         self.cursor = self.cursor.saturating_add(ty.bits());
+    }
+
+    /// A record member: `name` is the member's own name; the span comes
+    /// from the already-laid-out type.
+    fn push_record(
+        &mut self,
+        name: &str,
+        ty_name: String,
+        count: u16,
+        span: u64,
+        d: Option<String>,
+    ) {
+        self.slots.push(Slot {
+            name: sanitize_name(name),
+            offset_bits: self.cursor,
+            ty: DataType::Record,
+            type_ref: Some(TypeRef {
+                name: ty_name,
+                count,
+            }),
+            length: None,
+            enumeration: Vec::new(),
+            description: d,
+        });
+        self.cursor = self.cursor.saturating_add((span * count as u64) as u32);
+    }
+
+    /// Lays out an FPP `struct` as a `[[type]]`: members keep their bare
+    /// names, nested structs become record members of their own types.
+    /// `Ok(None)` when a member has no fixed wire size (a string) — the
+    /// caller then falls back to flattened placement, which truncates at
+    /// the same member. Memoized per qualified name.
+    fn record_type(
+        &mut self,
+        tname: &str,
+        def: &Value,
+        depth: usize,
+    ) -> Result<Option<(String, u64)>, FprimeError> {
+        if let Some((n, span)) = self.cx.record_types.get(tname) {
+            return Ok(Some((n.clone(), *span)));
+        }
+        if !self.cx.record_busy.insert(tname.to_string()) {
+            return err(format!("struct `{tname}` nests inside itself"));
+        }
+        let base = sanitize_name(tname);
+        let mut dict_name = base.clone();
+        let mut k = 2;
+        while !self.cx.record_names.insert(dict_name.clone()) {
+            dict_name = format!("{base}_{k}");
+            k += 1;
+        }
+        let res = (|| -> Result<Option<(Vec<Slot>, u64)>, FprimeError> {
+            let mut members: Vec<(u64, &str, &Value)> = Vec::new();
+            for (m, v) in def.get("members").and_then(Value::as_object).unwrap_or(&[]) {
+                let Some(i) = v.get("index").and_then(Value::as_u64) else {
+                    return err(format!("struct `{tname}`: member `{m}` has no index"));
+                };
+                members.push((i, m, v));
+            }
+            members.sort_by_key(|(i, _, _)| *i);
+            let mut sub = Layout {
+                cx: &mut *self.cx,
+                owner: tname.to_string(),
+                cursor: 0,
+                slots: Vec::new(),
+            };
+            for (_, m, v) in members {
+                let Some(t) = v.get("type") else {
+                    return err(format!("struct `{tname}`: member `{m}` has no type"));
+                };
+                let placed = match v.get("size").and_then(Value::as_u64) {
+                    Some(n) => sub.array(m, n, t, depth + 1)?,
+                    None => sub.place(m, t, annotation(v), depth + 1)?,
+                };
+                if let Placed::Variable = placed {
+                    return Ok(None);
+                }
+            }
+            Ok(Some((core::mem::take(&mut sub.slots), sub.cursor as u64)))
+        })();
+        self.cx.record_busy.remove(tname);
+        let (slots, span) = match res? {
+            Some(x) => x,
+            None => {
+                self.cx.record_names.remove(&dict_name);
+                return Ok(None);
+            }
+        };
+        let fields = slots.into_iter().map(to_field).collect();
+        self.cx
+            .record_types
+            .insert(tname.to_string(), (dict_name.clone(), span));
+        self.cx.record_list.push(NamedType {
+            name: dict_name.clone(),
+            fields,
+            description: annotation(def),
+            size_bits: Some(span),
+        });
+        Ok(Some((dict_name, span)))
     }
 
     /// Lays out one value of type `desc` (a type descriptor) named `name`.
@@ -264,6 +376,16 @@ impl Layout<'_, '_> {
                 self.array(name, n, elem, depth)
             }
             "struct" => {
+                // A struct is a `[[type]]` record — unless `--flatten`
+                // keeps the old `member_member` inlining, or a member has
+                // no fixed wire size (then flattening truncates the same
+                // way it always did).
+                if !self.cx.flatten {
+                    if let Some((dict_name, span)) = self.record_type(tname, def, depth)? {
+                        self.push_record(name, dict_name, 1, span, description);
+                        return Ok(Placed::Fixed);
+                    }
+                }
                 let mut members: Vec<(u64, &str, &Value)> = Vec::new();
                 for (m, v) in def.get("members").and_then(Value::as_object).unwrap_or(&[]) {
                     let Some(i) = v.get("index").and_then(Value::as_u64) else {
@@ -344,6 +466,33 @@ impl Layout<'_, '_> {
         }
     }
 
+    /// The struct definition an array element resolves to, following
+    /// alias chains — `Ok(None)` for scalar, enum and other elements.
+    fn struct_of(
+        &self,
+        desc: &Value,
+        depth: usize,
+    ) -> Result<Option<(String, Value)>, FprimeError> {
+        if depth > MAX_TYPE_DEPTH {
+            return err("array: types nest too deeply (alias loop?)");
+        }
+        if desc.get("kind").and_then(Value::as_str) != Some("qualifiedIdentifier") {
+            return Ok(None);
+        }
+        let tname = desc.get("name").and_then(Value::as_str).unwrap_or("");
+        let Some(def) = self.cx.types.get(tname).copied() else {
+            return err(format!("array element: type `{tname}` is not defined"));
+        };
+        match def.get("kind").and_then(Value::as_str).unwrap_or("") {
+            "alias" => match def.get("type") {
+                Some(t) => self.struct_of(t, depth + 1),
+                None => err(format!("alias `{tname}` has no type")),
+            },
+            "struct" => Ok(Some((tname.to_string(), def.clone()))),
+            _ => Ok(None),
+        }
+    }
+
     fn array(
         &mut self,
         name: &str,
@@ -351,6 +500,26 @@ impl Layout<'_, '_> {
         elem: &Value,
         depth: usize,
     ) -> Result<Placed, FprimeError> {
+        // A member-position array of structs is a record array:
+        // `type = "Name[N]"` on one field.
+        if !self.cx.flatten {
+            if let Some((stname, sdef)) = self.struct_of(elem, depth + 1)? {
+                if let Some((dict_name, span)) = self.record_type(&stname, &sdef, depth + 1)? {
+                    if n <= u16::MAX as u64 {
+                        self.push_record(name, dict_name, n as u16, span, None);
+                    } else {
+                        self.cx.note(format!(
+                            "{}: array `{name}` ({n} elements) skipped; a field holds at most 65 535 elements",
+                            self.owner
+                        ));
+                        self.cursor = self
+                            .cursor
+                            .saturating_add((span * n).min(u64::from(u32::MAX)) as u32);
+                    }
+                    return Ok(Placed::Fixed);
+                }
+            }
+        }
         // A scalar element is one `scalar[N]` field.
         if let Some((s, en)) = self.scalar_elem(elem, depth + 1)? {
             let each = DataType::Array(s, 1).bits() as u64;
@@ -536,6 +705,11 @@ pub fn import(text: &str, opts: FprimeOptions) -> Result<Imported, FprimeError> 
         bool_false: constant(&root, "FW_SERIALIZE_FALSE_VALUE").unwrap_or(0),
         size_store_bits: 16,
         notes: Vec::new(),
+        flatten: opts.flatten,
+        record_types: BTreeMap::new(),
+        record_busy: BTreeSet::new(),
+        record_names: BTreeSet::new(),
+        record_list: Vec::new(),
     };
     for t in root
         .get("typeDefinitions")
@@ -762,7 +936,7 @@ pub fn import(text: &str, opts: FprimeOptions) -> Result<Imported, FprimeError> 
                         name: s.name,
                         offset_bits: s.offset_bits,
                         ty: s.ty,
-                        type_ref: None,
+                        type_ref: s.type_ref,
                         endianness: None,
                         length: s.length,
                         terminator: None,
@@ -833,24 +1007,26 @@ pub fn import(text: &str, opts: FprimeOptions) -> Result<Imported, FprimeError> 
         .and_then(Value::as_str)
         .map(|v| format!("Imported from an F Prime {v} JSON dictionary"));
 
-    Ok(Imported {
-        dictionary: Dictionary {
-            imports: Vec::new(),
-            mission: Mission {
-                name,
-                version,
-                endianness: Endianness::Big,
-                time_code: None,
-                spacecraft_id: None,
-                frame: None,
-                description,
-            },
-            calibrations: Vec::new(),
-            types: Vec::new(),
-            packets,
-            commands,
-            signature: None,
+    let mut dictionary = Dictionary {
+        imports: Vec::new(),
+        mission: Mission {
+            name,
+            version,
+            endianness: Endianness::Big,
+            time_code: None,
+            spacecraft_id: None,
+            frame: None,
+            description,
         },
+        calibrations: Vec::new(),
+        types: core::mem::take(&mut cx.record_list),
+        packets,
+        commands,
+        signature: None,
+    };
+    dictionary.retain_reachable_types();
+    Ok(Imported {
+        dictionary,
         notes: cx.notes,
     })
 }

@@ -590,7 +590,7 @@ fn import_c_header_then_lint() {
     assert_eq!(o.status.code(), Some(0), "{err}");
     assert!(!err.contains("conditionals"), "{err}");
     assert!(
-        err.contains("imported 1 packets (48 parameters), 1 commands; lint: 0 error(s)"),
+        err.contains("imported 1 packets (33 parameters), 1 commands; lint: 0 error(s)"),
         "{err}"
     );
     let l = fz(&["lint", out.to_str().unwrap()]);

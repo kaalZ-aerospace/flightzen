@@ -753,6 +753,7 @@ fn cmd_import(mut a: Args) -> CliResult {
     };
     let sheet = a.value(&["--sheet"])?;
     let out = a.value(&["-o", "--output"])?;
+    let flatten = a.flag(&["--flatten"]);
     let mut defines = std::collections::BTreeMap::new();
     for d in a.values(&["--define"])? {
         let (k, v) = d
@@ -816,6 +817,12 @@ fn cmd_import(mut a: Args) -> CliResult {
     if !defines.is_empty() && !is_xml {
         return Err(usage_err("--define is only used for EDS"));
     }
+    let is_eds = is_xml && xml_root(path)? != "SpaceSystem";
+    if flatten && !is_eds && !is_json && !is_c {
+        return Err(usage_err(
+            "--flatten is only used for EDS, F Prime and C headers",
+        ));
+    }
     let imported = if is_c {
         let texts = pos
             .iter()
@@ -834,15 +841,17 @@ fn cmd_import(mut a: Args) -> CliResult {
             time_code,
             packets,
             commands,
+            flatten,
         };
         cheader::import(&sources, opts).map_err(|e| input_err(e.to_string()))?
     } else if is_json {
         let opts = fprime::FprimeOptions {
             name: mission,
             version,
+            flatten,
         };
         fprime::import(&read_text(path)?, opts).map_err(|e| input_err(format!("{path}: {e}")))?
-    } else if is_xml && xml_root(path)? != "SpaceSystem" {
+    } else if is_eds {
         let texts = pos
             .iter()
             .map(|p| read_text(p))
@@ -857,6 +866,7 @@ fn cmd_import(mut a: Args) -> CliResult {
             version,
             time_code,
             defines,
+            flatten,
         };
         eds::import(&sources, opts).map_err(|e| input_err(e.to_string()))?
     } else if is_xml {

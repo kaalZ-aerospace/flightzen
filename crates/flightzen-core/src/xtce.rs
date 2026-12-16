@@ -1568,6 +1568,7 @@ fn build_types(d: &Defs<'_>, mission_en: Endianness, cx: &mut Ctx) -> Vec<NamedT
             name: dict_name,
             fields,
             description: ty.desc.clone(),
+            size_bits: None,
         });
     }
     out
