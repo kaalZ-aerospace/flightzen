@@ -87,8 +87,8 @@ fn decode(
     let mut dec = Decoder::new(&d);
     dec.keep_idle = keep_idle;
     let events = if frames {
-        let cfg = d.mission.tm_frame.ok_or_else(|| {
-            PyValueError::new_err("frames=True needs [mission].tm_frame in the dictionary")
+        let cfg = d.mission.frame.ok_or_else(|| {
+            PyValueError::new_err("frames=True needs a [mission] frame in the dictionary")
         })?;
         dec.decode_frames(&bytes, &cfg)
     } else {
@@ -117,8 +117,8 @@ fn decode_has_anomalies(
     let mut dec = Decoder::new(&d);
     dec.keep_idle = keep_idle;
     let events = if frames {
-        let cfg = d.mission.tm_frame.ok_or_else(|| {
-            PyValueError::new_err("frames=True needs [mission].tm_frame in the dictionary")
+        let cfg = d.mission.frame.ok_or_else(|| {
+            PyValueError::new_err("frames=True needs a [mission] frame in the dictionary")
         })?;
         dec.decode_frames(&bytes, &cfg)
     } else {
