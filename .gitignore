@@ -13,3 +13,4 @@ docker/flightzen
 __pycache__/
 *.whl
 crates/flightzen-py/target/
+npm/flightzen.wasm

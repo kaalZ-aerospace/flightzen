@@ -107,6 +107,15 @@ jobs:
       - run: scripts/build-playground.sh target/playground
       - name: Playground smoke test
         run: FZ_TEXT_OUT=target/wasm-explain.txt node playground/smoke.mjs target/playground
+      - name: npm package build + smoke test
+        # Rebuilds the wasm (incremental), runs npm/smoke.mjs, packs the tarball.
+        run: scripts/build-npm.sh
+      - name: Publish npm tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm
+          path: target/npm/
+          if-no-files-found: error
       - name: WASM and native CLI give identical output
         run: |
           cargo run -q -p flightzen -- explain --dict fixtures/kz-sim-1.flightzen \
