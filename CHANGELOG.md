@@ -4,6 +4,10 @@ All notable changes to FlightZen. The format follows [Keep a Changelog](https://
 
 ## Unreleased
 
+### Added
+
+- **`flightzen init`**: scaffolds a starter dictionary — `[mission]` block (name, version, endianness, optional `--spacecraft-id`, CUC time code) plus `--packet NAME=APID` / `--command NAME=APID` stubs — so a new mission starts from a lint-clean file instead of a blank page. Refuses to overwrite without `--force`; packet stubs carry a placeholder `flags` field since an empty data field fails lint (FZ004). Documented in `docs/getting-started.md`, `docs/dictionary-format.md` and the man page; completions cover all four shells.
+
 ## [0.4.0] - 2026-12-17
 
 ### Added
