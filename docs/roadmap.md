@@ -103,7 +103,12 @@ Ordered by dependency; each item must keep the harness green.
   16-bit SCID, 0–7-octet VC counts, TFDZ construction rules, truncated
   frames, Proximity-1 CRC-32). `decode`/`verify`/`explain`/`sim --frames`
   cover all four through a protocol-neutral packet extractor.
-- npm packaging, MCP server, flown-mission heritage.
+- ~~npm packaging,~~ MCP server, flown-mission heritage.
+  *npm shipped:* the `flightzen` package is the WASM build of
+  flightzen-core — `lint`/`decode`/`explain`/`diff`/`fmt`/`gen` as plain-JSON
+  JS calls in Node ≥ 18 or a browser, plus an `npx flightzen` shim;
+  `npm.yml` publishes via npm trusted publishing (manual dispatch, like
+  `pypi.yml`).
 
 ## Do not build
 

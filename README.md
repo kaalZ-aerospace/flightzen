@@ -113,7 +113,11 @@ scoop bucket add kaalz https://github.com/kaalZ-aerospace/scoop-bucket
 scoop install flightzen                           # Windows (Scoop)
 cargo install flightzen                           # crates.io (Rust 1.89+)
 cargo install --path crates/flightzen             # from a clone
+pip install flightzen                             # PyPI — Python API
+npm install flightzen                             # npm — JS API + CLI shim (WASM, no native code)
 ```
+
+The `pip` package gives Python `lint`/`decode`/`diff`/`explain`/`gen`/`fmt` returning plain dicts; the `npm` package gives the same calls in Node ≥ 18 or a browser (the core compiled to WASM — no addon, no download) plus an `npx flightzen` shim.
 
 Each release also ships an **offline bundle** per platform (`flightzen-<platform>-offline.tar.gz` / `.zip`): binary, man page, completions, every doc and the KZ-SIM-1 fixtures — for air-gapped ground networks. And flightzen makes **no network calls**: it does file parsing and bit math only — the CI `zero-deps` job runs `ci/check-no-network.sh`, which proves the binary has no socket/HTTP/TLS code and no networking crates in its dependency tree.
 
