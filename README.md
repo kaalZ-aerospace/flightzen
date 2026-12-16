@@ -171,7 +171,7 @@ rate_hz = 1
   enum = { 0 = "OFF", 1 = "ON" }
 ```
 
-The full format is documented in [docs/dictionary-format.md](docs/dictionary-format.md). Importing from spreadsheets, XTCE, cFS EDS, F Prime or C headers is covered in [docs/importing.md](docs/importing.md), generating C, Python and XTCE in [docs/codegen.md](docs/codegen.md), and CI gates in [docs/ci.md](docs/ci.md). What FlightZen claims — and what it does not — is written down in [docs/claims.md](docs/claims.md). `fixtures/kz-sim-1.flightzen` is a complete synthetic reference mission (a 6U Earth-observation cubesat with about 200 parameters and 30 commands).
+The full format is documented in [docs/dictionary-format.md](docs/dictionary-format.md). Importing from spreadsheets, XTCE, cFS EDS, F Prime or C headers is covered in [docs/importing.md](docs/importing.md), generating C, Python and XTCE in [docs/codegen.md](docs/codegen.md), and CI gates in [docs/ci.md](docs/ci.md). What FlightZen claims — and what it does not — is written down in [docs/claims.md](docs/claims.md). `fixtures/kz-sim-1.flightzen` is a complete synthetic reference mission (a 6U Earth-observation cubesat with about 200 parameters and 30 commands). [`dictionaries/`](dictionaries/) holds curated dictionaries from licensed public sources — NASA cFE EDS, the FPP reference deployment, a PUS-C services skeleton — to adapt rather than start from blank.
 
 ## Protocols
 

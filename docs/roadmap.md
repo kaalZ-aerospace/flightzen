@@ -82,7 +82,18 @@ Ordered by dependency; each item must keep the harness green.
 
 ## Phase 3 — ecosystem
 
-- Curated vendor dictionaries (EnduroSat/ISISpace class) before any registry.
+- ~~Curated vendor dictionaries (EnduroSat/ISISpace class) before any
+  registry.~~ *shipped, adapted:* vendor ICDs of that class are request-only
+  (EnduroSat/ISISpace distribute theirs under NDA or on request), so the
+  curated set in `dictionaries/` is built from *verifiably public* licensed
+  sources instead — NASA cFE EDS sheets, the FPP reference dictionary
+  (both Apache-2.0, vendored in `fixtures/`), plus a hand-written PUS-C
+  services skeleton. Getting here also closed a stale importer surface:
+  EDS/F Prime/C-header imports now emit real `scalar[N]` arrays and
+  `string[N]` members (the expansions and "not in the v0 model" skips
+  predated those types) — and F Prime strings import as a
+  `FwSizeStoreType` count plus `length`-counted `string[N]`, after which
+  nothing can be placed (the wire size is the count).
 - ~~AOS/USLP/TC protocol breadth.~~ All four space data link protocols
   shipped — `[mission] aos_frame` (CCSDS 732.0-B: 10-bit SCID +
   extension, 24-bit VC counts, M_PDU packet service, insert zone,

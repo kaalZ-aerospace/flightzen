@@ -1,0 +1,1229 @@
+# cFE (core Flight Executive) telemetry — curated FlightZen dictionary.
+#
+# Imported from NASA cFE's public EDS data sheets (Apache-2.0, see
+# fixtures/eds/cfe/LICENSE): cfe_es.xml + cfe_time.xml, resolved against
+# base_types.xml, cfe_resourceid.xml, cfe-topicids.xml and config.xml at
+# cFE commit 0c0f521.
+#
+# APIDs are cFE TopicIds; mission builds remap them via cfe_missionlib.
+# Telecommands are intentionally absent: cFE distinguishes them by the
+# header function code, which the v0 model cannot key on.
+
+[mission]
+name = "cFE"
+version = "0.1.0"
+endianness = "big"
+spacecraft_id = 66
+
+[[packet]]
+name = "CFE_ES_HK_TLM"
+apid = 0x109
+secondary_header = "custom"
+description = "Software bus housekeeping telemetry interface"
+
+  [[packet.field]]
+  name = "Seconds"
+  offset_bits = 0
+  type = "u32"
+  description = "cFE telemetry header: seconds"
+
+  [[packet.field]]
+  name = "Subseconds"
+  offset_bits = 32
+  type = "u16"
+  description = "cFE telemetry header: subseconds"
+
+  [[packet.field]]
+  name = "CommandCounter"
+  offset_bits = 48
+  type = "u8"
+  description = "The ES Application Command Counter"
+
+  [[packet.field]]
+  name = "CommandErrorCounter"
+  offset_bits = 56
+  type = "u8"
+  description = "The ES Application Command Error Counter"
+
+  [[packet.field]]
+  name = "CFECoreChecksum"
+  offset_bits = 64
+  type = "u16"
+  description = "Checksum of cFE Core Code"
+
+  [[packet.field]]
+  name = "CFEMajorVersion"
+  offset_bits = 80
+  type = "u8"
+  description = "Major Version Number of cFE"
+
+  [[packet.field]]
+  name = "CFEMinorVersion"
+  offset_bits = 88
+  type = "u8"
+  description = "Minor Version Number of cFE"
+
+  [[packet.field]]
+  name = "CFERevision"
+  offset_bits = 96
+  type = "u8"
+  description = "Sub-Minor Version Number of cFE"
+
+  [[packet.field]]
+  name = "CFEMissionRevision"
+  offset_bits = 104
+  type = "u8"
+  description = "Mission Version Number of cFE"
+
+  [[packet.field]]
+  name = "OSALMajorVersion"
+  offset_bits = 112
+  type = "u8"
+  description = "OS Abstraction Layer Major Version Number"
+
+  [[packet.field]]
+  name = "OSALMinorVersion"
+  offset_bits = 120
+  type = "u8"
+  description = "OS Abstraction Layer Minor Version Number"
+
+  [[packet.field]]
+  name = "OSALRevision"
+  offset_bits = 128
+  type = "u8"
+  description = "OS Abstraction Layer Revision Number"
+
+  [[packet.field]]
+  name = "OSALMissionRevision"
+  offset_bits = 136
+  type = "u8"
+  description = "OS Abstraction Layer MissionRevision Number"
+
+  [[packet.field]]
+  name = "PSPMajorVersion"
+  offset_bits = 144
+  type = "u8"
+  description = "Platform Support Package Major Version Number"
+
+  [[packet.field]]
+  name = "PSPMinorVersion"
+  offset_bits = 152
+  type = "u8"
+  description = "Platform Support Package Minor Version Number"
+
+  [[packet.field]]
+  name = "PSPRevision"
+  offset_bits = 160
+  type = "u8"
+  description = "Platform Support Package Revision Number"
+
+  [[packet.field]]
+  name = "PSPMissionRevision"
+  offset_bits = 168
+  type = "u8"
+  description = "Platform Support Package MissionRevision Number"
+
+  [[packet.field]]
+  name = "SysLogBytesUsed"
+  offset_bits = 176
+  type = "u64"
+  description = "Total number of bytes used in system log"
+
+  [[packet.field]]
+  name = "SysLogSize"
+  offset_bits = 240
+  type = "u64"
+  description = "Total size of the system log"
+
+  [[packet.field]]
+  name = "SysLogEntries"
+  offset_bits = 304
+  type = "u32"
+  description = "Number of entries in the system log"
+
+  [[packet.field]]
+  name = "SysLogMode"
+  offset_bits = 336
+  type = "u32"
+  enum = { 0 = "OVERWRITE", 1 = "DISCARD" }
+  description = "Write/Overwrite Mode"
+
+  [[packet.field]]
+  name = "ERLogIndex"
+  offset_bits = 368
+  type = "u32"
+  description = "Current index of the ER Log (wraps around)"
+
+  [[packet.field]]
+  name = "ERLogEntries"
+  offset_bits = 400
+  type = "u32"
+  description = "Number of entries made in the ER Log since the power on"
+
+  [[packet.field]]
+  name = "RegisteredCoreApps"
+  offset_bits = 432
+  type = "u32"
+  description = "Number of Applications registered with ES"
+
+  [[packet.field]]
+  name = "RegisteredExternalApps"
+  offset_bits = 464
+  type = "u32"
+  description = "Number of Applications registered with ES"
+
+  [[packet.field]]
+  name = "RegisteredTasks"
+  offset_bits = 496
+  type = "u32"
+  description = "Number of Tasks ( main AND child tasks ) registered with ES"
+
+  [[packet.field]]
+  name = "RegisteredLibs"
+  offset_bits = 528
+  type = "u32"
+  description = "Number of Libraries registered with ES"
+
+  [[packet.field]]
+  name = "ResetType"
+  offset_bits = 560
+  type = "u32"
+  description = "Reset type ( PROCESSOR or POWERON )"
+
+  [[packet.field]]
+  name = "ResetSubtype"
+  offset_bits = 592
+  type = "u32"
+  description = "Reset Sub Type"
+
+  [[packet.field]]
+  name = "ProcessorResets"
+  offset_bits = 624
+  type = "u32"
+  description = "Number of processor resets since last power on"
+
+  [[packet.field]]
+  name = "MaxProcessorResets"
+  offset_bits = 656
+  type = "u32"
+  description = "Max processor resets before a power on is done"
+
+  [[packet.field]]
+  name = "BootSource"
+  offset_bits = 688
+  type = "u32"
+  description = "Boot source ( as provided from BSP )"
+
+  [[packet.field]]
+  name = "PerfState"
+  offset_bits = 720
+  type = "u32"
+  description = "Current state of Performance Analyzer"
+
+  [[packet.field]]
+  name = "PerfMode"
+  offset_bits = 752
+  type = "u32"
+  description = "Current mode of Performance Analyzer"
+
+  [[packet.field]]
+  name = "PerfTriggerCount"
+  offset_bits = 784
+  type = "u32"
+  description = "Number of Times Performance Analyzer has Triggered"
+
+  [[packet.field]]
+  name = "PerfFilterMask"
+  offset_bits = 816
+  type = "u1[128]"
+  enum = { 0 = "FALSE", 1 = "TRUE" }
+  description = "Current Setting of Performance Analyzer Filter Masks"
+
+  [[packet.field]]
+  name = "PerfTriggerMask"
+  offset_bits = 944
+  type = "u1[128]"
+  enum = { 0 = "FALSE", 1 = "TRUE" }
+  description = "Current Setting of Performance Analyzer Trigger Masks"
+
+  [[packet.field]]
+  name = "PerfDataStart"
+  offset_bits = 1072
+  type = "u32"
+  description = "Identifies First Stored Entry in Performance Analyzer Log"
+
+  [[packet.field]]
+  name = "PerfDataEnd"
+  offset_bits = 1104
+  type = "u32"
+  description = "Identifies Last Stored Entry in Performance Analyzer Log"
+
+  [[packet.field]]
+  name = "PerfDataCount"
+  offset_bits = 1136
+  type = "u32"
+  description = "Number of Entries Put Into the Performance Analyzer Log"
+
+  [[packet.field]]
+  name = "PerfDataToWrite"
+  offset_bits = 1168
+  type = "u32"
+  description = "Number of Performance Analyzer Log Entries Left to be Written to Log Dump File"
+
+  [[packet.field]]
+  name = "HeapBytesFree"
+  offset_bits = 1200
+  type = "u64"
+  description = "Number of free bytes remaining in the OS heap"
+
+  [[packet.field]]
+  name = "HeapBlocksFree"
+  offset_bits = 1264
+  type = "u64"
+  description = "Number of free blocks remaining in the OS heap"
+
+  [[packet.field]]
+  name = "HeapMaxBlockSize"
+  offset_bits = 1328
+  type = "u64"
+  description = "Number of bytes in the largest free block"
+
+[[packet]]
+name = "CFE_TIME_HK_TLM"
+apid = 0x10E
+secondary_header = "custom"
+description = "Software bus housekeeping telemetry interface"
+
+  [[packet.field]]
+  name = "Seconds"
+  offset_bits = 0
+  type = "u32"
+  description = "cFE telemetry header: seconds"
+
+  [[packet.field]]
+  name = "Subseconds"
+  offset_bits = 32
+  type = "u16"
+  description = "cFE telemetry header: subseconds"
+
+  [[packet.field]]
+  name = "CommandCounter"
+  offset_bits = 48
+  type = "u8"
+  description = "Time Command Execution Counter"
+
+  [[packet.field]]
+  name = "CommandErrorCounter"
+  offset_bits = 56
+  type = "u8"
+  description = "\\cfetlmmnemonic \\TIME_CMDEC"
+
+  [[packet.field]]
+  name = "ClockStateFlags"
+  offset_bits = 64
+  type = "u16"
+  description = "State Flags"
+
+  [[packet.field]]
+  name = "ClockStateAPI"
+  offset_bits = 80
+  type = "i16"
+  enum = { -1 = "INVALID", 0 = "VALID", 1 = "FLYWHEEL" }
+  description = "\\cfetlmmnemonic \\TIME_APISTATE"
+
+  [[packet.field]]
+  name = "LeapSeconds"
+  offset_bits = 96
+  type = "i16"
+  description = "\\cfetlmmnemonic \\TIME_LEAPSECS"
+
+  [[packet.field]]
+  name = "MET_Seconds"
+  offset_bits = 112
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+  [[packet.field]]
+  name = "MET_Subseconds"
+  offset_bits = 144
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+  [[packet.field]]
+  name = "STCF_Seconds"
+  offset_bits = 176
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+  [[packet.field]]
+  name = "STCF_Subseconds"
+  offset_bits = 208
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+  [[packet.field]]
+  name = "AdjustmentFactor_Seconds"
+  offset_bits = 240
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+  [[packet.field]]
+  name = "AdjustmentFactor_Subseconds"
+  offset_bits = 272
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+[[packet]]
+name = "CFE_TIME_DIAG_TLM"
+apid = 0x10F
+secondary_header = "custom"
+
+  [[packet.field]]
+  name = "Seconds"
+  offset_bits = 0
+  type = "u32"
+  description = "cFE telemetry header: seconds"
+
+  [[packet.field]]
+  name = "Subseconds"
+  offset_bits = 32
+  type = "u16"
+  description = "cFE telemetry header: subseconds"
+
+  [[packet.field]]
+  name = "AtToneMET_Seconds"
+  offset_bits = 48
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+  [[packet.field]]
+  name = "AtToneMET_Subseconds"
+  offset_bits = 80
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+  [[packet.field]]
+  name = "AtToneSTCF_Seconds"
+  offset_bits = 112
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+  [[packet.field]]
+  name = "AtToneSTCF_Subseconds"
+  offset_bits = 144
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+  [[packet.field]]
+  name = "AtToneDelay_Seconds"
+  offset_bits = 176
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+  [[packet.field]]
+  name = "AtToneDelay_Subseconds"
+  offset_bits = 208
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+  [[packet.field]]
+  name = "AtToneLatch_Seconds"
+  offset_bits = 240
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+  [[packet.field]]
+  name = "AtToneLatch_Subseconds"
+  offset_bits = 272
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+  [[packet.field]]
+  name = "AtToneLeapSeconds"
+  offset_bits = 304
+  type = "i16"
+  description = "Leap Seconds at time of tone"
+
+  [[packet.field]]
+  name = "ClockStateAPI"
+  offset_bits = 320
+  type = "i16"
+  enum = { -1 = "INVALID", 0 = "VALID", 1 = "FLYWHEEL" }
+  description = "\\cfetlmmnemonic \\TIME_APISTATE"
+
+  [[packet.field]]
+  name = "TimeSinceTone_Seconds"
+  offset_bits = 336
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+  [[packet.field]]
+  name = "TimeSinceTone_Subseconds"
+  offset_bits = 368
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+  [[packet.field]]
+  name = "CurrentLatch_Seconds"
+  offset_bits = 400
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+  [[packet.field]]
+  name = "CurrentLatch_Subseconds"
+  offset_bits = 432
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+  [[packet.field]]
+  name = "CurrentMET_Seconds"
+  offset_bits = 464
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+  [[packet.field]]
+  name = "CurrentMET_Subseconds"
+  offset_bits = 496
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+  [[packet.field]]
+  name = "CurrentTAI_Seconds"
+  offset_bits = 528
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+  [[packet.field]]
+  name = "CurrentTAI_Subseconds"
+  offset_bits = 560
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+  [[packet.field]]
+  name = "CurrentUTC_Seconds"
+  offset_bits = 592
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+  [[packet.field]]
+  name = "CurrentUTC_Subseconds"
+  offset_bits = 624
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+  [[packet.field]]
+  name = "ClockSetState"
+  offset_bits = 656
+  type = "u16"
+  enum = { 0 = "NOT_SET", 1 = "WAS_SET" }
+  description = "Time has been set"
+
+  [[packet.field]]
+  name = "ClockFlyState"
+  offset_bits = 672
+  type = "u16"
+  enum = { 0 = "NO_FLY", 1 = "IS_FLY" }
+  description = "Current fly-wheel state"
+
+  [[packet.field]]
+  name = "ClockSource"
+  offset_bits = 688
+  type = "u16"
+  enum = { 1 = "INTERNAL", 2 = "EXTERNAL" }
+  description = "Internal vs external, etc."
+
+  [[packet.field]]
+  name = "ClockSignal"
+  offset_bits = 704
+  type = "u16"
+  enum = { 1 = "PRIMARY", 2 = "REDUNDANT" }
+  description = "Primary vs redundant, etc."
+
+  [[packet.field]]
+  name = "ServerFlyState"
+  offset_bits = 720
+  type = "u16"
+  enum = { 0 = "NO_FLY", 1 = "IS_FLY" }
+  description = "Used by clients only"
+
+  [[packet.field]]
+  name = "Forced2Fly"
+  offset_bits = 736
+  type = "i16"
+  description = "\\cfetlmmnemonic \\TIME_CMD2FLY"
+
+  [[packet.field]]
+  name = "ClockStateFlags"
+  offset_bits = 752
+  type = "u16"
+  description = "\\cfetlmmnemonic \\TIME_STATEFLAGS"
+
+  [[packet.field]]
+  name = "OneTimeDirection"
+  offset_bits = 768
+  type = "u16"
+  enum = { 1 = "ADD", 2 = "SUBTRACT" }
+  description = "One time STCF adjustment direction (Add = 1,  Sub = 2)"
+
+  [[packet.field]]
+  name = "OneHzDirection"
+  offset_bits = 784
+  type = "u16"
+  enum = { 1 = "ADD", 2 = "SUBTRACT" }
+  description = "1Hz STCF adjustment direction"
+
+  [[packet.field]]
+  name = "DelayDirection"
+  offset_bits = 800
+  type = "i16"
+  description = "\\cfetlmmnemonic \\TIME_LATENTDIR"
+
+  [[packet.field]]
+  name = "OneTimeAdjust_Seconds"
+  offset_bits = 816
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+  [[packet.field]]
+  name = "OneTimeAdjust_Subseconds"
+  offset_bits = 848
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+  [[packet.field]]
+  name = "OneHzAdjust_Seconds"
+  offset_bits = 880
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+  [[packet.field]]
+  name = "OneHzAdjust_Subseconds"
+  offset_bits = 912
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+  [[packet.field]]
+  name = "ToneSignalLatch_Seconds"
+  offset_bits = 944
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+  [[packet.field]]
+  name = "ToneSignalLatch_Subseconds"
+  offset_bits = 976
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+  [[packet.field]]
+  name = "ToneDataLatch_Seconds"
+  offset_bits = 1008
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+  [[packet.field]]
+  name = "ToneDataLatch_Subseconds"
+  offset_bits = 1040
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+  [[packet.field]]
+  name = "ToneMatchCounter"
+  offset_bits = 1072
+  type = "u32"
+  description = "Tone signal / data verification count"
+
+  [[packet.field]]
+  name = "ToneMatchErrorCounter"
+  offset_bits = 1104
+  type = "u32"
+  description = "Tone signal / data verification error count"
+
+  [[packet.field]]
+  name = "ToneSignalCounter"
+  offset_bits = 1136
+  type = "u32"
+  description = "Tone signal detected SB message count"
+
+  [[packet.field]]
+  name = "ToneDataCounter"
+  offset_bits = 1168
+  type = "u32"
+  description = "Time at the tone data SB message count"
+
+  [[packet.field]]
+  name = "ToneIntCounter"
+  offset_bits = 1200
+  type = "u32"
+  description = "Tone signal ISR execution count"
+
+  [[packet.field]]
+  name = "ToneIntErrorCounter"
+  offset_bits = 1232
+  type = "u32"
+  description = "Tone signal ISR error count"
+
+  [[packet.field]]
+  name = "ToneTaskCounter"
+  offset_bits = 1264
+  type = "u32"
+  description = "Tone task execution count"
+
+  [[packet.field]]
+  name = "VersionCounter"
+  offset_bits = 1296
+  type = "u32"
+  description = "Count of mods to time at tone reference data (version)"
+
+  [[packet.field]]
+  name = "LocalIntCounter"
+  offset_bits = 1328
+  type = "u32"
+  description = "Local 1Hz ISR execution count"
+
+  [[packet.field]]
+  name = "LocalTaskCounter"
+  offset_bits = 1360
+  type = "u32"
+  description = "\\cfetlmmnemonic \\TIME_1HZTASKCNT"
+
+  [[packet.field]]
+  name = "VirtualMET"
+  offset_bits = 1392
+  type = "u32"
+  description = "\\cfetlmmnemonic \\TIME_LOGICALMET"
+
+  [[packet.field]]
+  name = "MinElapsed"
+  offset_bits = 1424
+  type = "u32"
+  description = "Min tone signal / data pkt arrival window (Sub-seconds)"
+
+  [[packet.field]]
+  name = "MaxElapsed"
+  offset_bits = 1456
+  type = "u32"
+  description = "\\cfetlmmnemonic \\TIME_MAXWINDOW"
+
+  [[packet.field]]
+  name = "MaxLocalClock_Seconds"
+  offset_bits = 1488
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+  [[packet.field]]
+  name = "MaxLocalClock_Subseconds"
+  offset_bits = 1520
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+  [[packet.field]]
+  name = "ToneOverLimit"
+  offset_bits = 1552
+  type = "u32"
+  description = "Max between tone signal interrupts"
+
+  [[packet.field]]
+  name = "ToneUnderLimit"
+  offset_bits = 1584
+  type = "u32"
+  description = "\\cfetlmmnemonic \\TIME_MINSS"
+
+  [[packet.field]]
+  name = "DataStoreStatus"
+  offset_bits = 1616
+  type = "u32"
+  description = "\\cfetlmmnemonic \\TIME_ATASTSTAT"
+
+[[packet]]
+name = "CFE_ES_APP_TLM"
+apid = 0x114
+secondary_header = "custom"
+description = "telemetry interface"
+
+  [[packet.field]]
+  name = "Seconds"
+  offset_bits = 0
+  type = "u32"
+  description = "cFE telemetry header: seconds"
+
+  [[packet.field]]
+  name = "Subseconds"
+  offset_bits = 32
+  type = "u16"
+  description = "cFE telemetry header: subseconds"
+
+  [[packet.field]]
+  name = "AppInfo_ResourceId_BaseType"
+  offset_bits = 48
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+  [[packet.field]]
+  name = "AppInfo_Type"
+  offset_bits = 80
+  type = "u32"
+  enum = { 1 = "CORE", 2 = "EXTERNAL", 3 = "LIBRARY" }
+  description = "The type of App: CORE or EXTERNAL"
+
+  [[packet.field]]
+  name = "AppInfo_Name"
+  offset_bits = 112
+  type = "string[20]"
+  description = "The Registered Name of the Application"
+
+  [[packet.field]]
+  name = "AppInfo_EntryPoint"
+  offset_bits = 272
+  type = "string[20]"
+  description = "The Entry Point label for the Application"
+
+  [[packet.field]]
+  name = "AppInfo_FileName"
+  offset_bits = 432
+  type = "string[64]"
+  description = "The Filename of the file containing the Application"
+
+  [[packet.field]]
+  name = "AppInfo_StackSize"
+  offset_bits = 944
+  type = "u64"
+  description = "The Stack Size of the Application"
+
+  [[packet.field]]
+  name = "AppInfo_AddressesAreValid"
+  offset_bits = 1008
+  type = "u32"
+  description = "Indicates that the Code, Data, and BSS addresses/sizes are valid"
+
+  [[packet.field]]
+  name = "AppInfo_CodeAddress"
+  offset_bits = 1072
+  type = "u64"
+  description = "The Address of the Application Code Segment"
+
+  [[packet.field]]
+  name = "AppInfo_CodeSize"
+  offset_bits = 1136
+  type = "u64"
+  description = "The Code Size of the Application"
+
+  [[packet.field]]
+  name = "AppInfo_DataAddress"
+  offset_bits = 1200
+  type = "u64"
+  description = "The Address of the Application Data Segment"
+
+  [[packet.field]]
+  name = "AppInfo_DataSize"
+  offset_bits = 1264
+  type = "u64"
+  description = "The Data Size of the Application"
+
+  [[packet.field]]
+  name = "AppInfo_BSSAddress"
+  offset_bits = 1328
+  type = "u64"
+  description = "The Address of the Application BSS Segment"
+
+  [[packet.field]]
+  name = "AppInfo_BSSSize"
+  offset_bits = 1392
+  type = "u64"
+  description = "The BSS Size of the Application"
+
+  [[packet.field]]
+  name = "AppInfo_StartAddress"
+  offset_bits = 1456
+  type = "u64"
+  description = "The Start Address of the Application"
+
+  [[packet.field]]
+  name = "AppInfo_ExceptionAction"
+  offset_bits = 1520
+  type = "u8"
+  enum = { 0 = "RESTART_APP", 1 = "PROC_RESTART" }
+  description = "What should occur if Application has an exception (Restart Application OR Restart Processor)"
+
+  [[packet.field]]
+  name = "AppInfo_Priority"
+  offset_bits = 1536
+  type = "u16"
+  description = "The Priority of the Application"
+
+  [[packet.field]]
+  name = "AppInfo_MainTaskId_BaseType"
+  offset_bits = 1552
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+  [[packet.field]]
+  name = "AppInfo_ExecutionCounter"
+  offset_bits = 1584
+  type = "u32"
+  description = "The Application's Main Task Execution Counter"
+
+  [[packet.field]]
+  name = "AppInfo_MainTaskName"
+  offset_bits = 1616
+  type = "string[20]"
+  description = "The Application's Main Task Name"
+
+  [[packet.field]]
+  name = "AppInfo_NumOfChildTasks"
+  offset_bits = 1776
+  type = "u32"
+  description = "Number of Child tasks for an App"
+
+[[packet]]
+name = "CFE_ES_MEMSTATS_TLM"
+apid = 0x119
+secondary_header = "custom"
+description = "telemetry interface"
+
+  [[packet.field]]
+  name = "Seconds"
+  offset_bits = 0
+  type = "u32"
+  description = "cFE telemetry header: seconds"
+
+  [[packet.field]]
+  name = "Subseconds"
+  offset_bits = 32
+  type = "u16"
+  description = "cFE telemetry header: subseconds"
+
+  [[packet.field]]
+  name = "PoolHandle_BaseType"
+  offset_bits = 48
+  type = "u32"
+  description = "Unsigned 32 bit integer"
+
+  [[packet.field]]
+  name = "PoolStats_PoolSize"
+  offset_bits = 112
+  type = "u64"
+  description = "Size of Memory Pool (in bytes)"
+
+  [[packet.field]]
+  name = "PoolStats_NumBlocksRequested"
+  offset_bits = 176
+  type = "u32"
+  description = "Number of times a memory block has been allocated"
+
+  [[packet.field]]
+  name = "PoolStats_CheckErrCtr"
+  offset_bits = 208
+  type = "u32"
+  description = "Number of errors detected when freeing a memory block"
+
+  [[packet.field]]
+  name = "PoolStats_NumFreeBytes"
+  offset_bits = 240
+  type = "u64"
+  description = "Number of bytes never allocated to a block"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_0_BlockSize"
+  offset_bits = 304
+  type = "u64"
+  description = "Number of bytes in each of these blocks"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_0_NumCreated"
+  offset_bits = 368
+  type = "u32"
+  description = "Number of Memory Blocks of this size created"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_0_NumFree"
+  offset_bits = 400
+  type = "u32"
+  description = "Number of Memory Blocks of this size that are free"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_1_BlockSize"
+  offset_bits = 432
+  type = "u64"
+  description = "Number of bytes in each of these blocks"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_1_NumCreated"
+  offset_bits = 496
+  type = "u32"
+  description = "Number of Memory Blocks of this size created"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_1_NumFree"
+  offset_bits = 528
+  type = "u32"
+  description = "Number of Memory Blocks of this size that are free"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_2_BlockSize"
+  offset_bits = 560
+  type = "u64"
+  description = "Number of bytes in each of these blocks"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_2_NumCreated"
+  offset_bits = 624
+  type = "u32"
+  description = "Number of Memory Blocks of this size created"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_2_NumFree"
+  offset_bits = 656
+  type = "u32"
+  description = "Number of Memory Blocks of this size that are free"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_3_BlockSize"
+  offset_bits = 688
+  type = "u64"
+  description = "Number of bytes in each of these blocks"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_3_NumCreated"
+  offset_bits = 752
+  type = "u32"
+  description = "Number of Memory Blocks of this size created"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_3_NumFree"
+  offset_bits = 784
+  type = "u32"
+  description = "Number of Memory Blocks of this size that are free"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_4_BlockSize"
+  offset_bits = 816
+  type = "u64"
+  description = "Number of bytes in each of these blocks"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_4_NumCreated"
+  offset_bits = 880
+  type = "u32"
+  description = "Number of Memory Blocks of this size created"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_4_NumFree"
+  offset_bits = 912
+  type = "u32"
+  description = "Number of Memory Blocks of this size that are free"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_5_BlockSize"
+  offset_bits = 944
+  type = "u64"
+  description = "Number of bytes in each of these blocks"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_5_NumCreated"
+  offset_bits = 1008
+  type = "u32"
+  description = "Number of Memory Blocks of this size created"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_5_NumFree"
+  offset_bits = 1040
+  type = "u32"
+  description = "Number of Memory Blocks of this size that are free"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_6_BlockSize"
+  offset_bits = 1072
+  type = "u64"
+  description = "Number of bytes in each of these blocks"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_6_NumCreated"
+  offset_bits = 1136
+  type = "u32"
+  description = "Number of Memory Blocks of this size created"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_6_NumFree"
+  offset_bits = 1168
+  type = "u32"
+  description = "Number of Memory Blocks of this size that are free"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_7_BlockSize"
+  offset_bits = 1200
+  type = "u64"
+  description = "Number of bytes in each of these blocks"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_7_NumCreated"
+  offset_bits = 1264
+  type = "u32"
+  description = "Number of Memory Blocks of this size created"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_7_NumFree"
+  offset_bits = 1296
+  type = "u32"
+  description = "Number of Memory Blocks of this size that are free"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_8_BlockSize"
+  offset_bits = 1328
+  type = "u64"
+  description = "Number of bytes in each of these blocks"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_8_NumCreated"
+  offset_bits = 1392
+  type = "u32"
+  description = "Number of Memory Blocks of this size created"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_8_NumFree"
+  offset_bits = 1424
+  type = "u32"
+  description = "Number of Memory Blocks of this size that are free"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_9_BlockSize"
+  offset_bits = 1456
+  type = "u64"
+  description = "Number of bytes in each of these blocks"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_9_NumCreated"
+  offset_bits = 1520
+  type = "u32"
+  description = "Number of Memory Blocks of this size created"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_9_NumFree"
+  offset_bits = 1552
+  type = "u32"
+  description = "Number of Memory Blocks of this size that are free"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_10_BlockSize"
+  offset_bits = 1584
+  type = "u64"
+  description = "Number of bytes in each of these blocks"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_10_NumCreated"
+  offset_bits = 1648
+  type = "u32"
+  description = "Number of Memory Blocks of this size created"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_10_NumFree"
+  offset_bits = 1680
+  type = "u32"
+  description = "Number of Memory Blocks of this size that are free"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_11_BlockSize"
+  offset_bits = 1712
+  type = "u64"
+  description = "Number of bytes in each of these blocks"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_11_NumCreated"
+  offset_bits = 1776
+  type = "u32"
+  description = "Number of Memory Blocks of this size created"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_11_NumFree"
+  offset_bits = 1808
+  type = "u32"
+  description = "Number of Memory Blocks of this size that are free"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_12_BlockSize"
+  offset_bits = 1840
+  type = "u64"
+  description = "Number of bytes in each of these blocks"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_12_NumCreated"
+  offset_bits = 1904
+  type = "u32"
+  description = "Number of Memory Blocks of this size created"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_12_NumFree"
+  offset_bits = 1936
+  type = "u32"
+  description = "Number of Memory Blocks of this size that are free"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_13_BlockSize"
+  offset_bits = 1968
+  type = "u64"
+  description = "Number of bytes in each of these blocks"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_13_NumCreated"
+  offset_bits = 2032
+  type = "u32"
+  description = "Number of Memory Blocks of this size created"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_13_NumFree"
+  offset_bits = 2064
+  type = "u32"
+  description = "Number of Memory Blocks of this size that are free"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_14_BlockSize"
+  offset_bits = 2096
+  type = "u64"
+  description = "Number of bytes in each of these blocks"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_14_NumCreated"
+  offset_bits = 2160
+  type = "u32"
+  description = "Number of Memory Blocks of this size created"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_14_NumFree"
+  offset_bits = 2192
+  type = "u32"
+  description = "Number of Memory Blocks of this size that are free"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_15_BlockSize"
+  offset_bits = 2224
+  type = "u64"
+  description = "Number of bytes in each of these blocks"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_15_NumCreated"
+  offset_bits = 2288
+  type = "u32"
+  description = "Number of Memory Blocks of this size created"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_15_NumFree"
+  offset_bits = 2320
+  type = "u32"
+  description = "Number of Memory Blocks of this size that are free"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_16_BlockSize"
+  offset_bits = 2352
+  type = "u64"
+  description = "Number of bytes in each of these blocks"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_16_NumCreated"
+  offset_bits = 2416
+  type = "u32"
+  description = "Number of Memory Blocks of this size created"
+
+  [[packet.field]]
+  name = "PoolStats_BlockStats_16_NumFree"
+  offset_bits = 2448
+  type = "u32"
+  description = "Number of Memory Blocks of this size that are free"
