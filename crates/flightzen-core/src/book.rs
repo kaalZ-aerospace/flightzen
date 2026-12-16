@@ -108,6 +108,14 @@ pub fn book(d: &Dictionary) -> String {
             .collect();
         let _ = writeln!(o, "- [Calibrations](#calibrations): {}", names.join(", "));
     }
+    if !d.types.is_empty() {
+        let names: Vec<String> = d
+            .types
+            .iter()
+            .map(|t| format!("[`{}`](#{})", t.name, anchor(&t.name)))
+            .collect();
+        let _ = writeln!(o, "- [Types](#types): {}", names.join(", "));
+    }
     if !d.packets.is_empty() {
         let names: Vec<String> = d
             .packets
@@ -133,6 +141,13 @@ pub fn book(d: &Dictionary) -> String {
                 let _ = writeln!(o, "{}\n", esc(desc));
             }
             calibration(&mut o, &c.calibration);
+        }
+    }
+
+    if !d.types.is_empty() {
+        o.push_str("\n## Types\n\n`[[type]]` records: members decode to dotted keys (`position.x`, `history[2].z`). Offsets count in bits from the start of one record instance.\n");
+        for t in &d.types {
+            named_type(&mut o, d, t);
         }
     }
 
@@ -268,19 +283,25 @@ fn enum_cell(e: &[EnumEntry]) -> String {
 fn ty_cell(
     d: &Dictionary,
     ty: DataType,
+    tref: Option<&TypeRef>,
     endianness: Option<Endianness>,
     length: Option<&LenSource>,
     cond: Option<&Cond>,
     expr: Option<&Expr>,
 ) -> String {
+    let spelled = match (ty, tref) {
+        (DataType::Record, Some(t)) if t.count > 1 => format!("{}[{}]", t.name, t.count),
+        (DataType::Record, Some(t)) => t.name.clone(),
+        _ => ty.to_string(),
+    };
     let base = match endianness {
         Some(e) if e != d.mission.endianness => {
             format!(
-                "`{ty}`·{}",
+                "`{spelled}`·{}",
                 if e == Endianness::Little { "LE" } else { "BE" }
             )
         }
-        _ => format!("`{ty}`"),
+        _ => format!("`{spelled}`"),
     };
     let base = match length {
         Some(LenSource::Member(n)) => format!("{base}, len `{n}`"),
@@ -298,8 +319,42 @@ fn ty_cell(
 }
 
 /// `offset_bits` as `octet.bit+width`.
-fn bits_cell(offset: u32, ty: DataType) -> String {
-    format!("{}.{}+{}", offset / 8, offset % 8, ty.bits())
+fn bits_cell(offset: u32, span: u64) -> String {
+    format!("{}.{}+{}", offset / 8, offset % 8, span)
+}
+
+/// A `[[type]]` record's member table — same columns as a packet's.
+fn named_type(o: &mut String, d: &Dictionary, t: &NamedType) {
+    let _ = writeln!(o, "\n### `{}`\n", esc(&t.name));
+    if let Some(desc) = &t.description {
+        let _ = writeln!(o, "{}\n", esc(desc));
+    }
+    o.push_str(
+        "\n| Field | Bits | Type | Unit | Calibration | Limits | States | Description |\n\
+         |---|---|---|---|---|---|---|---|\n",
+    );
+    for f in &t.fields {
+        let _ = writeln!(
+            o,
+            "| `{}` | {} | {} | {} | {} | {} | {} | {} |",
+            esc(&f.name),
+            bits_cell(f.offset_bits, d.member_bits(f.ty, f.type_ref.as_ref())),
+            ty_cell(
+                d,
+                f.ty,
+                f.type_ref.as_ref(),
+                f.endianness,
+                None,
+                f.if_.as_ref(),
+                None
+            ),
+            f.unit.as_deref().unwrap_or(""),
+            cal_cell(&f.calibration),
+            limits_cell(&f.limits),
+            enum_cell(&f.enumeration),
+            f.description.as_deref().map(esc).unwrap_or_default(),
+        );
+    }
 }
 
 fn packet(o: &mut String, d: &Dictionary, p: &Packet) {
@@ -327,7 +382,7 @@ fn packet(o: &mut String, d: &Dictionary, p: &Packet) {
         .fields
         .iter()
         .filter(|f| f.expr.is_none())
-        .map(|f| (f.offset_bits + f.ty.bits()).div_ceil(8))
+        .map(|f| (f.offset_bits as u64 + d.member_bits(f.ty, f.type_ref.as_ref())).div_ceil(8))
         .max()
         .unwrap_or(0);
     let sh = p.secondary_header.len(d.mission.time_code.as_ref()) as u32;
@@ -357,11 +412,12 @@ fn packet(o: &mut String, d: &Dictionary, p: &Packet) {
             if f.expr.is_some() {
                 "—".into()
             } else {
-                bits_cell(f.offset_bits, f.ty)
+                bits_cell(f.offset_bits, d.member_bits(f.ty, f.type_ref.as_ref()))
             },
             ty_cell(
                 d,
                 f.ty,
+                f.type_ref.as_ref(),
                 f.endianness,
                 f.length.as_ref(),
                 f.if_.as_ref(),
@@ -404,10 +460,11 @@ fn command(o: &mut String, d: &Dictionary, c: &Command) {
             o,
             "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} |",
             esc(&a.name),
-            bits_cell(a.offset_bits, a.ty),
+            bits_cell(a.offset_bits, d.member_bits(a.ty, a.type_ref.as_ref())),
             ty_cell(
                 d,
                 a.ty,
+                a.type_ref.as_ref(),
                 a.endianness,
                 a.length.as_ref(),
                 a.if_.as_ref(),

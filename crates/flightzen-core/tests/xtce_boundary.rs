@@ -175,9 +175,11 @@ fn unsizable_members_fail_with_the_reason() {
     // placed — the import fails, naming the unsupported kind.
     let cases: &[(&str, &str)] = &[
         (
+            // An aggregate whose member type does not resolve has no
+            // computable span — it cannot be placed.
             r#"<xtce:AggregateParameterType name="agg"><xtce:MemberList>
-               <xtce:Member name="x" typeRef="u8t"/></xtce:MemberList></xtce:AggregateParameterType>"#,
-            "AggregateParameterType types are not supported",
+               <xtce:Member name="x" typeRef="missing"/></xtce:MemberList></xtce:AggregateParameterType>"#,
+            "has no fixed size",
         ),
         (
             r#"<xtce:AbsoluteTimeParameterType name="t">

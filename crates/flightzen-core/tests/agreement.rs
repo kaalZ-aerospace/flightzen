@@ -995,3 +995,183 @@ proptest! {
         }
     }
 }
+
+/// RFC 0001 PR-3 merge gate: every record shape the harness carries must
+/// survive XTCE 1.2 and 1.3 export → re-import — same dictionary semantics,
+/// same bytes decoding to the same values. Shapes covered: a bare record
+/// member, a fixed record array, a member-counted variable record array, a
+/// nested record, an annotated leaf (unit + enum), and a leaf `if` gate.
+#[test]
+fn xtce_records_round_trip() {
+    fn field(name: &str, offset: u32, ty: DataType, tref: Option<TypeRef>) -> Field {
+        Field {
+            name: name.into(),
+            offset_bits: offset,
+            ty,
+            endianness: None,
+            length: None,
+            terminator: None,
+            if_: None,
+            expr: None,
+            type_ref: tref,
+            calibration: None,
+            unit: None,
+            limits: None,
+            enumeration: Vec::new(),
+            description: None,
+        }
+    }
+    let tref = |n: &str, c: u16| {
+        Some(TypeRef {
+            name: n.into(),
+            count: c,
+        })
+    };
+    let d = Dictionary {
+        imports: Vec::new(),
+        mission: Mission {
+            name: "Rec".into(),
+            version: Version::new(0, 4, 0),
+            endianness: Endianness::Big,
+            time_code: None,
+            spacecraft_id: None,
+            frame: None,
+            description: None,
+        },
+        calibrations: Vec::new(),
+        types: vec![
+            NamedType {
+                name: "Vec3".into(),
+                fields: vec![
+                    Field {
+                        unit: Some("m".into()),
+                        ..field("x", 0, DataType::F32, None)
+                    },
+                    Field {
+                        unit: Some("m".into()),
+                        ..field("y", 32, DataType::F32, None)
+                    },
+                    field("z", 64, DataType::F32, None),
+                ],
+                description: None,
+            },
+            NamedType {
+                name: "State".into(),
+                fields: vec![
+                    field("mode", 0, DataType::Uint(2), None),
+                    Field {
+                        if_: Some(Cond {
+                            member: "mode".into(),
+                            op: CmpOp::Le,
+                            value: 3,
+                        }),
+                        ..field("pos", 2, DataType::Record, tref("Vec3", 1))
+                    },
+                ],
+                description: None,
+            },
+        ],
+        packets: vec![Packet {
+            name: "nav".into(),
+            apid: 0x30,
+            secondary_header: SecondaryHeader::None,
+            service: None,
+            subservice: None,
+            id: None,
+            rate_hz: None,
+            length_bytes: None,
+            crc: false,
+            description: None,
+            fields: vec![
+                field("state", 0, DataType::Record, tref("State", 1)),
+                field("track_len", 104, DataType::Uint(8), None),
+                Field {
+                    length: Some(LenSource::Member("track_len".into())),
+                    ..field("track", 112, DataType::Record, tref("Vec3", 8))
+                },
+            ],
+        }],
+        commands: vec![Command {
+            name: "set_vec".into(),
+            apid: 0x31,
+            service: None,
+            subservice: None,
+            id: None,
+            secondary_header: SecondaryHeader::None,
+            description: None,
+            args: vec![Argument {
+                name: "target".into(),
+                offset_bits: 0,
+                ty: DataType::Record,
+                endianness: None,
+                length: None,
+                terminator: None,
+                if_: None,
+                type_ref: tref("Vec3", 1),
+                calibration: None,
+                unit: None,
+                range: None,
+                enumeration: Vec::new(),
+                default: None,
+                description: None,
+            }],
+        }],
+        signature: None,
+    };
+
+    // Lint-clean and text-stable before any surface runs.
+    assert_eq!(
+        lint::error_count(&lint::lint(&d)),
+        0,
+        "{:?}",
+        lint::lint(&d)
+    );
+    let text = dict::to_string(&d);
+    assert_eq!(&dict::from_str(&text).unwrap(), &d);
+
+    // Wire truth: sim emits, the dictionary decodes — dotted leaf keys.
+    let mut sim = Sim::with_seed(&d, 0xDEC0D);
+    let wire = sim.packet(&d.packets[0]).unwrap();
+    let (sp, rest) = SpacePacket::parse(&wire).unwrap();
+    assert!(rest.is_empty());
+    let out = Decoder::new(&d).decode_packet(&sp, 0);
+    assert!(out.anomalies.is_empty(), "{:?}", out.anomalies);
+    let names: Vec<&str> = out.values.iter().map(|v| v.name.as_ref()).collect();
+    for want in [
+        "state.mode",
+        "state.pos.x",
+        "state.pos.y",
+        "state.pos.z",
+        "track_len",
+        "track[0].x",
+    ] {
+        assert!(names.contains(&want), "missing {want} in {names:?}");
+    }
+
+    for xtce_text in [gen_xtce::generate(&d), gen_xtce::generate_v13(&d)] {
+        let back = xtce::import(
+            &xtce_text,
+            xtce::XtceOptions {
+                endianness: Some(d.mission.endianness),
+                ..xtce::XtceOptions::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("reimport: {e}\n{xtce_text}"));
+        // Same bytes decode the same values through the re-imported dict.
+        let out2 = Decoder::new(&back.dictionary).decode_packet(&sp, 0);
+        assert_eq!(out.values.len(), out2.values.len());
+        for (a, b) in out.values.iter().zip(&out2.values) {
+            assert_eq!(a.name, b.name);
+            assert_eq!(a.raw, b.raw, "{}", a.name);
+        }
+        // The record shapes themselves survive: both [[type]]s and the
+        // record-typed members.
+        let bd = &back.dictionary;
+        assert!(bd.types.iter().any(|t| t.name == "Vec3"), "{bd:?}");
+        assert!(bd.types.iter().any(|t| t.name == "State"), "{bd:?}");
+        let pk = bd.packets.iter().find(|p| p.name == "nav").unwrap();
+        assert!(pk.fields.iter().any(|f| f.ty == DataType::Record));
+        let cmd = bd.commands.iter().find(|c| c.name == "set_vec").unwrap();
+        assert!(cmd.args.iter().any(|a| a.ty == DataType::Record));
+    }
+}

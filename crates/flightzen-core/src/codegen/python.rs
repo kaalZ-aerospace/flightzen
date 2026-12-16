@@ -1,6 +1,6 @@
 //! Python module generation. See the [module docs](super).
 
-use super::{comment, defs, ident, num, unit_ident, Def, Item};
+use super::{comment, defs, eng_leaves, ident, num, type_order, unit_ident, Def, Item};
 use crate::model::*;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
@@ -236,9 +236,15 @@ def _fzdiv(a: int, b: int) -> int:
     }
 
     // Packet class names are allocated first — a packet keeps its name and
-    // a colliding unit gets `_2`.
+    // a colliding unit gets `_2`. `[[type]]` classes allocate before
+    // packets so a type keeps its name on a collision.
     let defs = defs(d);
     let mut classes = BTreeSet::new();
+    let order = type_order(d);
+    let mut type_cls: TypeClasses = BTreeMap::new();
+    for t in &order {
+        type_cls.insert(t.name.clone(), class_name(&t.name, &mut classes));
+    }
     let cls_names: Vec<String> = defs
         .iter()
         .map(|def| class_name(def.name, &mut classes))
@@ -385,10 +391,11 @@ def _fzdiv(a: int, b: int) -> int:
     }
 
     classes.extend(unit_ty.values().cloned());
+    write_type_classes(&mut o, &type_cls, &order);
     let mut tm = Vec::new();
     let mut tc = Vec::new();
     for (def, cls) in defs.iter().zip(&cls_names) {
-        write_class(&mut o, cls, def, &unit_ty);
+        write_class(&mut o, cls, def, &unit_ty, d, &type_cls);
         if def.command {
             tc.push(cls.clone());
         } else {
@@ -413,9 +420,15 @@ def _fzdiv(a: int, b: int) -> int:
 /// Reads one scalar `ty` whose offset is `off` — a Python expression, so
 /// array elements pass `off + _i*ebits` inside a comprehension.
 fn decode_expr(it: &Item<'_>, ty: DataType, off: &str) -> String {
+    decode_expr_en(it.endianness, ty, off)
+}
+
+/// `decode_expr` with the endianness explicit — `[[type]]` leaves carry
+/// their own.
+fn decode_expr_en(en: Endianness, ty: DataType, off: &str) -> String {
     let bits = ty.bits();
     let mut v = format!("_get(data, {off}, {bits})");
-    if it.endianness == Endianness::Little && bits > 8 {
+    if en == Endianness::Little && bits > 8 {
         v = format!("_swap({v}, {})", bits / 8);
     }
     match ty {
@@ -426,18 +439,28 @@ fn decode_expr(it: &Item<'_>, ty: DataType, off: &str) -> String {
     }
 }
 
-/// Sequence-unit cap of a variable member (elements for arrays, octets
-/// for strings/bytes).
-fn var_cap(ty: DataType) -> Option<u32> {
-    match ty {
-        DataType::Array(_, n) | DataType::Text(n) | DataType::Bytes(n) => Some(n as u32),
-        _ => None,
-    }
-}
-
-/// One member's decode expression (list for arrays, str for text).
-fn member_decode(it: &Item<'_>, count: Option<&str>) -> String {
+/// One member's decode expression (list for arrays, str for text, a
+/// record dataclass instance — or list of them — for `[[type]]` refs).
+#[allow(clippy::too_many_arguments)]
+fn member_decode(
+    it: &Item<'_>,
+    count: Option<&str>,
+    d: &Dictionary,
+    type_cls: &TypeClasses,
+    def: &Def<'_>,
+) -> String {
     match it.ty {
+        DataType::Record => rec_decode(
+            d,
+            type_cls,
+            def,
+            &it.offset_bits.to_string(),
+            it.ty,
+            it.type_ref,
+            it.endianness,
+            count,
+            0,
+        ),
         DataType::Array(elem, n) => {
             let ebits = elem.dtype().bits();
             let n = count.map_or_else(|| n.to_string(), ToString::to_string);
@@ -467,7 +490,14 @@ fn member_decode(it: &Item<'_>, count: Option<&str>) -> String {
 }
 
 /// One member's encode statements (indent 8).
-fn member_encode(it: &Item<'_>, f: &str, count: Option<&str>) -> String {
+#[allow(clippy::too_many_arguments)]
+fn member_encode(
+    it: &Item<'_>,
+    f: &str,
+    count: Option<&str>,
+    d: &Dictionary,
+    type_cls: &TypeClasses,
+) -> String {
     let put = |ind: &str, ty: DataType, off: &str, v: &str| {
         let bits = ty.bits();
         let mut v = match ty {
@@ -489,6 +519,23 @@ fn member_encode(it: &Item<'_>, f: &str, count: Option<&str>) -> String {
         format!("{ind}_put(buf, {off}, {bits}, {v})\n")
     };
     match it.ty {
+        DataType::Record => {
+            let mut b = String::new();
+            rec_encode(
+                &mut b,
+                "        ",
+                d,
+                type_cls,
+                &it.offset_bits.to_string(),
+                it.ty,
+                it.type_ref,
+                it.endianness,
+                count,
+                0,
+                &format!("self.{f}"),
+            );
+            b
+        }
         DataType::Array(elem, n) => {
             let ebits = elem.dtype().bits();
             let n = count.map_or_else(|| n.to_string(), ToString::to_string);
@@ -536,7 +583,473 @@ fn member_encode(it: &Item<'_>, f: &str, count: Option<&str>) -> String {
     }
 }
 
-fn write_class(o: &mut String, cls: &str, def: &Def<'_>, unit_ty: &BTreeMap<String, String>) {
+/// Python type/dataclass-name lookup for `[[type]]` records.
+pub(crate) type TypeClasses = BTreeMap<String, String>;
+
+/// `(annotation, default)` for one record leaf or member in a dataclass.
+fn py_field_type(
+    type_cls: &TypeClasses,
+    ty: DataType,
+    tref: Option<&TypeRef>,
+    conditional: bool,
+) -> (String, String) {
+    let (ty, init) = match ty {
+        DataType::Record => {
+            let cls = tref
+                .and_then(|t| type_cls.get(&t.name))
+                .cloned()
+                .unwrap_or_else(|| "object".into());
+            let n = tref.map_or(1, |t| t.count as u32);
+            if n > 1 {
+                (
+                    "list".to_string(),
+                    format!("field(default_factory=lambda: [{cls}() for _ in range({n})])"),
+                )
+            } else {
+                (cls.clone(), format!("field(default_factory={cls})"))
+            }
+        }
+        DataType::Array(elem, n) => {
+            let z = if elem.dtype().is_float() { "0.0" } else { "0" };
+            (
+                "list".into(),
+                format!("field(default_factory=lambda: [{z}] * {n})"),
+            )
+        }
+        DataType::Text(_) => ("str".into(), lit("")),
+        DataType::Bytes(n) => ("bytes".into(), format!("bytes({n})")),
+        DataType::F32 | DataType::F64 => ("float".into(), "0.0".into()),
+        _ => ("int".into(), "0".into()),
+    };
+    if conditional {
+        (format!("Optional[{ty}]"), "None".into())
+    } else {
+        (ty, init)
+    }
+}
+
+/// Emits one `@dataclass` per `[[type]]`, dependency order (inner types
+/// first so `default_factory` names resolve).
+fn write_type_classes(o: &mut String, type_cls: &TypeClasses, order: &[&NamedType]) {
+    for t in order {
+        let cls = &type_cls[&t.name];
+        let _ = writeln!(o, "\n@dataclass\nclass {cls}:");
+        if let Some(desc) = &t.description {
+            let _ = writeln!(
+                o,
+                "    \"\"\"{}\"\"\"\n",
+                comment(desc).replace('"', "'").replace('\\', "/")
+            );
+        }
+        let names = field_names(t);
+        for (f, fname) in t.fields.iter().zip(&names) {
+            let (ty, init) = py_field_type(type_cls, f.ty, f.type_ref.as_ref(), f.if_.is_some());
+            let mut c = Vec::new();
+            if let Some(u) = &f.unit {
+                c.push(format!("unit {}", comment(u)));
+            }
+            if let Some(desc) = &f.description {
+                c.push(comment(desc));
+            }
+            let c = if c.is_empty() {
+                String::new()
+            } else {
+                format!("  # {}", c.join(" "))
+            };
+            let _ = writeln!(o, "    {fname}: {ty} = {init}{c}");
+        }
+        if t.fields.is_empty() {
+            o.push_str("    pass\n");
+        }
+    }
+}
+
+/// `[[type]]` member names as Python identifiers — one sanitised set per
+/// type, shared by the dataclass and every decode/encode site.
+fn field_names(nt: &NamedType) -> Vec<String> {
+    let mut taken = BTreeSet::new();
+    nt.fields
+        .iter()
+        .map(|f| ident(&f.name, PY_KEYWORDS, &mut taken))
+        .collect()
+}
+
+/// A record leaf's `if` condition as a Python expression over `data`:
+/// a sibling leaf reads at `bit + offset` (the record instance base),
+/// an outer member at its absolute offset — the same lookup order the
+/// decoder uses. `None` when the operand is not a scalar wire value.
+fn leaf_cond(d: &Dictionary, def: &Def<'_>, nt: &NamedType, bit: &str, c: &Cond) -> Option<String> {
+    let (off, ty) = d
+        .resolve_path(&nt.fields, &c.member)
+        .map(|p| (format!("({bit}) + {}", p.offset_bits), p.ty))
+        .or_else(|| {
+            d.resolve_path(&def.items, &c.member)
+                .map(|p| (p.offset_bits.to_string(), p.ty))
+        })?;
+    if ty == DataType::Record {
+        return None;
+    }
+    let mut v = format!("_get(data, {off}, {})", ty.bits());
+    if let DataType::Int(n) = ty {
+        v = format!("_sext({v}, {n})");
+    }
+    Some(format!("({v} {} {})", c.op.as_str(), c.value))
+}
+
+/// Decode expression for one record leaf at bit offset `bit` — `depth`
+/// is the next free index-variable slot.
+#[allow(clippy::too_many_arguments)]
+fn leaf_decode_expr(
+    d: &Dictionary,
+    type_cls: &TypeClasses,
+    def: &Def<'_>,
+    nt: &NamedType,
+    bit: &str,
+    i: usize,
+    en: Endianness,
+    depth: usize,
+) -> String {
+    let f = &nt.fields[i];
+    let fen = f.endianness.unwrap_or(en);
+    let fbit = format!("({bit}) + {}", f.offset_bits);
+    let e = match f.ty {
+        DataType::Record => rec_decode(
+            d,
+            type_cls,
+            def,
+            &fbit,
+            f.ty,
+            f.type_ref.as_ref(),
+            fen,
+            None,
+            depth,
+        ),
+        DataType::Array(elem, n) => {
+            let ebits = elem.dtype().bits();
+            format!(
+                "[{} for _a{depth} in range({n})]",
+                decode_expr_en(
+                    fen,
+                    elem.dtype(),
+                    &format!("({fbit}) + _a{depth} * {ebits}")
+                )
+            )
+        }
+        DataType::Text(octets) => {
+            let b0 = format!("(({fbit}) // 8)");
+            format!(
+                "data[{b0}:{b0} + {octets}].split(b\"\\x00\")[0].decode(\"utf-8\", \"replace\")"
+            )
+        }
+        DataType::Bytes(octets) => {
+            let b0 = format!("(({fbit}) // 8)");
+            format!("bytes(data[{b0}:{b0} + {octets}])")
+        }
+        _ => decode_expr_en(fen, f.ty, &fbit),
+    };
+    if let Some(c) = &f.if_ {
+        if let Some(cond) = leaf_cond(d, def, nt, bit, c) {
+            return format!("({e}) if {cond} else None");
+        }
+    }
+    e
+}
+
+/// Decode expression constructing one record instance (`Vec3(...)`) or
+/// list of them — `bit` is the instance's bit-offset expression and
+/// `count` the element-count expression for `length` members.
+#[allow(clippy::too_many_arguments)]
+fn rec_decode(
+    d: &Dictionary,
+    type_cls: &TypeClasses,
+    def: &Def<'_>,
+    bit: &str,
+    ty: DataType,
+    tref: Option<&TypeRef>,
+    en: Endianness,
+    count: Option<&str>,
+    depth: usize,
+) -> String {
+    let Some(tref) = tref else {
+        return "None".into();
+    };
+    let Some(nt) = d.named_type(&tref.name) else {
+        return "None".into();
+    };
+    let cls = type_cls
+        .get(&tref.name)
+        .cloned()
+        .unwrap_or_else(|| "object".into());
+    let _ = ty;
+    let span = d.type_span(&tref.name).unwrap_or(0);
+    let names = field_names(nt);
+    let ctor = |bit: &str| {
+        let args: Vec<String> = (0..nt.fields.len())
+            .map(|i| {
+                format!(
+                    "{}={}",
+                    names[i],
+                    leaf_decode_expr(d, type_cls, def, nt, bit, i, en, depth + 1)
+                )
+            })
+            .collect();
+        format!("{cls}({})", args.join(", "))
+    };
+    if tref.count <= 1 && count.is_none() {
+        return ctor(bit);
+    }
+    let n = count.map_or_else(|| tref.count.to_string(), ToString::to_string);
+    let elem_bit = format!("({bit}) + _r{depth} * {span}");
+    format!("[{} for _r{depth} in range({n})]", ctor(&elem_bit))
+}
+
+/// `_put` statement for one scalar leaf value.
+fn put_stmt(en: Endianness, ty: DataType, off: &str, val: &str, ind: &str) -> String {
+    let bits = ty.bits();
+    let mut v = match ty {
+        DataType::F32 => format!("_f32_bits({val})"),
+        DataType::F64 => format!("_f64_bits({val})"),
+        _ => format!("int({val})"),
+    };
+    if en == Endianness::Little && bits > 8 {
+        v = format!(
+            "_swap({v} & 0x{:X}, {})",
+            if bits < 64 {
+                (1u64 << bits) - 1
+            } else {
+                u64::MAX
+            },
+            bits / 8
+        );
+    }
+    format!("{ind}_put(buf, {off}, {bits}, {v})\n")
+}
+
+/// Encode statements for one record leaf — `access` is the Python
+/// attribute path (`self.position`, `self.track[_r0]`).
+#[allow(clippy::too_many_arguments)]
+fn leaf_encode(
+    o: &mut String,
+    ind: &str,
+    d: &Dictionary,
+    type_cls: &TypeClasses,
+    nt: &NamedType,
+    names: &[String],
+    access: &str,
+    bit: &str,
+    i: usize,
+    en: Endianness,
+    depth: usize,
+) {
+    let f = &nt.fields[i];
+    let fen = f.endianness.unwrap_or(en);
+    let fbit = format!("({bit}) + {}", f.offset_bits);
+    let v = format!("{access}.{}", names[i]);
+    let body = match f.ty {
+        DataType::Record => {
+            let mut b = String::new();
+            rec_encode(
+                &mut b,
+                ind,
+                d,
+                type_cls,
+                &fbit,
+                f.ty,
+                f.type_ref.as_ref(),
+                fen,
+                None,
+                depth + 1,
+                &v,
+            );
+            b
+        }
+        DataType::Array(elem, n) => {
+            let ebits = elem.dtype().bits();
+            format!(
+                "{ind}for _a{depth} in range({n}):\n{}",
+                put_stmt(
+                    fen,
+                    elem.dtype(),
+                    &format!("({fbit}) + _a{depth} * {ebits}"),
+                    &format!("{v}[_a{depth}]"),
+                    &format!("{ind}    ")
+                )
+            )
+        }
+        DataType::Text(octets) => {
+            let b0 = format!("(({fbit}) // 8)");
+            format!(
+                "{ind}for _i, _c in enumerate({v}.encode(\"utf-8\", \"replace\")[:{octets}]):\n{ind}    buf[{b0} + _i] = _c\n"
+            )
+        }
+        DataType::Bytes(octets) => {
+            let b0 = format!("(({fbit}) // 8)");
+            format!("{ind}buf[{b0}:{b0} + {octets}] = {v}[:{octets}]\n")
+        }
+        _ => put_stmt(fen, f.ty, &fbit, &v, ind),
+    };
+    if f.if_.is_some() {
+        let _ = writeln!(o, "{ind}if {v} is not None:");
+        for line in body.lines() {
+            let _ = writeln!(o, "{ind}    {line}");
+        }
+    } else {
+        o.push_str(&body);
+    }
+}
+
+/// Encode statements for a record member — loops over instances for
+/// arrays; `count` is the element-count expression for `length` members.
+#[allow(clippy::too_many_arguments)]
+fn rec_encode(
+    o: &mut String,
+    ind: &str,
+    d: &Dictionary,
+    type_cls: &TypeClasses,
+    bit: &str,
+    ty: DataType,
+    tref: Option<&TypeRef>,
+    en: Endianness,
+    count: Option<&str>,
+    depth: usize,
+    access: &str,
+) {
+    let Some(tref) = tref else { return };
+    let Some(nt) = d.named_type(&tref.name) else {
+        return;
+    };
+    let _ = ty;
+    let span = d.type_span(&tref.name).unwrap_or(0);
+    let names = field_names(nt);
+    if tref.count <= 1 && count.is_none() {
+        record_fields_encode(o, ind, d, type_cls, bit, nt, &names, en, depth, access);
+        return;
+    }
+    let n = count.map_or_else(|| tref.count.to_string(), ToString::to_string);
+    let _ = writeln!(o, "{ind}for _r{depth} in range({n}):");
+    record_fields_encode(
+        o,
+        &format!("{ind}    "),
+        d,
+        type_cls,
+        &format!("({bit}) + _r{depth} * {span}"),
+        nt,
+        &names,
+        en,
+        depth + 1,
+        &format!("{access}[_r{depth}]"),
+    );
+}
+
+/// Per-leaf encode for one record instance.
+#[allow(clippy::too_many_arguments)]
+fn record_fields_encode(
+    o: &mut String,
+    ind: &str,
+    d: &Dictionary,
+    type_cls: &TypeClasses,
+    bit: &str,
+    nt: &NamedType,
+    names: &[String],
+    en: Endianness,
+    depth: usize,
+    access: &str,
+) {
+    for i in 0..nt.fields.len() {
+        leaf_encode(o, ind, d, type_cls, nt, names, access, bit, i, en, depth);
+    }
+}
+
+/// `eng()` entries for a record member: one flat dotted key per scalar
+/// leaf (`position.x`, `history.x` — array dimensions collapse to lists,
+/// matching how top-level arrays report one list per member).
+fn eng_record_lines(
+    d: &Dictionary,
+    it: &Item<'_>,
+    f: &str,
+    unit_ty: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut leaves = Vec::new();
+    let is_array = it.length.is_some() || it.type_ref.is_some_and(|t| t.count > 1);
+    let base = if is_array {
+        format!("self.{f}[{{i0}}]")
+    } else {
+        format!("self.{f}")
+    };
+    eng_leaves(
+        d,
+        &base,
+        f,
+        f,
+        None,
+        it.ty,
+        it.type_ref,
+        it.endianness,
+        usize::from(is_array),
+        &|nt| field_names(nt),
+        &mut leaves,
+    );
+    let member_absent = it.cond.is_some() || it.expr.is_some();
+    leaves
+        .iter()
+        .map(|leaf| {
+            let ut = leaf.unit.and_then(|u| {
+                if leaf.calibration.is_some() || leaf.enumeration.is_empty() {
+                    unit_ty.get(u)
+                } else {
+                    None
+                }
+            });
+            let at = |e: String| match ut {
+                Some(u) => format!("{u}({e})"),
+                None => e,
+            };
+            // `{iK}` slots become `_iK` loop variables.
+            let mut acc = leaf.access.clone();
+            for k in 0..leaf.indices {
+                acc = acc.replace(&format!("{{i{k}}}"), &format!("_i{k}"));
+            }
+            let mut inner = match (leaf.calibration, leaf.enumeration.is_empty()) {
+                (Some(c), _) => at(format!("(lambda raw: {})(float({acc}))", cal_expr(c))),
+                (None, true) => at(format!("float({acc})")),
+                (None, false) => "None".into(),
+            };
+            if leaf.conditional {
+                inner = format!("(None if {acc} is None else {inner})");
+            }
+            // Wrap in one comprehension per index dimension, outermost
+            // first — the container of `{iK}` is the access prefix.
+            let mut v = inner;
+            for k in (0..leaf.indices).rev() {
+                let marker = format!("{{i{k}}}");
+                let Some(pos) = leaf.access.find(&marker) else {
+                    break;
+                };
+                let mut cont = leaf.access[..pos]
+                    .strip_suffix('[')
+                    .unwrap_or(&leaf.access[..pos])
+                    .to_string();
+                for j in 0..k {
+                    cont = cont.replace(&format!("{{i{j}}}"), &format!("_i{j}"));
+                }
+                v = format!("[{v} for _i{k} in range(len({cont}))]");
+            }
+            if member_absent {
+                v = format!("(None if self.{f} is None else {v})");
+            }
+            format!("            {}: {v},", lit(&leaf.dotted))
+        })
+        .collect()
+}
+
+fn write_class(
+    o: &mut String,
+    cls: &str,
+    def: &Def<'_>,
+    unit_ty: &BTreeMap<String, String>,
+    d: &Dictionary,
+    type_cls: &TypeClasses,
+) {
     let mut fids = BTreeSet::new();
     let names: Vec<String> = def
         .items
@@ -628,19 +1141,20 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>, unit_ty: &BTreeMap<Stri
     );
 
     for (i, (it, f)) in def.items.iter().zip(&names).enumerate() {
-        let (ty, zero) = match it.ty {
+        let (ty, zero): (String, String) = match it.ty {
+            DataType::Record => py_field_type(type_cls, it.ty, it.type_ref, false),
             DataType::Array(elem, n) => {
                 let z = if elem.dtype().is_float() { "0.0" } else { "0" };
                 // Dataclasses reject mutable defaults; a factory owns it.
                 (
-                    "list",
+                    "list".into(),
                     format!("field(default_factory=lambda: [{z}] * {n})"),
                 )
             }
-            DataType::Text(_) => ("str", lit("")),
-            DataType::Bytes(n) => ("bytes", format!("bytes({n})")),
-            DataType::F32 | DataType::F64 => ("float", "0.0".into()),
-            _ => ("int", "0".into()),
+            DataType::Text(_) => ("str".into(), lit("")),
+            DataType::Bytes(n) => ("bytes".into(), format!("bytes({n})")),
+            DataType::F32 | DataType::F64 => ("float".into(), "0.0".into()),
+            _ => ("int".into(), "0".into()),
         };
         let init = match (def.command, it.default, it.calibration) {
             (true, Some(v), None) if it.ty.count().is_none() && !it.ty.is_text() => match it.ty {
@@ -689,7 +1203,7 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>, unit_ty: &BTreeMap<Stri
                 // is the wire span (payload + terminator), `_t{i}` flags
                 // the hit so the value can drop the delimiter.
                 let b0 = it.offset_bits / 8;
-                let cap = var_cap(it.ty).unwrap_or(0);
+                let cap = it.cap_units.unwrap_or(0);
                 let _ = writeln!(
                     o,
                     "        _s{i} = data[{b0}:{b0} + min({cap}, max(len(data) - {b0}, 0))]\n        _h{i} = _s{i}.find(bytes([{t}]))\n        _n{i} = (_h{i} + 1) if _h{i} >= 0 else len(_s{i})\n        _t{i} = 1 if _h{i} >= 0 else 0"
@@ -697,8 +1211,8 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>, unit_ty: &BTreeMap<Stri
             }
             let count = it.length.as_ref().map(|src| {
                 // Room in sequence units: element width for arrays,
-                // octets for strings/bytes.
-                let unit = it.ty.seq_unit_bits();
+                // record span for records, octets for strings/bytes.
+                let unit = it.seq_unit_bits;
                 let room = if unit == 8 {
                     format!("max(len(data) - {}, 0)", it.offset_bits / 8)
                 } else {
@@ -717,7 +1231,7 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>, unit_ty: &BTreeMap<Stri
                 };
                 format!(
                     "_n{i} = min(int({raw}), {}, {room})",
-                    var_cap(it.ty).unwrap_or(0)
+                    it.cap_units.unwrap_or(0)
                 )
             });
             if let Some(c) = count {
@@ -803,7 +1317,7 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>, unit_ty: &BTreeMap<Stri
                 );
                 continue;
             }
-            let mut d = member_decode(it, count_expr.as_deref());
+            let mut d = member_decode(it, count_expr.as_deref(), d, type_cls, def);
             if let Some(c) = &it.cond {
                 let j = def
                     .items
@@ -847,7 +1361,7 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>, unit_ty: &BTreeMap<Stri
                 o,
                 "        _n{i} = (self.{n} + 1) if self.{n} else min(len(self.{f}) + 1, {cap})\n        if _n{i} < 1 or _n{i} > {cap}:\n            raise ValueError(\"{f} span is outside its cap\")",
                 n = count_names[i].as_deref().unwrap_or("0"),
-                cap = var_cap(it.ty).unwrap_or(0)
+                cap = it.cap_units.unwrap_or(0)
             );
         }
         if let Some(src) = it.length {
@@ -869,7 +1383,7 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>, unit_ty: &BTreeMap<Stri
             let _ = writeln!(
                 o,
                 "        _n{i} = int({raw})\n        if _n{i} < 0 or _n{i} > {}:\n            raise ValueError(\"{f} length exceeds its cap\")",
-                var_cap(it.ty).unwrap_or(0)
+                it.cap_units.unwrap_or(0)
             );
         }
     }
@@ -877,7 +1391,7 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>, unit_ty: &BTreeMap<Stri
         .items
         .iter()
         .filter(|it| it.expr.is_none())
-        .map(|it| it.offset_bits as u64 + it.ty.bits() as u64)
+        .map(|it| it.offset_bits as u64 + it.span_bits)
         .max()
         .unwrap_or(0);
     let tail_need = def
@@ -885,12 +1399,12 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>, unit_ty: &BTreeMap<Stri
         .iter()
         .enumerate()
         .find(|(_, it)| {
-            it.offset_bits as u64 + it.ty.bits() as u64 == max_end
+            it.offset_bits as u64 + it.span_bits == max_end
                 && (it.length.is_some() || it.cond.is_some() || it.terminator.is_some())
         })
         .map(|(i, it)| {
             let absent = format!("{}", it.offset_bits.div_ceil(8));
-            let unit = it.ty.seq_unit_bits();
+            let unit = it.seq_unit_bits;
             let present = if it.length.is_some() || it.terminator.is_some() {
                 if unit == 8 {
                     format!("{} + _n{i}", it.offset_bits / 8)
@@ -898,7 +1412,7 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>, unit_ty: &BTreeMap<Stri
                     format!("({} + _n{i} * {unit} + 7) // 8", it.offset_bits)
                 }
             } else {
-                format!("{absent} + {}", it.ty.bits().div_ceil(8))
+                format!("{absent} + {}", it.span_bits.div_ceil(8))
             };
             if it.cond.is_some() {
                 format!(
@@ -923,7 +1437,7 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>, unit_ty: &BTreeMap<Stri
         } else {
             it.length.as_ref().map(|_| format!("_n{i}"))
         };
-        let body = member_encode(it, f, count.as_deref());
+        let body = member_encode(it, f, count.as_deref(), d, type_cls);
         if it.cond.is_some() {
             let _ = writeln!(o, "        if self.{f} is not None:");
             for line in body.lines() {
@@ -940,6 +1454,10 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>, unit_ty: &BTreeMap<Stri
     );
     let mut eng_lines = Vec::new();
     for (it, f) in def.items.iter().zip(&names) {
+        if it.ty == DataType::Record {
+            eng_lines.extend(eng_record_lines(d, it, f, unit_ty));
+            continue;
+        }
         // A declared unit wraps each engineering value in its `float`
         // subclass — applied to the per-element expression for arrays.
         // An uncalibrated enumerated member stays untyped even when

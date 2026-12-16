@@ -89,7 +89,7 @@ fn raw_text(r: &Raw) -> String {
 pub fn value_key(v: &crate::decode::Value<'_>) -> String {
     match v.index {
         Some(i) => alloc::format!("{}[{i}]", v.name),
-        None => v.name.into(),
+        None => v.name.to_string(),
     }
 }
 

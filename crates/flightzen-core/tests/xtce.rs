@@ -121,7 +121,7 @@ fn d_has(v: &Value<'_>) -> bool {
         "sa_px_voltage",
         "sa_px_current",
     ]
-    .contains(&v.name)
+    .contains(&v.name.as_ref())
 }
 
 #[test]

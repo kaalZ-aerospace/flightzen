@@ -79,10 +79,11 @@ pub struct PusInfo {
 }
 
 /// One decoded parameter or argument — one per array element too
-/// (`index` set, name shared).
+/// (`index` set, name shared). Record leaves carry their dotted/indexed
+/// key verbatim (`pos.x`, `history[2].z`) with `index` unset.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Value<'d> {
-    pub name: &'d str,
+    pub name: alloc::borrow::Cow<'d, str>,
     /// Element index when the field is a fixed array.
     pub index: Option<u16>,
     pub raw: Raw,
@@ -204,11 +205,7 @@ fn find_packet<'d>(
 ) -> Option<&'d Packet> {
     let it = dict.packets.iter().map(|p| {
         let id = p.id.as_ref().map(|id| {
-            let place = p
-                .fields
-                .iter()
-                .find(|f| f.name == id.field)
-                .map(|f| (f.offset_bits, f.ty, f.endianness));
+            let place = resolve_leaf(dict, &p.fields, &id.field);
             id_matches(dict, data, p.secondary_header, id, place)
         });
         (p, p.apid, p.service, p.subservice, id)
@@ -224,11 +221,7 @@ fn find_command<'d>(
 ) -> Option<&'d Command> {
     let it = dict.commands.iter().map(|c| {
         let id = c.id.as_ref().map(|id| {
-            let place = c
-                .args
-                .iter()
-                .find(|a| a.name == id.field)
-                .map(|a| (a.offset_bits, a.ty, a.endianness));
+            let place = resolve_leaf(dict, &c.args, &id.field);
             id_matches(dict, data, c.secondary_header, id, place)
         });
         (c, c.apid, c.service, c.subservice, id)
@@ -236,11 +229,22 @@ fn find_command<'d>(
     select(it, apid, pus)
 }
 
+/// A decoded-key path — `pos.x`, `history[2].z`, `pos.inner.a` — resolved
+/// against a member list and `dict.types` for `id` matching.
+fn resolve_leaf<M: MemberLayout>(
+    dict: &Dictionary,
+    members: &[M],
+    path: &str,
+) -> Option<(u32, DataType, Option<Endianness>)> {
+    dict.resolve_path(members, path)
+        .map(|p| (p.offset_bits, p.ty, p.endianness))
+}
+
 /// One wire value with calibration, enum and limits applied.
 #[allow(clippy::too_many_arguments)]
 fn one_value<'d>(
     dict: &'d Dictionary,
-    name: &'d str,
+    name: alloc::borrow::Cow<'d, str>,
     index: Option<u16>,
     raw: Raw,
     calibration: &'d Option<CalibrationRef>,
@@ -349,15 +353,17 @@ fn sat_raw(v: i64, ty: DataType) -> Raw {
 }
 
 /// Reads one field/argument: one [`Value`] per element for array fields,
+/// one per leaf for records (`outer.inner` / `outer[i].inner` keys),
 /// otherwise a single value. `None` when the member lies (partly) beyond
 /// the buffer; `Some(empty)` is a legitimately empty variable member.
 #[allow(clippy::too_many_arguments)]
 fn read_values<'d>(
     dict: &'d Dictionary,
     buf: &[u8],
-    name: &'d str,
+    name: alloc::borrow::Cow<'d, str>,
     offset_bits: u32,
     ty: DataType,
+    type_ref: Option<&'d TypeRef>,
     length: Option<&LenSource>,
     terminator: Option<u8>,
     field_index: usize,
@@ -370,6 +376,70 @@ fn read_values<'d>(
     limits: Option<&Limits>,
 ) -> Option<Vec<Value<'d>>> {
     let endian = endianness.unwrap_or(dict.mission.endianness);
+    if let DataType::Record = ty {
+        let tref = type_ref?;
+        let nt = dict.named_type(&tref.name)?;
+        let span = dict.type_span(&tref.name)?;
+        let (count, partial) = length.map_or((tref.count, false), |l| {
+            var_count(l, values, buf, offset_bits, tref.count, span)
+        });
+        if partial {
+            anomalies.push(Anomaly::PartialTail { field: field_index });
+        }
+        let mut out: Vec<Value<'d>> = Vec::new();
+        for i in 0..count {
+            let base = offset_bits as u64 + i as u64 * span;
+            // `pos.x` for a single record, `history[2].z` for elements of
+            // a record array — the same key shape arrays get.
+            let inst = if tref.count > 1 || length.is_some() {
+                alloc::format!("{name}[{i}]")
+            } else {
+                alloc::string::String::from(name.as_ref())
+            };
+            for leaf in &nt.fields {
+                // A leaf `if` reads sibling leaves of this record
+                // instance (`if = "flag == 1"` looks up `pos.flag`,
+                // falling back to a plain member name).
+                if let Some(c) = &leaf.if_ {
+                    let key = alloc::format!("{inst}.{}", c.member);
+                    let met = out
+                        .iter()
+                        .find(|v| v.name.as_ref() == key.as_str() && v.index.is_none())
+                        .or_else(|| {
+                            values
+                                .iter()
+                                .find(|v| v.name.as_ref() == c.member.as_str() && v.index.is_none())
+                        })
+                        .and_then(|v| v.raw.as_i128())
+                        .is_some_and(|v| c.test(v));
+                    if !met {
+                        continue;
+                    }
+                }
+                let key = alloc::format!("{inst}.{}", leaf.name);
+                let vs = read_values(
+                    dict,
+                    buf,
+                    key.into(),
+                    (base + leaf.offset_bits as u64) as u32,
+                    leaf.ty,
+                    leaf.type_ref.as_ref(),
+                    leaf.length.as_ref(),
+                    leaf.terminator,
+                    field_index,
+                    anomalies,
+                    values,
+                    leaf.endianness,
+                    &leaf.calibration,
+                    &leaf.unit,
+                    &leaf.enumeration,
+                    leaf.limits.as_ref(),
+                )?;
+                out.extend(vs);
+            }
+        }
+        return Some(out);
+    }
     if let DataType::Array(elem, cap) = ty {
         let ebits = elem.dtype().bits() as u64;
         let (count, partial) = length.map_or((cap, false), |l| {
@@ -389,7 +459,7 @@ fn read_values<'d>(
             .ok()?;
             out.push(one_value(
                 dict,
-                name,
+                name.clone(),
                 Some(i),
                 raw,
                 calibration,
@@ -596,7 +666,7 @@ impl<'d> Decoder<'d> {
                         if let Some(v) = v {
                             out.values.push(one_value(
                                 dict,
-                                &f.name,
+                                f.name.as_str().into(),
                                 None,
                                 sat_raw(v, f.ty),
                                 &f.calibration,
@@ -610,9 +680,10 @@ impl<'d> Decoder<'d> {
                     let vs = read_values(
                         dict,
                         user,
-                        &f.name,
+                        f.name.as_str().into(),
                         f.offset_bits,
                         f.ty,
+                        f.type_ref.as_ref(),
                         f.length.as_ref(),
                         f.terminator,
                         i,
@@ -638,9 +709,10 @@ impl<'d> Decoder<'d> {
                     let vs = read_values(
                         dict,
                         user,
-                        &a.name,
+                        a.name.as_str().into(),
                         a.offset_bits,
                         a.ty,
+                        a.type_ref.as_ref(),
                         a.length.as_ref(),
                         a.terminator,
                         i,
@@ -665,8 +737,8 @@ impl<'d> Decoder<'d> {
         if length_bytes.is_none() {
             // A variable or conditional member that is last on the wire may
             // legitimately carry nothing — the packet may end at its offset.
-            let min_bits = |max_end: u64, off: u32, ty: DataType, shrinkable: bool| {
-                let end = off as u64 + ty.bits() as u64;
+            let min_bits = |max_end: u64, off: u32, span: u64, shrinkable: bool| {
+                let end = off as u64 + span;
                 if shrinkable && end == max_end {
                     off as u64
                 } else {
@@ -675,11 +747,12 @@ impl<'d> Decoder<'d> {
             };
             let need_bits = match def {
                 Some(Definition::Telemetry(pk)) => {
+                    let span = |f: &Field| dict.member_bits(f.ty, f.type_ref.as_ref());
                     let max = pk
                         .fields
                         .iter()
                         .filter(|f| f.expr.is_none())
-                        .map(|f| f.offset_bits as u64 + f.ty.bits() as u64)
+                        .map(|f| f.offset_bits as u64 + span(f))
                         .max()
                         .unwrap_or(0);
                     pk.fields
@@ -689,17 +762,18 @@ impl<'d> Decoder<'d> {
                             min_bits(
                                 max,
                                 f.offset_bits,
-                                f.ty,
+                                span(f),
                                 f.length.is_some() || f.if_.is_some() || f.terminator.is_some(),
                             )
                         })
                         .max()
                 }
                 Some(Definition::Command(c)) => {
+                    let span = |a: &Argument| dict.member_bits(a.ty, a.type_ref.as_ref());
                     let max = c
                         .args
                         .iter()
-                        .map(|a| a.offset_bits as u64 + a.ty.bits() as u64)
+                        .map(|a| a.offset_bits as u64 + span(a))
                         .max()
                         .unwrap_or(0);
                     c.args
@@ -708,7 +782,7 @@ impl<'d> Decoder<'d> {
                             min_bits(
                                 max,
                                 a.offset_bits,
-                                a.ty,
+                                span(a),
                                 a.length.is_some() || a.if_.is_some() || a.terminator.is_some(),
                             )
                         })
