@@ -1,0 +1,148 @@
+# PUS-C standard services — curated FlightZen dictionary (skeleton).
+#
+# Packet Utilisation Standard, ECSS-E-ST-70-41C. The service and
+# subservice numbers are the standard's; APIDs and the time code are
+# placeholders for a mission to adapt. `pus_tm_v2` / `pus_tc_v2`
+# secondary headers carry version, ack flags, service/subservice,
+# counters and the onboard time code natively.
+
+[mission]
+name = "PUS-C services"
+version = "1.0.0"
+endianness = "big"
+spacecraft_id = 0
+time_code = { kind = "CUC", coarse_octets = 4, fine_octets = 2, epoch = "2000-01-01T00:00:00 TAI" }
+
+# --- S1 Request verification (ECSS-E-ST-70-41C §8.1) -------------------
+# Report source data echoes the TC header: packet ID, packet sequence
+# control, then failure reports add a failure code.
+
+[[packet]]
+name = "S1_ACCEPT_SUCCESS"
+apid = 0x101
+secondary_header = "pus_tm_v2"
+service = 1
+subservice = 1
+
+  [[packet.field]]
+  name = "tc_packet_id"
+  offset_bits = 0
+  type = "u16"
+
+  [[packet.field]]
+  name = "tc_seq_control"
+  offset_bits = 16
+  type = "u16"
+
+[[packet]]
+name = "S1_ACCEPT_FAILURE"
+apid = 0x101
+secondary_header = "pus_tm_v2"
+service = 1
+subservice = 2
+
+  [[packet.field]]
+  name = "tc_packet_id"
+  offset_bits = 0
+  type = "u16"
+
+  [[packet.field]]
+  name = "tc_seq_control"
+  offset_bits = 16
+  type = "u16"
+
+  [[packet.field]]
+  name = "fail_code"
+  offset_bits = 32
+  type = "u16"
+  enum = { 1 = "ILLEGAL_APID", 2 = "ILLEGAL_TYPE", 3 = "INVALID_LENGTH" }
+
+[[packet]]
+name = "S1_EXECUTION_FAILURE"
+apid = 0x101
+secondary_header = "pus_tm_v2"
+service = 1
+subservice = 8
+
+  [[packet.field]]
+  name = "tc_packet_id"
+  offset_bits = 0
+  type = "u16"
+
+  [[packet.field]]
+  name = "tc_seq_control"
+  offset_bits = 16
+  type = "u16"
+
+  [[packet.field]]
+  name = "fail_code"
+  offset_bits = 32
+  type = "u16"
+
+# --- S3 Housekeeping (§8.3) -------------------------------------------
+# TM[3,25]: SID plus the collected parameter set — free-form in the
+# standard, modelled as the rest of the packet.
+
+[[packet]]
+name = "S3_HK_REPORT"
+apid = 0x101
+secondary_header = "pus_tm_v2"
+service = 3
+subservice = 25
+
+  [[packet.field]]
+  name = "sid"
+  offset_bits = 0
+  type = "u16"
+
+  [[packet.field]]
+  name = "parameters"
+  offset_bits = 16
+  type = "u8[511]"
+  length = "packet"
+
+# --- S8 Function management (§8.8) ------------------------------------
+# TC[8,1]: function ID plus an octet argument block (rest of packet).
+
+[[command]]
+name = "S8_1_PERFORM_FUNCTION"
+apid = 0x201
+secondary_header = "pus_tc_v2"
+service = 8
+subservice = 1
+
+  [[command.arg]]
+  name = "function_id"
+  offset_bits = 0
+  type = "u16"
+
+  [[command.arg]]
+  name = "arguments"
+  offset_bits = 16
+  type = "u8[509]"
+  length = "packet"
+
+# --- S17 Test (§8.17) --------------------------------------------------
+# TC[17,1] "are you alive": no application data.
+
+[[command]]
+name = "S17_1_ARE_YOU_ALIVE"
+apid = 0x201
+secondary_header = "pus_tc_v2"
+service = 17
+subservice = 1
+
+# TM[17,2] connection report: free-form response data.
+
+[[packet]]
+name = "S17_2_CONNECTION_REPORT"
+apid = 0x101
+secondary_header = "pus_tm_v2"
+service = 17
+subservice = 2
+
+  [[packet.field]]
+  name = "response"
+  offset_bits = 0
+  type = "u8[512]"
+  length = "packet"

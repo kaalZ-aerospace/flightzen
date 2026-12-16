@@ -1,0 +1,44 @@
+{
+  "name": "flightzen",
+  "version": "0.3.0",
+  "description": "Spacecraft packet dictionaries as code: lint, decode, diff, explain and generate CCSDS packets — the flightzen-core WASM build with a small JS API and CLI.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./index.mjs",
+  "bin": {
+    "flightzen": "./bin/flightzen.mjs",
+    "flightzen-mcp": "./bin/flightzen-mcp.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "bin/flightzen.mjs",
+    "bin/flightzen-mcp.mjs",
+    "flightzen.wasm",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "ccsds",
+    "telemetry",
+    "telecommand",
+    "packets",
+    "spacecraft",
+    "dictionary",
+    "ground-segment",
+    "pus",
+    "xtce",
+    "flightzen"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kaalZ-aerospace/flightzen",
+    "directory": "npm"
+  },
+  "homepage": "https://github.com/kaalZ-aerospace/flightzen",
+  "scripts": {
+    "test": "node smoke.mjs"
+  }
+}

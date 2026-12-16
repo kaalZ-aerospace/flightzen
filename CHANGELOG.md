@@ -6,6 +6,23 @@ All notable changes to FlightZen. The format follows [Keep a Changelog](https://
 
 ### Added
 
+- **`npm` package** (`npm/`): the `flightzen` JS package — `init()` returns `lint`, `decode` (packets and frames), `explain`, `diff`, `fmt` and `gen` (c/python/xtce/xtce13) over dictionary text and hex, returning plain JSON objects like the Python package, plus an `npx flightzen` CLI shim. It is the same `no_std` core compiled to WASM — no native addon, no downloads, no dependencies; works in Node ≥ 18 and browsers. `wasm/` grew the exports it needs (`fz_decode`, `fz_diff`, `fz_fmt`, `fz_gen` and a second-dictionary input slot; `report::events_jsonl`/`diff_json` were already in core). `scripts/build-npm.sh` builds and packs; the `wasm-playground` CI job smoke-tests and uploads the tarball; `npm.yml` publishes on manual dispatch through npm trusted publishing (`--provenance`, environment-gated like `pypi.yml`).
+- **MCP server** (`npm/bin/flightzen-mcp.mjs`): an MCP stdio server inside
+  the npm package exposing `lint`, `decode`, `explain`, `diff`, `fmt` and
+  `gen` to agent hosts — `npx -y -p flightzen flightzen-mcp`. Zero-dep
+  newline-delimited JSON-RPC, protocol versions 2024-11-05/2025-03-26/
+  2025-06-18; dictionaries and data travel as strings so it runs under any
+  host sandbox. Covered by `npm/mcp-smoke.mjs` in `scripts/build-npm.sh`;
+  documented in `docs/mcp.md`.
+- **`docs/heritage.md`**: the flown-mission heritage behind the formats
+  FlightZen reads and writes — cFE/cFS (LRO 2009, GPM 2014, 40+ NASA
+  missions), F Prime (Ingenuity Mars Helicopter, RapidScat, ASTERIA,
+  Lunar Flashlight, NEA Scout), the four CCSDS link protocols and PUS-C —
+  with sources, and the honest disclaimers (the tool has not flown; the
+  curated dictionaries are the public reference sheets, not flight ICDs).
+- **`dictionaries/`**: the curated dictionary set — `cfe.flightzen` (NASA cFE ES + TIME packets, imported from the vendored Apache-2.0 EDS sheets), `fprime-ref.flightzen` (the FPP reference topology dictionary, Apache-2.0) and `pus-services.flightzen` (a hand-written PUS-C services skeleton: S1 reports, S3 housekeeping, S8 functions, S17 test). `dictionaries/README.md` states the curation policy (provenance in every header; faithful to source including its gaps; skeletons marked) and a test lints every file.
+- **Importer completeness for arrays and strings.** The EDS, F Prime and C-header importers predated `scalar[N]`/`string[N]` and expanded or skipped what the model can now hold; they now emit it: an `ArrayDataType`/FPP `array`/C `type m[N]` of a scalar element becomes one `scalar[N]` field (C multi-dimension members fold flat; `enum`/`bool` elements keep their states), an EDS `StringDataType` and a C `char s[N]` become `string[N]`, and an F Prime `string` becomes a `FwSizeStoreType` count member plus a `length`-counted `string[N]` — after which nothing can be placed, since the wire size is the count (members after it are reported skipped in a note). Non-scalar array elements still expand up to 64 elements, then keep their space with a note.
+
 - `docs/claims.md`: the public claims policy — every statement FlightZen makes about itself, the evidence behind it and where it stops.
 - `docs/dictionary-format.md`: formal stability commitment (model v0 additive-only, stable lint/diff/anomaly codes, migration promise via `fmt --migrate`).
 - `docs/faq.md`: a plain-language "what do lint it, diff it mean" entry for first-time readers; an upstream/downstream answer for ground-segment and mission-control systems (TTCP/ACSS-class, COSMOS, Yamcs) — FlightZen compiles and verifies the interface contract; those systems execute it. Also the XTCE 1.2 export workflow: `gen --target xtce`, parity boundaries, and a release-tag CI snippet that attaches `mission-xtce.xml` to tagged releases.

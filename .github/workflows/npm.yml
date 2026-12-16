@@ -1,0 +1,49 @@
+name: Publish to npm
+
+# Builds the flightzen npm package (WASM core + JS API + CLI shim) and
+# publishes it to the npm registry.
+#
+# Gated two ways:
+#   1. Manual dispatch only — nothing here runs on push/tag.
+#   2. The `npm` environment requires reviewer approval (Settings →
+#      Environments → npm → Required reviewers).
+#
+# Uses npm trusted publishing (OIDC, --provenance): no token is stored.
+# One-time setup on npmjs.com — the package needs a trusted publisher:
+#   owner: kaalZ-aerospace   repository: flightzen
+#   workflow: npm.yml        environment: npm
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "version to publish (e.g. 0.3.0 — must match Cargo.toml)"
+        required: true
+
+permissions:
+  id-token: write # trusted publishing / provenance
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: npm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          # npm >= 11.5.1 for trusted publishing.
+      - name: Set the published version
+        run: |
+          cd npm
+          npm version "${{ inputs.tag }}" --no-git-tag-version --allow-same-version
+          test "$(node -p 'require("./package.json").version')" = "${{ inputs.tag }}"
+      - name: Build wasm + package
+        run: scripts/build-npm.sh
+      - name: Publish to npm (trusted publishing)
+        working-directory: npm
+        run: npm publish --provenance --access public

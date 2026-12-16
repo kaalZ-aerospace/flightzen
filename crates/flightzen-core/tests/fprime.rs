@@ -5,7 +5,9 @@
 use flightzen_core::bits::Raw;
 use flightzen_core::decode::{Decoder, Event};
 use flightzen_core::fprime::{import, FprimeOptions};
-use flightzen_core::{dict, lint, DataType, Dictionary, IdMatch, Limits, Version};
+use flightzen_core::{
+    dict, lint, DataType, Dictionary, IdMatch, LenSource, Limits, Scalar, Version,
+};
 
 const MINI: &str = include_str!("../../../fixtures/fprime/kz-mini.json");
 const FPP: &str = include_str!("../../../fixtures/fprime/fpp/FirstTopTopologyDictionary.json");
@@ -48,12 +50,10 @@ fn imports_packets_events_and_commands() {
     for want in [
         "orange limits of `Kz.eps.Temp`",
         "one-sided limits of `Kz.eps.Count`",
-        "string `Kz.eps.Label` skipped (its 8-character slot is kept)",
-        "array `Kz.adcs.Dump` (100 elements) skipped",
         "1 telemetry channel(s) outside packet sets",
         "1 parameter(s) not imported",
-        "event `Kz.eps.Msg`: string `text` has no fixed size",
-        "command `Kz.eps.SEND`: string `label` has no fixed size",
+        "event `Kz.eps.Msg`: member(s) after `text` skipped",
+        "command `Kz.eps.SEND`: member(s) after `label` skipped",
     ] {
         assert!(notes.iter().any(|n| n.contains(want)), "{want}: {notes:?}");
     }
@@ -76,19 +76,33 @@ fn layout_follows_the_fprime_header() {
     assert_eq!(at(&d, "EpsHk", "time_context"), (48, DataType::Uint(8)));
     assert_eq!(at(&d, "EpsHk", "time_useconds"), (88, DataType::Uint(32)));
     assert_eq!(at(&d, "EpsHk", "Kz.eps.Mode"), (120, DataType::Int(8)));
-    // Struct members by index, member arrays expanded, bool as u8.
+    // Struct members by index, member arrays as one `scalar[N]`, bool as u8.
     assert_eq!(at(&d, "EpsHk", "Kz.eps.Batt.voltage"), (128, DataType::F32));
     assert_eq!(
-        at(&d, "EpsHk", "Kz.eps.Batt.cells_3"),
-        (208, DataType::Uint(16))
+        at(&d, "EpsHk", "Kz.eps.Batt.cells"),
+        (160, DataType::Array(Scalar::Uint(16), 4))
     );
     assert_eq!(
         at(&d, "EpsHk", "Kz.eps.Batt.healthy"),
         (224, DataType::Uint(8))
     );
-    // The 8-character string keeps a 2 + 8 octet slot.
-    assert_eq!(at(&d, "EpsHk", "Kz.eps.Temp"), (312, DataType::F64));
-    assert_eq!(at(&d, "EpsHk", "Kz.eps.Count"), (376, DataType::Uint(32)));
+    assert_eq!(at(&d, "EpsHk", "Kz.eps.Temp"), (232, DataType::F64));
+    assert_eq!(at(&d, "EpsHk", "Kz.eps.Count"), (296, DataType::Uint(32)));
+    // The string channel is `u16` count + `string[8]` counting from it.
+    assert_eq!(
+        at(&d, "EpsHk", "Kz.eps.Label_len"),
+        (328, DataType::Uint(16))
+    );
+    assert_eq!(at(&d, "EpsHk", "Kz.eps.Label"), (344, DataType::Text(8)));
+    assert_eq!(
+        d.packets[0]
+            .fields
+            .iter()
+            .find(|f| f.name == "Kz.eps.Label")
+            .unwrap()
+            .length,
+        Some(LenSource::Member("Kz.eps.Label_len".into()))
+    );
     let eps = &d.packets[0];
     let f = |n: &str| eps.fields.iter().find(|f| f.name == n).unwrap();
     assert_eq!(
@@ -105,11 +119,20 @@ fn layout_follows_the_fprime_header() {
         f("Kz.eps.Temp").description.as_deref(),
         Some("Board temperature")
     );
-    assert_eq!(at(&d, "AdcsHk", "Kz.adcs.Rate_2"), (184, DataType::F32));
-    // Events: 32-bit event ID; arguments stop at the first string.
+    // `Rate` (f32[3]) and `Dump` (u8[100]) are single array fields.
+    assert_eq!(
+        at(&d, "AdcsHk", "Kz.adcs.Rate"),
+        (120, DataType::Array(Scalar::F32, 3))
+    );
+    assert_eq!(
+        at(&d, "AdcsHk", "Kz.adcs.Dump"),
+        (216, DataType::Array(Scalar::Uint(8), 100))
+    );
+    // Events: 32-bit event ID; the member after a string cannot be placed.
     assert_eq!(at(&d, "Kz.eps.LowBatt", "voltage"), (136, DataType::F32));
     let msg = d.packets.iter().find(|p| p.name == "Kz.eps.Msg").unwrap();
-    assert_eq!(msg.fields.last().unwrap().name, "code");
+    assert_eq!(msg.fields.last().unwrap().name, "text");
+    assert!(msg.fields.iter().all(|f| f.name != "after"));
     // Commands: descriptor, 32-bit opcode (alias of an alias), then arguments.
     let set = &d.commands[0];
     assert_eq!(
@@ -130,7 +153,12 @@ fn layout_follows_the_fprime_header() {
         (arg("mode").offset_bits, arg("mode").ty),
         (48, DataType::Int(8))
     );
-    assert_eq!(d.commands[1].args.len(), 2);
+    // `label` imports as `label_len` + `string[16]`; `count` after it drops.
+    let send = &d.commands[1];
+    assert_eq!(send.args.len(), 4);
+    let last = send.args.last().unwrap();
+    assert_eq!((last.name.as_str(), last.ty), ("label", DataType::Text(16)));
+    assert_eq!(last.length, Some(LenSource::Member("label_len".into())));
 }
 
 /// One unsegmented CCSDS telemetry space packet with no secondary header.
@@ -161,9 +189,11 @@ fn decodes_packets_told_apart_by_id() {
         eps.extend_from_slice(&c.to_be_bytes());
     }
     eps.push(0xFF); // healthy
-    eps.extend_from_slice(&[0, 2, b'o', b'k', 0, 0, 0, 0, 0, 0]); // label slot
     eps.extend_from_slice(&45.0f64.to_be_bytes());
     eps.extend_from_slice(&7u32.to_be_bytes());
+    // Label: a u16 character count, then that many octets.
+    eps.extend_from_slice(&4u16.to_be_bytes());
+    eps.extend_from_slice(b"ok!!");
 
     let mut adcs = vec![0, 4, 0, 2];
     adcs.extend(time());
@@ -203,14 +233,23 @@ fn decodes_packets_told_apart_by_id() {
         );
     }
     let v = |i: usize, n: &str| pkts[i].values.iter().find(|v| v.name == n).unwrap().clone();
+    let elem = |i: usize, n: &str, ix: u16| {
+        pkts[i]
+            .values
+            .iter()
+            .find(|v| v.name == n && v.index == Some(ix))
+            .unwrap()
+            .clone()
+    };
     assert_eq!(v(0, "Kz.eps.Mode").state, Some("SAFE"));
-    assert_eq!(v(0, "Kz.eps.Batt.cells_3").raw, Raw::Uint(3303));
+    assert_eq!(elem(0, "Kz.eps.Batt.cells", 3).raw, Raw::Uint(3303));
     assert_eq!(v(0, "Kz.eps.Batt.healthy").state, Some("TRUE"));
     assert_eq!(v(0, "Kz.eps.Temp").eng, Some(45.0));
     assert!(v(0, "Kz.eps.Temp").limit.is_some());
     assert_eq!(v(0, "Kz.eps.Count").raw, Raw::Uint(7));
+    assert_eq!(v(0, "Kz.eps.Label").raw, Raw::Text("ok!!".into()));
     assert_eq!(v(0, "time_seconds").raw, Raw::Uint(1000));
-    assert_eq!(v(1, "Kz.adcs.Rate_1").eng, Some(-0.25));
+    assert_eq!(elem(1, "Kz.adcs.Rate", 1).eng, Some(-0.25));
     assert_eq!(v(2, "voltage").eng, Some(6.0));
 }
 

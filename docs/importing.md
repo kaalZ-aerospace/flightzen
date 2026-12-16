@@ -58,16 +58,21 @@ Layout rules, fixed rather than guessed per file:
 - **Alignment** is natural (each type to its size, structs to their largest member, tail padding) unless `#pragma pack(N)` or a `packed` attribute (also `__packed`, or a `#define` that expands to one) says otherwise.
 - **Bit-fields** follow GCC and Clang (System V): MSB-first on big-endian targets, LSB-first on little-endian targets, where a field must sit within one octet. MSVC differs.
 - **Types**: `char`/`short`/`int`/`long long` are 8/16/32/64 bits, `<stdint.h>` types as named, `float`, `double`, `bool`. Plain `long` and pointers are rejected. An `enum` member is 32-bit unless the enum is GCC `packed` or has a C23 fixed type (`enum : uint8_t`).
+- **Arrays**: `type m[N]` of a scalar type is one `scalar[N]` field (multi-dimension members fold flat: `float f[4][2]` is `f32[8]`); `char s[N]` is `string[N]` and `char s[M][N]` expands into `s_0`, `s_1`, …. Struct arrays expand into `m_0.x`, `m_1.x`, … up to 64 elements.
 - **Units**: a member comment starting with `[unit]` sets the unit.
-- **Not decoded** (space kept, note printed): `char` arrays, unions, arrays over 64 elements. The preprocessor is not run: `#include` is ignored and both branches of `#if` are read.
+- **Not decoded** (space kept, note printed): unions, arrays over 65 535 elements, `char` arrays of more than 64 strings. The preprocessor is not run: `#include` is ignored and both branches of `#if` are read.
 
 ## F Prime
 
 Imports the packets F Prime's TlmPacketizer builds, plus events and commands, for a deployment on the F Prime v4 CCSDS stack. All packetized telemetry shares one APID, so each packet gets `id = { field = "packet_id", value = … }`. Channels outside packet sets have no fixed layout and are skipped with a note.
 
+A `string` member becomes a `<name>_len` count field (`FwSizeStoreType`, u16 unless the dictionary's aliases say otherwise) plus a `string[N]` field with `length = "<name>_len"`. An FPP string's wire size is that count — so a member *after* a string has no fixed offset and is skipped with a note (put strings last). Arrays of a scalar, `enum` or `bool` element are `scalar[N]` fields; arrays of strings or structs expand elementwise up to 64 elements.
+
 ## cFS EDS
 
 Pass every file the data sheets refer to, including the mission's `DesignParameters` files. The topic ID becomes the APID. Missing defines are named in a note; `--define` supplies them.
+
+`ArrayDataType` of a scalar element imports as `scalar[N]`; `StringDataType` as `string[N]` (it must start on an octet boundary); `ContainerDataType` flattens nested entries into `_`-joined names. Telecommands are skipped — cFE tells commands apart by the header function code, which the model does not key on.
 
 ## Related
 

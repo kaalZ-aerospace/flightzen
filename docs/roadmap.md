@@ -82,7 +82,18 @@ Ordered by dependency; each item must keep the harness green.
 
 ## Phase 3 — ecosystem
 
-- Curated vendor dictionaries (EnduroSat/ISISpace class) before any registry.
+- ~~Curated vendor dictionaries (EnduroSat/ISISpace class) before any
+  registry.~~ *shipped, adapted:* vendor ICDs of that class are request-only
+  (EnduroSat/ISISpace distribute theirs under NDA or on request), so the
+  curated set in `dictionaries/` is built from *verifiably public* licensed
+  sources instead — NASA cFE EDS sheets, the FPP reference dictionary
+  (both Apache-2.0, vendored in `fixtures/`), plus a hand-written PUS-C
+  services skeleton. Getting here also closed a stale importer surface:
+  EDS/F Prime/C-header imports now emit real `scalar[N]` arrays and
+  `string[N]` members (the expansions and "not in the v0 model" skips
+  predated those types) — and F Prime strings import as a
+  `FwSizeStoreType` count plus `length`-counted `string[N]`, after which
+  nothing can be placed (the wire size is the count).
 - ~~AOS/USLP/TC protocol breadth.~~ All four space data link protocols
   shipped — `[mission] aos_frame` (CCSDS 732.0-B: 10-bit SCID +
   extension, 24-bit VC counts, M_PDU packet service, insert zone,
@@ -92,7 +103,17 @@ Ordered by dependency; each item must keep the harness green.
   16-bit SCID, 0–7-octet VC counts, TFDZ construction rules, truncated
   frames, Proximity-1 CRC-32). `decode`/`verify`/`explain`/`sim --frames`
   cover all four through a protocol-neutral packet extractor.
-- npm packaging, MCP server, flown-mission heritage.
+- ~~npm packaging, MCP server, flown-mission heritage.~~
+  *npm shipped:* the `flightzen` package is the WASM build of
+  flightzen-core — `lint`/`decode`/`explain`/`diff`/`fmt`/`gen` as plain-JSON
+  JS calls in Node ≥ 18 or a browser, plus an `npx flightzen` shim;
+  `npm.yml` publishes via npm trusted publishing (manual dispatch, like
+  `pypi.yml`). *MCP shipped:* `flightzen-mcp` (in the same package) puts
+  those tools in agent hosts over MCP stdio — zero-dep NDJSON-RPC,
+  `docs/mcp.md`. *Heritage shipped:* `docs/heritage.md` records the flown
+  lineage of the formats FlightZen handles — cFE/cFS (40+ NASA missions
+  since LRO), F Prime (Ingenuity and JPL CubeSats), CCSDS links and PUS-C —
+  sourced, with disclaimers about what it does not claim.
 
 ## Do not build
 

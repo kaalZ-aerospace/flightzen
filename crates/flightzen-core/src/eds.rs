@@ -12,8 +12,9 @@
 //! | :--- | :--- |
 //! | `Integer`/`Enumerated`/`Boolean`/`Float` data types | `u*` / `i*` / `f32` / `f64`, enums, little-endian where `byteOrder="littleEndian"` |
 //! | `ContainerDataType` (with `baseType` and nested entries) | fields, nested names joined with `_` (`AppInfo_Name`) |
-//! | `ArrayDataType` of up to 64 elements | one field per element (`Counts_0`, `Counts_1`, ...) |
-//! | `PaddingEntry`, larger arrays, strings | skipped, but their size still moves later fields |
+//! | `ArrayDataType` of a scalar element | one `scalar[N]` field; a non-scalar element expands into `Counts_0`, `Counts_1`, ... up to 64 elements |
+//! | `StringDataType` | `string[N]` (it must start on an octet boundary) |
+//! | `PaddingEntry`, arrays of over 65 535 elements | skipped, but their size still moves later fields |
 //! | `Interface` of type `CFE_SB/Telemetry` with a `TelemetryDataType` map | one packet per interface, named `PACKAGE_INTERFACE` |
 //! | `TopicId` parameter map | packet APID (see below) |
 //! | `Define` with `${...}` and `+ - * /` | evaluated as integers (decimal, or `0x` hex) |
@@ -270,6 +271,10 @@ fn description(e: &Element) -> Option<String> {
 // ---------------------------------------------------------------------------
 // Layout
 
+/// A scalar type's `DataType`, byte order and enumerations, as carried by a
+/// field or an array's element.
+type ScalarDesc = (DataType, Option<Endianness>, Vec<EnumEntry>);
+
 struct Layout<'c, 'a> {
     cx: &'c mut Ctx<'a>,
     fields: Vec<Field>,
@@ -323,33 +328,12 @@ impl Layout<'_, '_> {
         });
     }
 
-    /// Lays out one value of type `r` (resolved in package `pkg`) named `name`.
-    fn place(
-        &mut self,
-        r: &str,
-        pkg: &str,
-        name: &str,
-        desc: Option<String>,
-        from: (usize, usize),
-        depth: usize,
-    ) -> R<()> {
-        let (file0, line0) = from;
-        if depth > 32 {
-            return Err(Stop {
-                file: file0,
-                line: line0,
-                message: format!("type `{r}` nests too deeply (loop?)"),
-            });
-        }
-        let Some((tpkg, file, t)) = self.cx.resolve(r, pkg).cloned() else {
-            return Err(Stop {
-                file: file0,
-                line: line0,
-                message: format!("type `{r}` not found (pass the data sheet that defines it)"),
-            });
-        };
+    /// The scalar content of an integer / enumerated / boolean / float type:
+    /// its `DataType` (never `Array` or `Text`), byte order and enumerations.
+    /// `Ok(None)` for the kinds that are not scalar (`describe_scalar` is only
+    /// called on those element names).
+    fn describe_scalar(&mut self, t: &Element, file: usize) -> R<Option<ScalarDesc>> {
         let line = t.line;
-        let desc = desc.or_else(|| description(t));
         let tname = t.attr("name").unwrap_or("?").to_string();
         match t.name.as_str() {
             "IntegerDataType" | "EnumeratedDataType" => {
@@ -395,8 +379,7 @@ impl Layout<'_, '_> {
                         }
                     }
                 }
-                self.push(name.to_string(), ty, endian, en, desc);
-                self.advance(bits as u64, file, line)
+                Ok(Some((ty, endian, en)))
             }
             "BooleanDataType" => {
                 let enc = t.child("BooleanDataEncoding");
@@ -421,8 +404,7 @@ impl Layout<'_, '_> {
                         label: "TRUE".into(),
                     },
                 ];
-                self.push(name.to_string(), DataType::Uint(bits as u8), None, en, desc);
-                self.advance(bits as u64, file, line)
+                Ok(Some((DataType::Uint(bits as u8), None, en)))
             }
             "FloatDataType" => {
                 let enc = t.child("FloatDataEncoding").ok_or_else(|| Stop {
@@ -448,15 +430,102 @@ impl Layout<'_, '_> {
                     }
                 };
                 let endian = self.byte_order(enc, file)?;
-                self.push(name.to_string(), ty, endian, Vec::new(), desc);
-                self.advance(bits as u64, file, line)
+                Ok(Some((ty, endian, Vec::new())))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The scalar element of an `ArrayDataType` (`Ok(None)` for containers,
+    /// strings and nested arrays, which the model holds flattened instead).
+    fn scalar_elem(
+        &mut self,
+        r: &str,
+        pkg: &str,
+        from: (usize, usize),
+        depth: usize,
+    ) -> R<Option<ScalarDesc>> {
+        if depth > 32 {
+            return Err(Stop {
+                file: from.0,
+                line: from.1,
+                message: format!("type `{r}` nests too deeply (loop?)"),
+            });
+        }
+        let Some((tpkg, file, t)) = self.cx.resolve(r, pkg).cloned() else {
+            return Err(Stop {
+                file: from.0,
+                line: from.1,
+                message: format!("type `{r}` not found (pass the data sheet that defines it)"),
+            });
+        };
+        match t.name.as_str() {
+            "AliasDataType" => {
+                self.scalar_elem(t.attr("type").unwrap_or(""), &tpkg, from, depth + 1)
+            }
+            _ => self.describe_scalar(t, file),
+        }
+    }
+
+    /// Lays out one value of type `r` (resolved in package `pkg`) named `name`.
+    fn place(
+        &mut self,
+        r: &str,
+        pkg: &str,
+        name: &str,
+        desc: Option<String>,
+        from: (usize, usize),
+        depth: usize,
+    ) -> R<()> {
+        let (file0, line0) = from;
+        if depth > 32 {
+            return Err(Stop {
+                file: file0,
+                line: line0,
+                message: format!("type `{r}` nests too deeply (loop?)"),
+            });
+        }
+        let Some((tpkg, file, t)) = self.cx.resolve(r, pkg).cloned() else {
+            return Err(Stop {
+                file: file0,
+                line: line0,
+                message: format!("type `{r}` not found (pass the data sheet that defines it)"),
+            });
+        };
+        let line = t.line;
+        let desc = desc.or_else(|| description(t));
+        let tname = t.attr("name").unwrap_or("?").to_string();
+        match t.name.as_str() {
+            "IntegerDataType" | "EnumeratedDataType" | "BooleanDataType" | "FloatDataType" => {
+                let Some((ty, endian, en)) = self.describe_scalar(t, file)? else {
+                    unreachable!()
+                };
+                self.push(name.to_string(), ty, endian, en, desc);
+                self.advance(ty.bits() as u64, file, line)
             }
             "StringDataType" => {
                 let len = self
                     .cx
                     .eval_num(t.attr("length").unwrap_or("0"), file, line, &tname)?;
-                let p = self.packet.clone();
-                self.cx.note(format!("packet `{p}`: string `{name}` ({len} octets) skipped; strings are not in the v0 model"));
+                if self.cursor.is_multiple_of(8) && (1..=u16::MAX as i64).contains(&len) {
+                    self.push(
+                        name.to_string(),
+                        DataType::Text(len as u16),
+                        None,
+                        Vec::new(),
+                        desc,
+                    );
+                } else {
+                    let p = self.packet.clone();
+                    self.cx.note(format!(
+                        "packet `{p}`: string `{name}` ({len} octets) skipped; {}",
+                        if !self.cursor.is_multiple_of(8) {
+                            "it does not start on an octet boundary"
+                        } else {
+                            "strings are limited to 65 535 octets"
+                        }
+                    ));
+                }
                 self.advance((len.max(0) as u64) * 8, file, line)
             }
             "AliasDataType" => {
@@ -476,6 +545,25 @@ impl Layout<'_, '_> {
                         )?;
                         count = count.saturating_mul(n.max(0) as u64);
                     }
+                }
+                if let Some((ty, endian, en)) =
+                    self.scalar_elem(elem, &tpkg, (file, line), depth + 1)?
+                {
+                    // A scalar element is one `scalar[N]` field.
+                    if count <= u16::MAX as u64 {
+                        let s = ty.scalar().expect("scalar element");
+                        self.push(
+                            name.to_string(),
+                            DataType::Array(s, count as u16),
+                            endian,
+                            en,
+                            desc,
+                        );
+                        return self.advance(ty.bits() as u64 * count, file, line);
+                    }
+                    let p = self.packet.clone();
+                    self.cx.note(format!("packet `{p}`: array `{name}` ({count} elements) skipped; a field holds at most 65 535 elements"));
+                    return self.advance(ty.bits() as u64 * count, file, line);
                 }
                 if count <= MAX_EXPANDED_ARRAY {
                     for i in 0..count {
