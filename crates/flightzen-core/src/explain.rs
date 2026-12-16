@@ -270,12 +270,13 @@ impl<'d> Ctx<'d> {
 
         let Some(dict) = self.dict else { return };
         let time_code = dict.mission.time_code.as_ref();
-        /// `(member index, name, bit offset, type, length source, condition, expr)`.
+        /// `(member index, name, bit offset, type, type ref, length source, condition, expr)`.
         type MemberRow<'a> = (
             usize,
             &'a str,
             u32,
             DataType,
+            Option<&'a TypeRef>,
             Option<&'a LenSource>,
             Option<&'a Cond>,
             Option<&'a Expr>,
@@ -293,6 +294,7 @@ impl<'d> Ctx<'d> {
                             f.name.as_str(),
                             f.offset_bits,
                             f.ty,
+                            f.type_ref.as_ref(),
                             f.length.as_ref(),
                             f.if_.as_ref(),
                             f.expr.as_ref(),
@@ -312,6 +314,7 @@ impl<'d> Ctx<'d> {
                             a.name.as_str(),
                             a.offset_bits,
                             a.ty,
+                            a.type_ref.as_ref(),
                             a.length.as_ref(),
                             a.if_.as_ref(),
                             None,
@@ -457,7 +460,7 @@ impl<'d> Ctx<'d> {
             // declaration order.
             order.sort_by_key(|f| (f.6.is_some(), f.2));
             let mut cursor: u64 = 0;
-            for (i, name, off, ty, length, cond, expr) in order {
+            for (i, name, off, ty, tref, length, cond, expr) in order {
                 if let Some(e) = expr {
                     let v = decoded.values.iter().find(|v| v.name == name);
                     let (value, problem) = match v {
@@ -511,9 +514,24 @@ impl<'d> Ctx<'d> {
                     let v = crate::bits::read_bits(user, cursor, gap.min(64)).unwrap_or(0);
                     rows.push(row(cursor, gap, v, "(spare)", String::new()));
                 }
-                cursor = cursor.max(off + ty.bits() as u64);
-                let vals: Vec<&crate::decode::Value<'_>> =
-                    decoded.values.iter().filter(|v| v.name == name).collect();
+                let span = dict.member_bits(ty, tref);
+                cursor = cursor.max(off + span);
+                // A record member's decoded values are its leaves —
+                // `position.x`, `history[2].z` — matched by prefix.
+                let is_record = ty == DataType::Record;
+                let vals: Vec<&crate::decode::Value<'_>> = if is_record {
+                    let p1 = alloc::format!("{name}.");
+                    let p2 = alloc::format!("{name}[");
+                    decoded
+                        .values
+                        .iter()
+                        .filter(|v| {
+                            v.name.starts_with(p1.as_str()) || v.name.starts_with(p2.as_str())
+                        })
+                        .collect()
+                } else {
+                    decoded.values.iter().filter(|v| v.name == name).collect()
+                };
                 if vals.is_empty() {
                     let oob = decoded.anomalies.iter().any(
                         |a| matches!(a, crate::decode::Anomaly::FieldOutOfBounds { field } if *field == i),
@@ -544,7 +562,7 @@ impl<'d> Ctx<'d> {
                     };
                     rows.push(Row {
                         bit: off,
-                        width: ty.bits(),
+                        width: span.min(u32::MAX as u64) as u32,
                         bits: String::new(),
                         name: name.into(),
                         value,
@@ -552,17 +570,49 @@ impl<'d> Ctx<'d> {
                     });
                     continue;
                 }
-                let ebits = ty.elem_dtype().bits() as u64;
                 for v in vals {
-                    let eoff = off + v.index.map_or(0, |i| i as u64) * ebits;
-                    let width = if v.index.is_some() {
-                        ebits as u32
+                    // A record leaf resolves its own wire place through the
+                    // dotted key; scalars/arrays keep member-relative math.
+                    let place = if is_record {
+                        match def {
+                            Some(Definition::Telemetry(pk)) => {
+                                dict.resolve_path(&pk.fields, v.name.as_ref())
+                            }
+                            Some(Definition::Command(c)) => {
+                                dict.resolve_path(&c.args, v.name.as_ref())
+                            }
+                            None => None,
+                        }
                     } else {
-                        ty.bits()
+                        None
                     };
+                    if is_record && place.is_none() {
+                        continue;
+                    }
+                    let (voff, vwidth, vty) = match place {
+                        Some(p) => (
+                            p.offset_bits as u64,
+                            dict.member_bits(p.ty, p.type_ref.as_ref()),
+                            p.ty,
+                        ),
+                        None => {
+                            let ebits = ty.elem_dtype().bits() as u64;
+                            (
+                                off + v.index.map_or(0, |i| i as u64) * ebits,
+                                if v.index.is_some() {
+                                    ebits
+                                } else {
+                                    ty.bits() as u64
+                                },
+                                ty,
+                            )
+                        }
+                    };
+                    let eoff = voff;
+                    let width = vwidth.min(u32::MAX as u64) as u32;
                     let shown = width.min(64);
                     let bits_v = crate::bits::read_bits(user, eoff, shown).unwrap_or(0);
-                    let mut value = format!("{} {}", raw_text(&v.raw), ty);
+                    let mut value = format!("{} {}", raw_text(&v.raw), vty);
                     if let Some(s) = v.state {
                         let _ = write!(value, " → {s}");
                     }
@@ -586,9 +636,13 @@ impl<'d> Ctx<'d> {
                         bit: eoff,
                         width,
                         bits: bit_string(bits_v, shown),
-                        name: match v.index {
-                            Some(i) => format!("{name}[{i}]"),
-                            None => name.into(),
+                        name: if is_record {
+                            v.name.to_string()
+                        } else {
+                            match v.index {
+                                Some(i) => format!("{name}[{i}]"),
+                                None => name.into(),
+                            }
                         },
                         value,
                         problem,
