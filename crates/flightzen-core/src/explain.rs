@@ -158,6 +158,9 @@ fn anomaly_text(a: &Anomaly) -> String {
         Anomaly::TerminatorMissing { field } => format!(
             "TERMINATOR_MISSING: member #{field} reached its cap without the terminator octet"
         ),
+        Anomaly::PartialTail { field } => format!(
+            "PARTIAL_TAIL: member #{field}'s remaining bits did not fill a whole element — the tail was dropped"
+        ),
     }
 }
 

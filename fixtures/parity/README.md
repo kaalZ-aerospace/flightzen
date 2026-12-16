@@ -22,6 +22,7 @@ them in CI.
 | `cond` | `if = "mode == 2"` on an interior `u16` (span kept) and `if = "mode != 0"` on a tail `u8[8]` (span absent — the packet shortens), plus a conditional command argument |
 | `derived` | `expr` members: mul/add, `rate²` saturating into `u8`, `rate / mode` absent on a zero divisor, a chained derived member, `if` gated on a derived source, `if` + `expr` on one member, calibration on a derived member |
 | `bytes` | `bytes[N]` raw blocks (`0x`-hex values), `terminator` on a `bytes` member and a `string` argument, `length = "n"` on bytes, `length = "packet"` tail — including a missed terminator (`TERMINATOR_MISSING`) and empty members |
+| `widelen` | `length` on non-octet elements: `u16[8]` driven by a count member, `f32[4]` rest-of-packet tail, an empty member — and a 9-octet tail on `f32[4]` that drops 8 bits under `PARTIAL_TAIL` |
 
 ## What each surface is held to
 

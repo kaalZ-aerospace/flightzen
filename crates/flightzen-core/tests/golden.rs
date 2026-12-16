@@ -177,3 +177,75 @@ fn decoding_is_deterministic() {
     let b = format!("{:?}", Decoder::new(&d).decode_packets(&bytes));
     assert_eq!(a, b);
 }
+
+/// A `length = "packet"` member whose remaining bits do not fill a whole
+/// element drops the tail under `PARTIAL_TAIL`, never silently.
+#[test]
+fn partial_tail_anomaly() {
+    let d = dict::from_str(
+        r#"
+[mission]
+name = "PT"
+version = "1.0.0"
+endianness = "big"
+[[packet]]
+name = "P"
+apid = 0x060
+secondary_header = "none"
+  [[packet.field]]
+  name = "w"
+  offset_bits = 0
+  type = "u8"
+  [[packet.field]]
+  name = "quat"
+  offset_bits = 8
+  type = "f32[4]"
+  length = "packet"
+"#,
+    )
+    .unwrap();
+    // 8-octet header + w + 9 octets: two whole elements, 8 bits of tail.
+    let mut pkt = vec![0x00, 0x60, 0xC0, 0x00, 0x00, 0x09];
+    pkt.extend_from_slice(&[0x01, 0x3F, 0x80, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0xFF]);
+    let mut dec = Decoder::new(&d);
+    let events = dec.decode_packets(&pkt);
+    let ps = packets(events);
+    assert_eq!(ps.len(), 1);
+    let p = &ps[0];
+    assert_eq!(
+        p.anomalies.iter().map(|a| a.code()).collect::<Vec<_>>(),
+        vec!["PARTIAL_TAIL"]
+    );
+    let quat: Vec<f64> = p
+        .values
+        .iter()
+        .filter(|v| v.name == "quat")
+        .map(|v| v.raw.as_f64())
+        .collect();
+    assert_eq!(quat, vec![1.0, 2.0]);
+    // A u8[N] rest-of-packet member still absorbs its whole room.
+    let d = dict::from_str(
+        r#"
+[mission]
+name = "PT"
+version = "1.0.0"
+endianness = "big"
+[[packet]]
+name = "P"
+apid = 0x060
+secondary_header = "none"
+  [[packet.field]]
+  name = "blob"
+  offset_bits = 0
+  type = "u8[8]"
+  length = "packet"
+"#,
+    )
+    .unwrap();
+    let mut pkt = vec![0x00, 0x60, 0xC0, 0x00, 0x00, 0x02];
+    pkt.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
+    let mut dec = Decoder::new(&d);
+    let ps = packets(dec.decode_packets(&pkt));
+    assert!(ps[0].anomalies.is_empty());
+    assert_eq!(ps[0].values.len(), 3);
+}

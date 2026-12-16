@@ -285,8 +285,14 @@ fn cal_body(o: &mut String, p: &str, f: &str, c: &Calibration) {
 /// Reads one scalar `ty` at bit `offset` (an array element's offset for
 /// arrays) from `data`.
 fn read_expr(p: &str, endian: Endianness, ty: DataType, offset: u64) -> String {
+    read_expr_at(p, endian, ty, &format!("{offset}u"))
+}
+
+/// `read_expr` with the bit offset as a C expression — for per-element
+/// reads inside a runtime-count loop.
+fn read_expr_at(p: &str, endian: Endianness, ty: DataType, off: &str) -> String {
     let bits = ty.bits();
-    let mut v = format!("{p}_get(data, {offset}u, {bits}u)");
+    let mut v = format!("{p}_get(data, {off}, {bits}u)");
     if endian == Endianness::Little && bits > 8 {
         v = format!("{p}_swap({v}, {}u)", bits / 8);
     }
@@ -300,6 +306,12 @@ fn read_expr(p: &str, endian: Endianness, ty: DataType, offset: u64) -> String {
 
 /// Writes one scalar `ty` value `v` at bit `offset` into `data`.
 fn write_expr(p: &str, endian: Endianness, ty: DataType, offset: u64, v: &str) -> String {
+    write_expr_at(p, endian, ty, &format!("{offset}u"), v)
+}
+
+/// `write_expr` with the bit offset as a C expression — for per-element
+/// writes inside a runtime-count loop.
+fn write_expr_at(p: &str, endian: Endianness, ty: DataType, off: &str, v: &str) -> String {
     let bits = ty.bits();
     let mut v = match ty {
         DataType::Uint(_) | DataType::Int(_) => format!("(uint64_t){v}"),
@@ -312,7 +324,7 @@ fn write_expr(p: &str, endian: Endianness, ty: DataType, offset: u64, v: &str) -
     if endian == Endianness::Little && bits > 8 {
         v = format!("{p}_swap({v}, {}u)", bits / 8);
     }
-    format!("    {p}_put(data, {offset}u, {bits}u, {v});\n")
+    format!("    {p}_put(data, {off}, {bits}u, {v});\n")
 }
 
 /// Octet cap of a variable member (lint restricts it to `u8[N]`/`string[N]`/`bytes[N]`).
@@ -364,11 +376,21 @@ fn cond_expr(def: &Def<'_>, names: &[String], at: &str, c: &Cond) -> String {
 /// actually present are all bounds. `len` is the packet buffer length.
 fn decode_count(o: &mut String, def: &Def<'_>, names: &[String], it: &super::Item<'_>, f: &str) {
     let cap = var_cap(it.ty);
-    let room = format!(
-        "(len > {}u ? len - {}u : 0u)",
-        it.offset_bits / 8,
-        it.offset_bits / 8
-    );
+    // Room in sequence units: element width for arrays, octets for
+    // strings/bytes (the `unit == 8` form stays the readable one).
+    let unit = it.ty.seq_unit_bits();
+    let room = if unit == 8 {
+        format!(
+            "(len > {}u ? len - {}u : 0u)",
+            it.offset_bits / 8,
+            it.offset_bits / 8
+        )
+    } else {
+        format!(
+            "((uint64_t)len * 8u > {}u ? ((uint64_t)len * 8u - {}u) / {unit}u : 0u)",
+            it.offset_bits, it.offset_bits
+        )
+    };
     if let Some(t) = it.terminator {
         // `{f}_n` = wire span: payload octets then the terminator itself
         // (or all of room/cap when the terminator never arrives).
@@ -727,10 +749,18 @@ fn write_def(
             DataType::Array(elem, n) => {
                 let ebits = elem.dtype().bits() as u64;
                 if it.length.is_some() {
+                    // Element-by-element like the fixed arm — `_get` alone
+                    // is only right for u8 elements (no endianness or
+                    // float bit-pattern handling).
+                    let read = read_expr_at(
+                        p,
+                        it.endianness,
+                        elem.dtype(),
+                        &format!("{}u + i * {ebits}u", it.offset_bits),
+                    );
                     let _ = writeln!(
                         body,
-                        "    memset(out->{f}, 0, sizeof out->{f});\n    for (uint32_t i = 0; i < {f}_n; i++) {{ out->{f}[i] = (uint8_t){p}_get(data, {}u + i * {ebits}u, {ebits}u); }}",
-                        it.offset_bits
+                        "    memset(out->{f}, 0, sizeof out->{f});\n    for (uint32_t i = 0; i < {f}_n; i++) {{ out->{f}[i] = {read}; }}",
                     );
                 } else {
                     for i in 0..n {
@@ -848,8 +878,13 @@ fn write_def(
         })
         .map(|(it, f)| {
             let absent = format!("{}u", it.offset_bits.div_ceil(8));
+            let unit = it.ty.seq_unit_bits();
             let present = if it.length.is_some() || it.terminator.is_some() {
-                format!("{}u + {f}_n", it.offset_bits / 8)
+                if unit == 8 {
+                    format!("{}u + {f}_n", it.offset_bits / 8)
+                } else {
+                    format!("({}u + {f}_n * {unit}u + 7u) / 8u", it.offset_bits)
+                }
             } else {
                 format!("{absent} + {}u", it.ty.bits().div_ceil(8))
             };
@@ -876,10 +911,18 @@ fn write_def(
             DataType::Array(elem, n) => {
                 let ebits = elem.dtype().bits() as u64;
                 if it.length.is_some() {
+                    // Per-element like the fixed arm — floats need their
+                    // bit pattern, ints their domain, little-endian a swap.
+                    let w = write_expr_at(
+                        p,
+                        it.endianness,
+                        elem.dtype(),
+                        &format!("{}u + i * {ebits}u", it.offset_bits),
+                        &format!("in->{f}[i]"),
+                    );
                     let _ = writeln!(
                         body,
-                        "    for (uint32_t i = 0; i < {f}_n; i++) {{ {p}_put(data, {}u + i * {ebits}u, {ebits}u, (uint64_t)in->{f}[i]); }}",
-                        it.offset_bits
+                        "    for (uint32_t i = 0; i < {f}_n; i++) {{\n{w}    }}",
                     );
                 } else {
                     for i in 0..n {

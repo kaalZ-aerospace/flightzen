@@ -1072,13 +1072,20 @@ impl DataType {
         matches!(self, Self::Text(_))
     }
 
-    /// True when the type can be variable-length: a capped sequence of
-    /// octets (`u8[N]` or `string[N]`).
-    pub fn is_capped_octets(self) -> bool {
-        matches!(
-            self,
-            Self::Array(Scalar::Uint(8), _) | Self::Text(_) | Self::Bytes(_)
-        )
+    /// True when the type can be variable-length: a capped sequence —
+    /// `scalar[N]` (the count is in elements), `string[N]` or `bytes[N]`
+    /// (in octets).
+    pub fn is_capped_seq(self) -> bool {
+        matches!(self, Self::Array(..) | Self::Text(_) | Self::Bytes(_))
+    }
+
+    /// Bit width of one sequence unit: an array's element, an octet for
+    /// `string`/`bytes` — the unit `length` counts in.
+    pub fn seq_unit_bits(self) -> u64 {
+        match self {
+            Self::Array(elem, _) => elem.dtype().bits() as u64,
+            _ => 8,
+        }
     }
 }
 

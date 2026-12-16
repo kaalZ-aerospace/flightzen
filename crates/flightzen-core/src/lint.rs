@@ -613,11 +613,12 @@ fn length_checks(cx: &mut Ctx<'_>, owner: &str, kind: &str, items: &[MemberSpec<
             }
         }
         let Some(length) = item.length else { continue };
-        if !item.ty.is_capped_octets() {
+        if !item.ty.is_capped_seq() {
             cx.error(
                 "FZ018",
                 &path,
-                "length applies only to `u8[N]`, `string[N]` or `bytes[N]`".into(),
+                "length applies only to a capped sequence — `scalar[N]`, `string[N]` or `bytes[N]`"
+                    .into(),
             );
             continue;
         }
@@ -1969,6 +1970,80 @@ apid = 0x51
         assert!(
             got.iter()
                 .any(|x| x.code == "FZ023" && x.severity == Severity::Error),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn wide_length_members() {
+        let pkt = |fields: &str| {
+            alloc::format!(
+                "{HEAD}
+[[packet]]
+name = \"P\"
+apid = 0x50
+{fields}"
+            )
+        };
+        // `length` counts elements on `scalar[N]` of any width.
+        let got = codes(&pkt(r#"  [[packet.field]]
+  name = "n"
+  offset_bits = 0
+  type = "u8"
+  [[packet.field]]
+  name = "volts"
+  offset_bits = 8
+  type = "u16[8]"
+  length = "n"
+  [[packet.field]]
+  name = "quat"
+  offset_bits = 136
+  type = "f32[4]"
+  length = "packet"
+"#));
+        assert_eq!(got, [], "{got:?}");
+        // A sub-octet element array is a capped sequence too.
+        let got = codes(&pkt(r#"  [[packet.field]]
+  name = "n"
+  offset_bits = 0
+  type = "u8"
+  [[packet.field]]
+  name = "code"
+  offset_bits = 8
+  type = "u12[4]"
+  length = "n"
+"#));
+        assert_eq!(got, [], "{got:?}");
+        // Scalars still cannot carry `length`.
+        let got = codes(&pkt(r#"  [[packet.field]]
+  name = "n"
+  offset_bits = 0
+  type = "u8"
+  [[packet.field]]
+  name = "x"
+  offset_bits = 8
+  type = "u16"
+  length = "n"
+"#));
+        assert!(
+            got.iter()
+                .any(|(c, _, p)| *c == "FZ018" && p.ends_with("[x]")),
+            "{got:?}"
+        );
+        // …and a `length` member still starts on an octet boundary.
+        let got = codes(&pkt(r#"  [[packet.field]]
+  name = "n"
+  offset_bits = 0
+  type = "u4"
+  [[packet.field]]
+  name = "v"
+  offset_bits = 4
+  type = "u16[8]"
+  length = "n"
+"#));
+        assert!(
+            got.iter()
+                .any(|(c, _, p)| *c == "FZ018" && p.ends_with("[v]")),
             "{got:?}"
         );
     }

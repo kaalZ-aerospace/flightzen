@@ -99,6 +99,14 @@ const CASES: &[(&str, Case)] = &[
             golden: include_str!("../../../fixtures/parity/bytes/golden.jsonl"),
         },
     ),
+    (
+        "widelen",
+        Case {
+            dict: include_str!("../../../fixtures/parity/widelen/dict.flightzen"),
+            capture: include_str!("../../../fixtures/parity/widelen/capture.hex"),
+            golden: include_str!("../../../fixtures/parity/widelen/golden.jsonl"),
+        },
+    ),
 ];
 
 /// One decoded event as the generated-code drivers see it.
