@@ -85,6 +85,7 @@ Pass every file the data sheets refer to, including the mission's `DesignParamet
 
 ## Related
 
+- [Importer coverage](coverage.md) — what each source format produces on the fixture corpus
 - [Dictionary format](dictionary-format.md)
 - [Using FlightZen in CI](ci.md)
 - [Generating code](codegen.md)
