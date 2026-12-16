@@ -27,7 +27,7 @@ use crate::bits::{self, Raw};
 use crate::crc::crc16_ccitt;
 use crate::model::{
     AosFrameConfig, Argument, Calibration, CmpOp, Command, Cond, DataType, Dictionary, EnumEntry,
-    Field, FrameConfig, LenSource, Packet, Scalar, SecondaryHeader, TcFrameConfig, TmFrameConfig,
+    Field, FrameConfig, LenSource, Packet, SecondaryHeader, TcFrameConfig, TmFrameConfig,
     UslpFrameConfig,
 };
 use crate::spp::PrimaryHeader;
@@ -106,10 +106,10 @@ fn masked_float(v: f64, ty: DataType) -> Raw {
     }
 }
 
-/// Hard cap in octets/elements for a variable member.
+/// Hard cap in sequence units (elements or octets) for a variable member.
 fn var_cap(ty: DataType) -> Option<u16> {
     match ty {
-        DataType::Array(Scalar::Uint(8), n) | DataType::Text(n) | DataType::Bytes(n) => Some(n),
+        DataType::Array(_, n) | DataType::Text(n) | DataType::Bytes(n) => Some(n),
         _ => None,
     }
 }
@@ -146,11 +146,12 @@ fn satisfying(ty: DataType, cond: &Cond) -> Option<i128> {
     cond.op.test(pick, v).then_some(pick)
 }
 
-/// Member wire span: a last variable member only needs its runtime count;
-/// an interior one reserves the whole cap.
+/// Member wire span: a last variable member only needs its runtime count
+/// (in sequence units — elements for an array, octets otherwise); an
+/// interior one reserves the whole cap.
 fn wire_bits(ty: DataType, is_tail_var: bool, count: Option<u16>) -> u64 {
     if is_tail_var {
-        count.unwrap_or(0) as u64 * 8
+        count.unwrap_or(0) as u64 * ty.seq_unit_bits()
     } else {
         ty.bits() as u64
     }

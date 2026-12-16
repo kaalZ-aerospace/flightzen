@@ -115,9 +115,9 @@ pub fn anomaly_json(a: &Anomaly) -> String {
             o.num("expected", expected);
             o.num("actual", actual);
         }
-        Anomaly::FieldOutOfBounds { field } | Anomaly::TerminatorMissing { field } => {
-            o.num("field", field)
-        }
+        Anomaly::FieldOutOfBounds { field }
+        | Anomaly::TerminatorMissing { field }
+        | Anomaly::PartialTail { field } => o.num("field", field),
         Anomaly::VcFrameGap {
             vcid,
             expected,

@@ -45,6 +45,9 @@ pub enum Anomaly {
     /// A `terminator`-ended member reached its cap (or the packet end)
     /// without meeting the terminator octet.
     TerminatorMissing { field: usize },
+    /// A `length = "packet"` member's remaining bits did not fill a
+    /// whole element — the tail bits were dropped, not silently.
+    PartialTail { field: usize },
 }
 
 impl Anomaly {
@@ -61,6 +64,7 @@ impl Anomaly {
             Self::VcFrameGap { .. } => "VC_FRAME_GAP",
             Self::VcDiscarded { .. } => "VC_DISCARDED",
             Self::TerminatorMissing { .. } => "TERMINATOR_MISSING",
+            Self::PartialTail { .. } => "PARTIAL_TAIL",
         }
     }
 }
@@ -281,25 +285,34 @@ fn cond_met(cond: &Cond, values: &[Value<'_>]) -> bool {
         .is_some_and(|v| cond.test(v))
 }
 
-/// Runtime octet/element count for a capped variable member.
+/// Runtime octet/element count for a capped variable member — the count
+/// is in the member's sequence units (`unit_bits`: an array's element
+/// width, 8 for strings/bytes). Returns the count plus, for
+/// `RestOfPacket`, whether the remaining bits did not fill a whole unit
+/// (`PARTIAL_TAIL`).
 fn var_count(
     source: &LenSource,
     values: &[Value<'_>],
     buf: &[u8],
     offset_bits: u32,
     cap: u16,
-) -> u16 {
-    let room = (buf.len() as u64 * 8).saturating_sub(offset_bits as u64) / 8;
-    let wanted = match source {
-        LenSource::RestOfPacket => room,
-        LenSource::Member(name) => values
-            .iter()
-            .find(|v| v.name == name.as_str() && v.index.is_none())
-            .and_then(|v| v.raw.as_i128())
-            .filter(|&n| n >= 0)
-            .map_or(0, |n| n as u64),
+    unit_bits: u64,
+) -> (u16, bool) {
+    let room_bits = (buf.len() as u64 * 8).saturating_sub(offset_bits as u64);
+    let room = room_bits / unit_bits;
+    let (wanted, partial) = match source {
+        LenSource::RestOfPacket => (room, !room_bits.is_multiple_of(unit_bits)),
+        LenSource::Member(name) => (
+            values
+                .iter()
+                .find(|v| v.name == name.as_str() && v.index.is_none())
+                .and_then(|v| v.raw.as_i128())
+                .filter(|&n| n >= 0)
+                .map_or(0, |n| n as u64),
+            false,
+        ),
     };
-    wanted.min(cap as u64).min(room) as u16
+    (wanted.min(cap as u64).min(room) as u16, partial)
 }
 
 /// Wire span in octets for a `terminator`-ended member: up to the first
@@ -358,8 +371,13 @@ fn read_values<'d>(
 ) -> Option<Vec<Value<'d>>> {
     let endian = endianness.unwrap_or(dict.mission.endianness);
     if let DataType::Array(elem, cap) = ty {
-        let count = length.map_or(cap, |l| var_count(l, values, buf, offset_bits, cap));
         let ebits = elem.dtype().bits() as u64;
+        let (count, partial) = length.map_or((cap, false), |l| {
+            var_count(l, values, buf, offset_bits, cap, ebits)
+        });
+        if partial {
+            anomalies.push(Anomaly::PartialTail { field: field_index });
+        }
         let mut out = Vec::new();
         for i in 0..count {
             let raw = bits::read(
@@ -384,10 +402,10 @@ fn read_values<'d>(
     }
     let ty = match (ty, length, terminator) {
         (DataType::Text(cap), Some(l), _) => {
-            DataType::Text(var_count(l, values, buf, offset_bits, cap))
+            DataType::Text(var_count(l, values, buf, offset_bits, cap, 8).0)
         }
         (DataType::Bytes(cap), Some(l), _) => {
-            DataType::Bytes(var_count(l, values, buf, offset_bits, cap))
+            DataType::Bytes(var_count(l, values, buf, offset_bits, cap, 8).0)
         }
         (DataType::Text(cap), None, Some(t)) | (DataType::Bytes(cap), None, Some(t)) => {
             let (span, found) = term_octets(buf, offset_bits, cap, t);

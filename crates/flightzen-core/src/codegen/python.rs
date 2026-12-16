@@ -426,12 +426,11 @@ fn decode_expr(it: &Item<'_>, ty: DataType, off: &str) -> String {
     }
 }
 
-/// Octet cap of a variable member (lint restricts it to `u8[N]`/`string[N]`/`bytes[N]`).
+/// Sequence-unit cap of a variable member (elements for arrays, octets
+/// for strings/bytes).
 fn var_cap(ty: DataType) -> Option<u32> {
     match ty {
-        DataType::Array(Scalar::Uint(8), n) | DataType::Text(n) | DataType::Bytes(n) => {
-            Some(n as u32)
-        }
+        DataType::Array(_, n) | DataType::Text(n) | DataType::Bytes(n) => Some(n as u32),
         _ => None,
     }
 }
@@ -697,7 +696,14 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>, unit_ty: &BTreeMap<Stri
                 );
             }
             let count = it.length.as_ref().map(|src| {
-                let room = format!("max(len(data) - {}, 0)", it.offset_bits / 8);
+                // Room in sequence units: element width for arrays,
+                // octets for strings/bytes.
+                let unit = it.ty.seq_unit_bits();
+                let room = if unit == 8 {
+                    format!("max(len(data) - {}, 0)", it.offset_bits / 8)
+                } else {
+                    format!("max(len(data) * 8 - {}, 0) // {unit}", it.offset_bits)
+                };
                 let raw = match src {
                     LenSource::Member(name) => {
                         let j = def
@@ -884,8 +890,13 @@ fn write_class(o: &mut String, cls: &str, def: &Def<'_>, unit_ty: &BTreeMap<Stri
         })
         .map(|(i, it)| {
             let absent = format!("{}", it.offset_bits.div_ceil(8));
+            let unit = it.ty.seq_unit_bits();
             let present = if it.length.is_some() || it.terminator.is_some() {
-                format!("{} + _n{i}", it.offset_bits / 8)
+                if unit == 8 {
+                    format!("{} + _n{i}", it.offset_bits / 8)
+                } else {
+                    format!("({} + _n{i} * {unit} + 7) // 8", it.offset_bits)
+                }
             } else {
                 format!("{absent} + {}", it.ty.bits().div_ceil(8))
             };

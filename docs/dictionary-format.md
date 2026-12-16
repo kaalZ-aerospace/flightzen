@@ -157,17 +157,21 @@ When the terminator never arrives the member still consumes its cap —
 silently truncated. `terminator` is exclusive with `length` (FZ018):
 a length-prefixed member knows its extent already.
 
-**Variable-length members** — a `u8[N]` array, `string[N]` or `bytes[N]`
-may carry `length`; `N` stays the byte-bounds cap so generated decoders
-remain static-allocatable.
+**Variable-length members** — a `scalar[N]` array, `string[N]` or
+`bytes[N]` may carry `length`; `N` stays the byte-bounds cap so generated
+decoders remain static-allocatable. The count is in the member's sequence
+units — **elements** for an array (`u16[8]`, `f32[4]`, `u12[4]`…),
+octets for strings and byte blocks.
 
 - `length = "count"` names an *earlier* unsigned-integer member whose
   wire value is the runtime element/octet count (a length-prefixed
-  payload). The count clamps to the cap and to the octets actually
-  present; each source member drives one variable member.
+  payload). The count clamps to the cap and to the whole elements
+  actually present; each source member drives one variable member.
 - `length = "packet"` means the member occupies the rest of application
   data — a file block or message — and must be the **last** member on
-  the wire.
+  the wire. When the remaining bits do not fill a whole element (a
+  `f32[4]` member left with 9 octets) the tail drops under a
+  `PARTIAL_TAIL` anomaly — never silently.
 
 A *non-last* variable member still reserves its full cap span on the
 wire, so `offset_bits` of later members stays absolute — only the last
@@ -281,6 +285,7 @@ is `0x`-prefixed lowercase hex and whose `eng` is null.
 | `FIELD_OUT_OF_BOUNDS` | A field lies beyond the end of the packet (skipped) |
 | `MALFORMED` | Truncated or invalid packet/frame in the stream |
 | `TERMINATOR_MISSING` | A `terminator` member's cap was reached without finding the octet — payload kept at the cap, never truncated |
+| `PARTIAL_TAIL` | A `length = "packet"` member's remaining bits did not fill a whole element — the tail bits were dropped, flagged not silent |
 | `VC_FRAME_GAP` / `VC_DISCARDED` | Virtual channel frame count jump / octets dropped while resynchronising |
 
 ## Lint rules
@@ -306,7 +311,7 @@ Run `flightzen rules` for the list. Codes are stable.
 | FZ015 | Named calibration never used |
 | FZ016 | `id` does not name an unsigned integer field or argument, or its value does not fit |
 | FZ017 | Calibration, enum, limits, range, default, endianness or misalignment misused on an array, string or bytes member |
-| FZ018 | `length` on a non-octet type, off an octet boundary, `"packet"` not last, an invalid/ambiguous source member, or `terminator` combined with `length` / on a non-string/bytes type |
+| FZ018 | `length` on a non-sequence type, off an octet boundary, `"packet"` not last, an invalid/ambiguous source member, or `terminator` combined with `length` / on a non-string/bytes type |
 | FZ019 | `if` source is not an earlier always-present integer member, the gated member is the `id`, or a conditional last member contradicts `length_bytes` |
 | FZ020 | `expr` on a non-integer type, an operand that is not an earlier integer member (or is `u64`), or a derived `id` member |
 | FZ021 | Unit outside the vocabulary, a `length` count with a physical unit, or a derived member whose declared unit or `+`/`-` operands disagree dimensionally |

@@ -370,7 +370,7 @@ fn sanitise_members<T: Member>(
                 endian = Endianness::Big;
                 m.set_endianness(Some(Endianness::Big));
             }
-            if endian == Endianness::Little || octet_blob {
+            if endian == Endianness::Little || octet_blob || m.length().is_some() {
                 cursor = cursor.div_ceil(8) * 8;
             }
             m.set_offset(cursor);
