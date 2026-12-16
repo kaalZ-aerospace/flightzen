@@ -46,8 +46,9 @@ proptest! {
                           .prop_flat_map(|t| (Just(t), raw_for(t))),
                       offset in 0u64..40, little: bool, noise: [u8; 16]) {
         let endian = if little { Endianness::Little } else { Endianness::Big };
-        let offset = if ty.is_text() || (little && ty.bits() > 8) {
-            if !ty.is_text() && ty.bits() % 8 != 0 { return Ok(()); }
+        let octet_ty = ty.is_text() || matches!(ty, DataType::Bytes(_));
+        let offset = if octet_ty || (little && ty.bits() > 8) {
+            if !octet_ty && ty.bits() % 8 != 0 { return Ok(()); }
             offset / 8 * 8
         } else { offset };
         // Writing must not disturb neighbouring bits.

@@ -72,7 +72,7 @@ fn raw_json(r: &Raw) -> String {
         Raw::Uint(u) => u.to_string(),
         Raw::Int(i) => i.to_string(),
         Raw::Float(f) => json::float(*f),
-        Raw::Text(s) => json::string(s),
+        Raw::Text(s) | Raw::Bytes(s) => json::string(s),
     }
 }
 
@@ -81,7 +81,7 @@ fn raw_text(r: &Raw) -> String {
         Raw::Uint(u) => u.to_string(),
         Raw::Int(i) => i.to_string(),
         Raw::Float(f) => alloc::format!("{f:?}"),
-        Raw::Text(s) => s.clone(),
+        Raw::Text(s) | Raw::Bytes(s) => s.clone(),
     }
 }
 
@@ -115,7 +115,9 @@ pub fn anomaly_json(a: &Anomaly) -> String {
             o.num("expected", expected);
             o.num("actual", actual);
         }
-        Anomaly::FieldOutOfBounds { field } => o.num("field", field),
+        Anomaly::FieldOutOfBounds { field } | Anomaly::TerminatorMissing { field } => {
+            o.num("field", field)
+        }
         Anomaly::VcFrameGap {
             vcid,
             expected,

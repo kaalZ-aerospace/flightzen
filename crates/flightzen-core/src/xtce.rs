@@ -115,6 +115,10 @@ struct Ty {
     array_dyn: Option<String>,
     /// Count member for a `DynamicValue`/`Variable` dynamic size (XTCE 1.3).
     dyn_src: Option<String>,
+    /// Terminator octet from `terminationChar` / `<TerminationChar>`.
+    terminator: Option<u8>,
+    /// `LeadingSize` tag width in bits (becomes a `<name>_len` member).
+    leading: Option<u8>,
     /// Size in bits even when the type is unsupported, if XTCE gives it.
     bits: Option<u32>,
     unsupported: Option<String>,
@@ -146,6 +150,9 @@ struct Item {
     /// Derived expression from `FlightZen:expr` ancillary (dictionary-name
     /// space — the ancillary carries member names as written).
     fz_expr: Option<Expr>,
+    /// Terminator octet from `FlightZen:terminator` ancillary (what 1.2
+    /// `BinaryDataEncoding` cannot carry natively).
+    terminator: Option<u8>,
 }
 
 /// The `FlightZen:name` ancillary payload on a parameter or argument.
@@ -260,6 +267,20 @@ fn fz_cap(e: &Element, cx: &mut Ctx, what: &str) -> Option<u16> {
         Some(c) => Some(c),
         None => {
             cx.note(format!("{what}: malformed `FlightZen:cap` `{s}` dropped"));
+            None
+        }
+    }
+}
+
+/// The `FlightZen:terminator` ancillary payload — a hex octet.
+fn fz_terminator(e: &Element, cx: &mut Ctx, what: &str) -> Option<u8> {
+    let s = fz_payload(e, "FlightZen:terminator")?;
+    match u8::from_str_radix(s, 16) {
+        Ok(t) => Some(t),
+        Err(_) => {
+            cx.note(format!(
+                "{what}: malformed `FlightZen:terminator` `{s}` dropped"
+            ));
             None
         }
     }
@@ -568,6 +589,28 @@ fn alarms(t: &Element, cx: &mut Ctx, what: &str) -> Option<Limits> {
     (lim.warn.is_some() || lim.alarm.is_some()).then_some(lim)
 }
 
+/// `terminationChar` (XTCE 1.2 attribute) or `<TerminationChar>` (1.3
+/// element inside `SizeInBits`/`Variable`) as an octet value.
+fn termination_char(enc: Option<&Element>) -> Option<u8> {
+    let text = enc.and_then(|e| {
+        e.attr("terminationChar")
+            .map(|t| t.to_string())
+            .or_else(|| {
+                e.children
+                    .iter()
+                    .find(|c| c.name == "TerminationChar" || c.name == "SizeInBits")
+                    .and_then(|c| {
+                        if c.name == "TerminationChar" {
+                            Some(c.text.clone())
+                        } else {
+                            c.child("TerminationChar").map(|t| t.text.clone())
+                        }
+                    })
+            })
+    })?;
+    u8::from_str_radix(text.trim(), 16).ok()
+}
+
 fn int_encoding(enc: &Element, what: &str) -> Result<DataType, String> {
     let bits = enc.attr("sizeInBits").and_then(num).unwrap_or(8.0);
     if !(1.0..=64.0).contains(&bits) || !is_int(bits) {
@@ -591,6 +634,8 @@ fn parse_type(t: &Element, cx: &mut Ctx) -> Ty {
         array: None,
         array_dyn: None,
         dyn_src: None,
+        terminator: None,
+        leading: None,
         bits: None,
         unsupported: None,
         endianness: None,
@@ -689,6 +734,18 @@ fn parse_type(t: &Element, cx: &mut Ctx) -> Ty {
         ("Boolean", None, None) => Ok(DataType::Uint(8)),
         ("String", _, _) => {
             let e = t.child("StringDataEncoding");
+            ty.terminator = termination_char(e).or_else(|| {
+                e.and_then(|e| {
+                    e.children.iter().find_map(|c| {
+                        if c.name == "Variable" || c.name == "SizeInBits" {
+                            c.child("TerminationChar")
+                                .and_then(|tc| u8::from_str_radix(tc.text.trim(), 16).ok())
+                        } else {
+                            None
+                        }
+                    })
+                })
+            });
             // XTCE 1.3 `<Variable>`: `maxSizeInBits` is the cap, the buffer's
             // size in bits comes from a DynamicValue (slope 8 = our octet
             // count). LeadingSize/DiscreteLookupList can't map to a member
@@ -698,11 +755,14 @@ fn parse_type(t: &Element, cx: &mut Ctx) -> Ty {
                     .attr("maxSizeInBits")
                     .and_then(num)
                     .filter(|b| *b > 0.0 && is_int(*b) && (*b as u64).is_multiple_of(8));
-                match (cap, v.child("DynamicValue"), v.child("LeadingSize")) {
-                    (_, _, Some(_)) => Err(format!(
-                        "{what}: strings with a leading size tag are unsupported"
-                    )),
-                    (Some(b), Some(dv), None) => match dyn_value(dv, 8.0, 0.0) {
+                ty.leading = v.child("LeadingSize").and_then(|ls| {
+                    ls.attr("sizeInBitsOfSizeTag")
+                        .and_then(num)
+                        .filter(|b| is_int(*b) && *b >= 1.0 && *b <= 64.0)
+                        .map(|b| b as u8)
+                });
+                match (cap, v.child("DynamicValue"), ty.leading) {
+                    (Some(b), Some(dv), _) => match dyn_value(dv, 8.0, 0.0) {
                         Some(Dyn::Count(r)) if b / 8.0 <= u16::MAX as f64 => {
                             ty.dyn_src = Some(r);
                             Ok(DataType::Text((b / 8.0) as u16))
@@ -712,6 +772,17 @@ fn parse_type(t: &Element, cx: &mut Ctx) -> Ty {
                         )),
                         None => Err(format!("{what}: variable string size has no member source")),
                     },
+                    (Some(b), None, Some(_)) => {
+                        // A leading size tag IS the count member — the
+                        // `length` gets wired at field assembly time.
+                        if b / 8.0 <= u16::MAX as f64 {
+                            Ok(DataType::Text((b / 8.0) as u16))
+                        } else {
+                            Err(format!(
+                                "{what}: string cap {b} bits exceeds the model bound"
+                            ))
+                        }
+                    }
                     (Some(_), None, _) => Err(format!(
                         "{what}: variable string needs a member-sized buffer"
                     )),
@@ -733,6 +804,12 @@ fn parse_type(t: &Element, cx: &mut Ctx) -> Ty {
                             && (b as u64).is_multiple_of(8)
                             && b / 8.0 <= u16::MAX as f64 =>
                     {
+                        ty.leading = e.and_then(|e| e.child("LeadingSize")).and_then(|ls| {
+                            ls.attr("sizeInBitsOfSizeTag")
+                                .and_then(num)
+                                .filter(|b| is_int(*b) && *b >= 1.0 && *b <= 64.0)
+                                .map(|b| b as u8)
+                        });
                         Ok(DataType::Text((b / 8.0) as u16))
                     }
                     Some(b) => Err(format!("{what}: string size {b} bits unsupported")),
@@ -751,6 +828,83 @@ fn parse_type(t: &Element, cx: &mut Ctx) -> Ty {
                 })
             } else {
                 Err(format!("{what}: integer size {bits} unsupported"))
+            }
+        }
+        ("Binary", _, _) => {
+            let e = t.child("BinaryDataEncoding");
+            ty.terminator = termination_char(e).or_else(|| {
+                e.and_then(|e| {
+                    e.children.iter().find_map(|c| {
+                        if c.name == "Variable" || c.name == "SizeInBits" {
+                            c.child("TerminationChar")
+                                .and_then(|tc| u8::from_str_radix(tc.text.trim(), 16).ok())
+                        } else {
+                            None
+                        }
+                    })
+                })
+            });
+            if let Some(v) = e.and_then(|e| e.child("Variable")) {
+                let cap = v
+                    .attr("maxSizeInBits")
+                    .and_then(num)
+                    .filter(|b| *b > 0.0 && is_int(*b) && (*b as u64).is_multiple_of(8));
+                ty.leading = v.child("LeadingSize").and_then(|ls| {
+                    ls.attr("sizeInBitsOfSizeTag")
+                        .and_then(num)
+                        .filter(|b| is_int(*b) && *b >= 1.0 && *b <= 64.0)
+                        .map(|b| b as u8)
+                });
+                match (cap, v.child("DynamicValue"), ty.leading) {
+                    (Some(b), Some(dv), _) => match dyn_value(dv, 8.0, 0.0) {
+                        Some(Dyn::Count(r)) if b / 8.0 <= u16::MAX as f64 => {
+                            ty.dyn_src = Some(r);
+                            Ok(DataType::Bytes((b / 8.0) as u16))
+                        }
+                        Some(_) => Err(format!(
+                            "{what}: variable binary bound must be `8 * count` of an integer member"
+                        )),
+                        None => Err(format!("{what}: variable binary size has no member source")),
+                    },
+                    (Some(b), None, Some(_)) => {
+                        if b / 8.0 <= u16::MAX as f64 {
+                            Ok(DataType::Bytes((b / 8.0) as u16))
+                        } else {
+                            Err(format!(
+                                "{what}: binary cap {b} bits exceeds the model bound"
+                            ))
+                        }
+                    }
+                    (Some(_), None, _) => Err(format!(
+                        "{what}: variable binary needs a member-sized buffer"
+                    )),
+                    (None, _, _) => Err(format!(
+                        "{what}: variable binary needs a fixed maxSizeInBits"
+                    )),
+                }
+            } else {
+                let bits = e.and_then(|e| {
+                    e.path(&["SizeInBits", "Fixed", "FixedValue"])
+                        .and_then(|v| num(&v.text))
+                });
+                match bits {
+                    Some(b)
+                        if b > 0.0
+                            && is_int(b)
+                            && (b as u64).is_multiple_of(8)
+                            && b / 8.0 <= u16::MAX as f64 =>
+                    {
+                        ty.leading = e.and_then(|e| e.child("LeadingSize")).and_then(|ls| {
+                            ls.attr("sizeInBitsOfSizeTag")
+                                .and_then(num)
+                                .filter(|b| is_int(*b) && *b >= 1.0 && *b <= 64.0)
+                                .map(|b| b as u8)
+                        });
+                        Ok(DataType::Bytes((b / 8.0) as u16))
+                    }
+                    Some(b) => Err(format!("{what}: binary size {b} bits unsupported")),
+                    None => Err(format!("{what}: binary size is not fixed")),
+                }
             }
         }
         _ => {
@@ -933,6 +1087,7 @@ fn collect<'a>(ss: &'a Element, d: &mut Defs<'a>, cx: &mut Ctx) {
                     fz_name: fz_name(p),
                     length: fz_length(p),
                     cap: fz_cap(p, cx, &format!("parameter `{n}`")),
+                    terminator: fz_terminator(p, cx, &format!("parameter `{n}`")),
                     fz_cond: fz_cond(p, cx, &format!("parameter `{n}`")),
                     fz_expr: fz_expr(p, cx, &format!("parameter `{n}`")),
                 };
@@ -1166,11 +1321,15 @@ fn restricted_octet<'a>(
 
 fn field_from(p: &Placed, origin: u32, item: &Item, raw: DataType, ty: &Ty) -> Field {
     Field {
-        name: item.fz_name.clone().unwrap_or_else(|| p.name.clone()),
+        name: item
+            .fz_name
+            .clone()
+            .unwrap_or_else(|| sanitize_name(&p.name)),
         offset_bits: p.start - origin,
         ty: raw,
         endianness: ty.endianness,
         length: item.length.clone(),
+        terminator: item.terminator.or(ty.terminator),
         if_: None,
         expr: None,
         calibration: ty.calibration.clone().map(CalibrationRef::Inline),
@@ -1298,7 +1457,7 @@ fn import_packets(
                         .params
                         .get(p)
                         .and_then(|it| it.fz_name.clone())
-                        .unwrap_or_else(|| p.clone()),
+                        .unwrap_or_else(|| sanitize_name(p)),
                     value: *v as u64,
                 });
             } else {
@@ -1337,8 +1496,30 @@ fn import_packets(
                                 .get(&s)
                                 .and_then(|i| i.fz_name.clone())
                                 .unwrap_or(s);
-                            LenSource::Member(n)
+                            LenSource::Member(sanitize_name(&n))
                         });
+                    }
+                    if let Some(lbits) = ty.leading {
+                        // The size tag is a wire member before the value —
+                        // same shape the F Prime importer emits.
+                        let lname = format!("{}_len", f.name);
+                        fields.push(Field {
+                            name: lname.clone(),
+                            offset_bits: f.offset_bits,
+                            ty: DataType::Uint(lbits),
+                            endianness: None,
+                            length: None,
+                            terminator: None,
+                            if_: None,
+                            expr: None,
+                            calibration: None,
+                            unit: None,
+                            limits: None,
+                            enumeration: Vec::new(),
+                            description: None,
+                        });
+                        f.offset_bits += lbits as u32;
+                        f.length = Some(LenSource::Member(lname));
                     }
                     if f.if_.is_none() {
                         f.if_ = item.fz_cond.clone().or_else(|| {
@@ -1349,7 +1530,7 @@ fn import_packets(
                                     .params
                                     .get(&c.member)
                                     .and_then(|i| i.fz_name.clone())
-                                    .unwrap_or_else(|| c.member.clone()),
+                                    .unwrap_or_else(|| sanitize_name(&c.member)),
                                 op: c.op,
                                 value: c.value,
                             })
@@ -1415,6 +1596,7 @@ fn import_packets(
                         ty: raw,
                         endianness: None,
                         length: None,
+                        terminator: None,
                         if_: item.fz_cond.clone(),
                         expr: Some(e),
                         calibration: atty.calibration.clone().map(CalibrationRef::Inline),
@@ -1524,6 +1706,7 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
                                 cap: fz_cap(a, cx, &format!("argument `{n}`")),
                                 fz_cond: fz_cond(a, cx, &format!("argument `{n}`")),
                                 fz_expr: None,
+                                terminator: fz_terminator(a, cx, &format!("argument `{n}`")),
                             },
                             a.line,
                         ));
@@ -1719,33 +1902,64 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
             // can only be defaults, never a dispatch value.
             let idv = assigned_int.get(&p.name).copied();
             let is_id = idv.is_some_and(|v| v >= 0) && id.is_none();
-            let arg_name = item.fz_name.clone().unwrap_or_else(|| p.name.clone());
+            let arg_name = item
+                .fz_name
+                .clone()
+                .unwrap_or_else(|| sanitize_name(&p.name));
             if is_id {
                 id = Some(IdMatch {
                     field: arg_name.clone(),
                     value: idv.unwrap() as u64,
                 });
             }
+            let arg_offset = p.start - origin;
+            // A `LeadingSize` tag is a wire member before the value — the
+            // same shape the F Prime importer emits for length-prefixed
+            // strings.
+            let lname = atty.leading.map(|lbits| {
+                let lname = format!("{arg_name}_len");
+                args.push(Argument {
+                    name: lname.clone(),
+                    offset_bits: arg_offset,
+                    ty: DataType::Uint(lbits),
+                    endianness: None,
+                    length: None,
+                    terminator: None,
+                    if_: None,
+                    calibration: None,
+                    unit: None,
+                    range: None,
+                    enumeration: Vec::new(),
+                    default: None,
+                    description: None,
+                });
+                lname
+            });
             args.push(Argument {
                 name: arg_name,
-                offset_bits: p.start - origin,
+                offset_bits: arg_offset + atty.leading.map_or(0, |l| l as u32),
                 ty: raw,
                 endianness: atty.endianness,
-                length: item.length.clone().or_else(|| {
-                    ty.dyn_src.clone().map(|s| {
-                        let n = args_decl
-                            .get(&s)
-                            .and_then(|(i, _)| i.fz_name.clone())
-                            .unwrap_or(s);
-                        LenSource::Member(n)
+                length: item
+                    .length
+                    .clone()
+                    .or_else(|| {
+                        ty.dyn_src.clone().map(|s| {
+                            let n = args_decl
+                                .get(&s)
+                                .and_then(|(i, _)| i.fz_name.clone())
+                                .unwrap_or(s);
+                            LenSource::Member(sanitize_name(&n))
+                        })
                     })
-                }),
+                    .or_else(|| lname.map(LenSource::Member)),
+                terminator: item.terminator.or(atty.terminator),
                 if_: item.fz_cond.clone().or_else(|| {
                     p.cond.as_ref().map(|c| Cond {
                         member: args_decl
                             .get(&c.member)
                             .and_then(|(i, _)| i.fz_name.clone())
-                            .unwrap_or_else(|| c.member.clone()),
+                            .unwrap_or_else(|| sanitize_name(&c.member)),
                         op: c.op,
                         value: c.value,
                     })

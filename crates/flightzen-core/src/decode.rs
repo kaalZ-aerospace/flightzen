@@ -42,6 +42,9 @@ pub enum Anomaly {
     },
     /// TM frame: octets dropped while resynchronising.
     VcDiscarded { vcid: u8, octets: usize },
+    /// A `terminator`-ended member reached its cap (or the packet end)
+    /// without meeting the terminator octet.
+    TerminatorMissing { field: usize },
 }
 
 impl Anomaly {
@@ -57,6 +60,7 @@ impl Anomaly {
             Self::Malformed => "MALFORMED",
             Self::VcFrameGap { .. } => "VC_FRAME_GAP",
             Self::VcDiscarded { .. } => "VC_DISCARDED",
+            Self::TerminatorMissing { .. } => "TERMINATOR_MISSING",
         }
     }
 }
@@ -247,7 +251,7 @@ fn one_value<'d>(
             .map(|e| e.label.as_str())
     });
     let eng = match calibration.as_ref().and_then(|c| dict.resolve(c)) {
-        _ if matches!(raw, Raw::Text(_)) => None,
+        _ if matches!(raw, Raw::Text(_) | Raw::Bytes(_)) => None,
         Some(c) => Some(c.apply(raw.as_f64())),
         None if enumeration.is_empty() => Some(raw.as_f64()),
         None => None,
@@ -298,6 +302,23 @@ fn var_count(
     wanted.min(cap as u64).min(room) as u16
 }
 
+/// Wire span in octets for a `terminator`-ended member: up to the first
+/// terminator octet inclusive, bounded by the cap and by what the buffer
+/// actually holds. `false` when the cap (or the packet end) arrived first.
+fn term_octets(buf: &[u8], offset_bits: u32, cap: u16, term: u8) -> (u16, bool) {
+    let start = (offset_bits / 8) as usize;
+    let avail = (cap as usize).min(buf.len().saturating_sub(start));
+    match buf
+        .get(start..start + avail)
+        .unwrap_or(&[])
+        .iter()
+        .position(|&b| b == term)
+    {
+        Some(i) => (i as u16 + 1, true),
+        None => (avail as u16, false),
+    }
+}
+
 /// Saturates an `i64` into a member type's raw domain — the derived-member
 /// result representation.
 fn sat_raw(v: i64, ty: DataType) -> Raw {
@@ -325,6 +346,9 @@ fn read_values<'d>(
     offset_bits: u32,
     ty: DataType,
     length: Option<&LenSource>,
+    terminator: Option<u8>,
+    field_index: usize,
+    anomalies: &mut Vec<Anomaly>,
     values: &[Value<'_>],
     endianness: Option<Endianness>,
     calibration: &'d Option<CalibrationRef>,
@@ -358,9 +382,25 @@ fn read_values<'d>(
         }
         return Some(out);
     }
-    let ty = match (ty, length) {
-        (DataType::Text(cap), Some(l)) => {
+    let ty = match (ty, length, terminator) {
+        (DataType::Text(cap), Some(l), _) => {
             DataType::Text(var_count(l, values, buf, offset_bits, cap))
+        }
+        (DataType::Bytes(cap), Some(l), _) => {
+            DataType::Bytes(var_count(l, values, buf, offset_bits, cap))
+        }
+        (DataType::Text(cap), None, Some(t)) | (DataType::Bytes(cap), None, Some(t)) => {
+            let (span, found) = term_octets(buf, offset_bits, cap, t);
+            if !found {
+                anomalies.push(Anomaly::TerminatorMissing { field: field_index });
+            }
+            // The terminator octet is wire framing, not value: the member's
+            // payload stops one octet before the end of its span.
+            let payload = span - found as u16;
+            match ty {
+                DataType::Text(_) => DataType::Text(payload),
+                _ => DataType::Bytes(payload),
+            }
         }
         _ => ty,
     };
@@ -556,6 +596,9 @@ impl<'d> Decoder<'d> {
                         f.offset_bits,
                         f.ty,
                         f.length.as_ref(),
+                        f.terminator,
+                        i,
+                        &mut anomalies,
                         &out.values,
                         f.endianness,
                         &f.calibration,
@@ -581,6 +624,9 @@ impl<'d> Decoder<'d> {
                         a.offset_bits,
                         a.ty,
                         a.length.as_ref(),
+                        a.terminator,
+                        i,
+                        &mut anomalies,
                         &out.values,
                         a.endianness,
                         &a.calibration,
@@ -626,7 +672,7 @@ impl<'d> Decoder<'d> {
                                 max,
                                 f.offset_bits,
                                 f.ty,
-                                f.length.is_some() || f.if_.is_some(),
+                                f.length.is_some() || f.if_.is_some() || f.terminator.is_some(),
                             )
                         })
                         .max()
@@ -645,7 +691,7 @@ impl<'d> Decoder<'d> {
                                 max,
                                 a.offset_bits,
                                 a.ty,
-                                a.length.is_some() || a.if_.is_some(),
+                                a.length.is_some() || a.if_.is_some() || a.terminator.is_some(),
                             )
                         })
                         .max()

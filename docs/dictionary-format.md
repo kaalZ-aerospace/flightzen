@@ -111,8 +111,9 @@ The same `{ kind = ..., coeffs/points = ... }` shape can be written inline on a 
 | :--- | :--- | :-: | :--- |
 | `name` | string | ✓ | Unique within the packet |
 | `offset_bits` | integer | ✓* | Bit offset from the start of application data, MSB-first — *absent on `expr` members* |
-| `type` | string | ✓ | `u1`–`u64`, `i2`–`i64`, `f32`, `f64`, a fixed array `u8[16]`/`f32[4]` or a fixed string `string[32]` |
+| `type` | string | ✓ | `u1`–`u64`, `i2`–`i64`, `f32`, `f64`, a fixed array `u8[16]`/`f32[4]`, a fixed string `string[32]` or a byte block `bytes[64]` |
 | `length` | string | | Variable member length: `"packet"` or the name of an earlier unsigned-integer member — see below |
+| `terminator` | integer | | Terminating octet (0–255) on a `string[N]`/`bytes[N]` member — see below |
 | `if` | string | | Presence condition: `"<member> <op> <int>"` — see below |
 | `expr` | string | | Derived member: `"<arithmetic>"` over earlier members' raws — see below |
 | `endianness` | string | | Override; little-endian fields must be octet-aligned whole octets |
@@ -138,9 +139,27 @@ text, octet-aligned on the wire. Decoders read up to the first NUL octet
 NUL-pad shorter content. Strings take no calibration, enumeration,
 limits, range, default or endianness.
 
-**Variable-length members** — a `u8[N]` array or `string[N]` may carry
-`length`; `N` stays the byte-bounds cap so generated decoders remain
-static-allocatable.
+**Byte blocks** — `bytes[N]`, e.g. `bytes[64]` — are `N` opaque octets,
+octet-aligned like strings. Decoded `"raw"` is `0x`-prefixed lowercase
+hex (`"0x"` for an empty block); encoders accept the same form or bare
+hex, zero-padded or truncated to the cap. Like strings they take no
+calibration, enumeration, limits, range, default or endianness — and a
+member that is *entirely* an opaque block is the right way to carry a
+hash, key or binary blob without pretending it is text.
+
+**Terminating octets** — `terminator = <int>` on a `string[N]` or
+`bytes[N]` member ends the payload *inside* the cap: decoders scan the
+capped window for the octet and report the payload before it (`bytes`
+raw drops the terminator; a `string` payload is the text before it).
+When the terminator never arrives the member still consumes its cap —
+`offset_bits` of later members stays absolute — but a
+`TERMINATOR_MISSING` anomaly is raised; a missing terminator is never
+silently truncated. `terminator` is exclusive with `length` (FZ018):
+a length-prefixed member knows its extent already.
+
+**Variable-length members** — a `u8[N]` array, `string[N]` or `bytes[N]`
+may carry `length`; `N` stays the byte-bounds cap so generated decoders
+remain static-allocatable.
 
 - `length = "count"` names an *earlier* unsigned-integer member whose
   wire value is the runtime element/octet count (a length-prefixed
@@ -236,7 +255,11 @@ dimensioned.
 | `id` | | `{ field = "opcode", value = 512 }`: as for packets, naming one of the command's own arguments |
 | `description` | | Free text |
 
-`[[command.arg]]` takes the same keys as a field except `limits` and `expr`, plus `range = [min, max]` (engineering) and `default` (engineering).
+`[[command.arg]]` takes the same keys as a field except `limits` and `expr`, plus `range = [min, max]` (engineering) and `default` (engineering). The name-charset rule applies to argument names too.
+
+Member, type and argument names may not contain `.`, `[` or `]` —
+dotted keys are reserved for derived/nested structures (FZ023); importers
+replace them with `_` on the way in.
 
 ## Decode output
 
@@ -245,7 +268,8 @@ dimensioned.
 An array field produces one value *per element*, keyed `name[0]`,
 `name[1]`, … — engineering value, state and limit apply elementwise.
 A string field produces one value whose `raw` is the decoded text and
-whose `eng` is null.
+whose `eng` is null. A `bytes[N]` member produces one value whose `raw`
+is `0x`-prefixed lowercase hex and whose `eng` is null.
 
 | Anomaly code | Meaning |
 | :--- | :--- |
@@ -256,6 +280,7 @@ whose `eng` is null.
 | `BAD_SECONDARY_HEADER` | Secondary header flag or length disagrees with the dictionary |
 | `FIELD_OUT_OF_BOUNDS` | A field lies beyond the end of the packet (skipped) |
 | `MALFORMED` | Truncated or invalid packet/frame in the stream |
+| `TERMINATOR_MISSING` | A `terminator` member's cap was reached without finding the octet — payload kept at the cap, never truncated |
 | `VC_FRAME_GAP` / `VC_DISCARDED` | Virtual channel frame count jump / octets dropped while resynchronising |
 
 ## Lint rules
@@ -280,12 +305,13 @@ Run `flightzen rules` for the list. Codes are stable.
 | FZ014 | Transfer frame layout inconsistent |
 | FZ015 | Named calibration never used |
 | FZ016 | `id` does not name an unsigned integer field or argument, or its value does not fit |
-| FZ017 | Calibration, enum, limits, range, default, endianness or misalignment misused on an array or string member |
-| FZ018 | `length` on a non-octet type, off an octet boundary, `"packet"` not last, or an invalid/ambiguous source member |
+| FZ017 | Calibration, enum, limits, range, default, endianness or misalignment misused on an array, string or bytes member |
+| FZ018 | `length` on a non-octet type, off an octet boundary, `"packet"` not last, an invalid/ambiguous source member, or `terminator` combined with `length` / on a non-string/bytes type |
 | FZ019 | `if` source is not an earlier always-present integer member, the gated member is the `id`, or a conditional last member contradicts `length_bytes` |
 | FZ020 | `expr` on a non-integer type, an operand that is not an earlier integer member (or is `u64`), or a derived `id` member |
 | FZ021 | Unit outside the vocabulary, a `length` count with a physical unit, or a derived member whose declared unit or `+`/`-` operands disagree dimensionally |
 | FZ022 | `[signature]` does not verify — the dictionary was edited after signing |
+| FZ023 | `.`, `[` or `]` in a member, type or argument name — also a dictionary load error |
 
 ## Versioning: `flightzen diff`
 

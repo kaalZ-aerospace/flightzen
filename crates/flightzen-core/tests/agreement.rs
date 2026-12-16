@@ -350,8 +350,10 @@ fn sanitise_members<T: Member>(
             }
         } else {
             let ty = m.ty();
-            if ty.is_text() {
-                // Strings take no calibration, enum or endianness (FZ017).
+            let octet_blob = ty.is_text() || matches!(ty, DataType::Bytes(_));
+            if octet_blob {
+                // Strings and byte blocks take no calibration, enum or
+                // endianness and must start on an octet boundary (FZ017).
                 *m.calibration_mut() = None;
                 m.enumeration_mut().clear();
                 m.set_endianness(None);
@@ -360,7 +362,7 @@ fn sanitise_members<T: Member>(
             let mut endian = m.endianness().unwrap_or(mission_endian);
             // Endianness works per element for arrays.
             let ebits = ty.elem_dtype().bits();
-            if ebits <= 8 || ty.is_text() {
+            if ebits <= 8 || octet_blob {
                 endian = Endianness::Big;
                 m.set_endianness(None);
             } else if endian == Endianness::Little && ebits % 8 != 0 {
@@ -368,7 +370,7 @@ fn sanitise_members<T: Member>(
                 endian = Endianness::Big;
                 m.set_endianness(Some(Endianness::Big));
             }
-            if endian == Endianness::Little || ty.is_text() {
+            if endian == Endianness::Little || octet_blob {
                 cursor = cursor.div_ceil(8) * 8;
             }
             m.set_offset(cursor);
@@ -599,6 +601,24 @@ fn fill_members<T: Member>(
                 )
                 .unwrap();
                 out.push((m.name().to_string(), DataType::Text(count), r));
+            }
+            DataType::Bytes(octets) => {
+                let count = runtime.map_or(octets, |n| n.min(octets as u64) as u16);
+                let r = Raw::Bytes(format!(
+                    "0x{}",
+                    (0..count)
+                        .map(|_| format!("{:02x}", (next() & 0xFF) as u8))
+                        .collect::<String>()
+                ));
+                bits::write(
+                    buf,
+                    m.offset() as u64,
+                    DataType::Bytes(count),
+                    endian,
+                    r.clone(),
+                )
+                .unwrap();
+                out.push((m.name().to_string(), DataType::Bytes(count), r));
             }
             _ => {
                 let mut r = rand_raw(next, ty);

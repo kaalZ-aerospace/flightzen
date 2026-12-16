@@ -315,11 +315,20 @@ fn write_expr(p: &str, endian: Endianness, ty: DataType, offset: u64, v: &str) -
     format!("    {p}_put(data, {offset}u, {bits}u, {v});\n")
 }
 
-/// Octet cap of a variable member (lint restricts it to `u8[N]`/`string[N]`).
+/// Octet cap of a variable member (lint restricts it to `u8[N]`/`string[N]`/`bytes[N]`).
 fn var_cap(ty: DataType) -> u32 {
     match ty {
-        DataType::Array(_, n) | DataType::Text(n) => n as u32,
+        DataType::Array(_, n) | DataType::Text(n) | DataType::Bytes(n) => n as u32,
         _ => 0,
+    }
+}
+
+/// Narrowest C integer type a `<f>_len` count needs: the cap bounds it.
+fn len_ty(cap: u32) -> &'static str {
+    if cap <= u8::MAX as u32 {
+        "uint8_t"
+    } else {
+        "uint16_t"
     }
 }
 
@@ -360,6 +369,16 @@ fn decode_count(o: &mut String, def: &Def<'_>, names: &[String], it: &super::Ite
         it.offset_bits / 8,
         it.offset_bits / 8
     );
+    if let Some(t) = it.terminator {
+        // `{f}_n` = wire span: payload octets then the terminator itself
+        // (or all of room/cap when the terminator never arrives).
+        let _ = writeln!(
+            o,
+            "    uint32_t {f}_n = 0;\n    uint8_t {f}_hit = 0u;\n    {{\n        uint32_t {f}_room = {room} > {cap}u ? {cap}u : (uint32_t)({room});\n        while ({f}_n < {f}_room) {{ if (data[{}u + {f}_n] == {t}u) {{ {f}_hit = 1u; {f}_n++; break; }} {f}_n++; }}\n    }}",
+            it.offset_bits / 8
+        );
+        return;
+    }
     let raw = match it.length {
         Some(LenSource::Member(n)) => {
             let src = def
@@ -390,6 +409,21 @@ fn encode_count(
     f: &str,
 ) {
     let cap = var_cap(it.ty);
+    if it.terminator.is_some() {
+        // `in->{f}_len` records the payload count; the span is it plus the
+        // terminator octet.
+        let i = def
+            .items
+            .iter()
+            .position(|x| core::ptr::eq(x, it))
+            .unwrap_or(0);
+        let _ = writeln!(
+            o,
+            "    uint64_t {f}_raw_n = (uint64_t)in->{} + 1u;\n    if ({f}_raw_n > {cap}u) return -1;\n    uint32_t {f}_n = (uint32_t){f}_raw_n;",
+            count_names[i].as_deref().unwrap_or("0")
+        );
+        return;
+    }
     let raw = match it.length {
         Some(LenSource::Member(n)) => {
             let src = def
@@ -583,10 +617,11 @@ fn write_def(
         .iter()
         .map(|it| ident(it.name, C_KEYWORDS, &mut fids))
         .collect();
-    // Packet-rest arrays/strings need an explicit decoded octet count.
+    // Packet-rest arrays/strings and terminator members need an explicit
+    // decoded octet count.
     let mut count_names: Vec<Option<String>> = vec![None; def.items.len()];
     for (i, it) in def.items.iter().enumerate() {
-        if matches!(it.length, Some(LenSource::RestOfPacket)) {
+        if matches!(it.length, Some(LenSource::RestOfPacket)) || it.terminator.is_some() {
             let n = ident(&format!("{}_len", names[i]), C_KEYWORDS, &mut fids);
             count_names[i] = Some(n);
         }
@@ -607,7 +642,7 @@ fn write_def(
         if let Some(u) = it.unit {
             notes.push(format!("[{}]", comment(u)));
         }
-        let has_eng = !it.ty.is_text()
+        let has_eng = !matches!(it.ty, DataType::Text(_) | DataType::Bytes(_))
             && (it.calibration.is_some() || (it.unit.is_some() && it.enumeration.is_empty()));
         if has_eng {
             notes.push(format!("raw; engineering via {t}_{f}_eng()"));
@@ -628,6 +663,9 @@ fn write_def(
             DataType::Text(octets) => {
                 let _ = writeln!(o, "    char {f}[{}];{c}", octets as u32 + 1);
             }
+            DataType::Bytes(octets) => {
+                let _ = writeln!(o, "    uint8_t {f}[{octets}];{c}");
+            }
             _ => {
                 let _ = writeln!(o, "    {} {f};{c}", c_type(it.ty));
             }
@@ -636,7 +674,11 @@ fn write_def(
             let _ = writeln!(o, "    uint8_t {f}_present; /* {f} was present */");
         }
         if let Some(n) = &count_names[i] {
-            let _ = writeln!(o, "    uint32_t {n}; /* decoded octet count for {f} */");
+            let _ = writeln!(
+                o,
+                "    {} {n}; /* decoded octet count for {f} */",
+                len_ty(var_cap(it.ty))
+            );
         }
     }
     if def.items.is_empty() {
@@ -707,7 +749,10 @@ fn write_def(
             }
             DataType::Text(octets) => {
                 let byte0 = it.offset_bits as u64 / 8;
-                let limit = if it.length.is_some() {
+                let limit = if it.terminator.is_some() {
+                    // The terminator octet is wire framing, not value.
+                    format!("({f}_n - {f}_hit)")
+                } else if it.length.is_some() {
                     format!("{f}_n")
                 } else {
                     octets.to_string()
@@ -716,6 +761,20 @@ fn write_def(
                     body,
                     "    memset(out->{f}, 0, {});\n    for (uint32_t i = 0; i < ({limit}); i++) {{ out->{f}[i] = (char)data[{byte0}u + i]; if (!out->{f}[i]) break; }}",
                     octets as u32 + 1
+                );
+            }
+            DataType::Bytes(octets) => {
+                let byte0 = it.offset_bits as u64 / 8;
+                let limit = if it.terminator.is_some() {
+                    format!("({f}_n - {f}_hit)")
+                } else if it.length.is_some() {
+                    format!("{f}_n")
+                } else {
+                    octets.to_string()
+                };
+                let _ = writeln!(
+                    body,
+                    "    memset(out->{f}, 0, sizeof out->{f});\n    for (uint32_t i = 0; i < ({limit}); i++) out->{f}[i] = data[{byte0}u + i];"
                 );
             }
             _ => {
@@ -727,7 +786,14 @@ fn write_def(
             }
         }
         if let Some(n) = &count_names[it_idx(def, it)] {
-            let _ = writeln!(body, "    out->{n} = {f}_n;");
+            // `<f>_len` is the payload count (cap-sized uint8/uint16):
+            // the wire span minus the terminator octet when one is set.
+            let span = if it.terminator.is_some() {
+                format!("{f}_n - {f}_hit")
+            } else {
+                format!("{f}_n")
+            };
+            let _ = writeln!(body, "    out->{n} = ({}){span};", len_ty(var_cap(it.ty)));
         }
         if let Some(c) = &it.cond {
             let _ = writeln!(
@@ -741,7 +807,7 @@ fn write_def(
             }
             let _ = writeln!(o, "    }} else {{");
             match it.ty {
-                DataType::Array(..) | DataType::Text(_) => {
+                DataType::Array(..) | DataType::Text(_) | DataType::Bytes(_) => {
                     let _ = writeln!(o, "        memset(out->{f}, 0, sizeof out->{f});");
                 }
                 _ => {
@@ -778,11 +844,11 @@ fn write_def(
         .zip(&names)
         .find(|(it, _)| {
             it.offset_bits as u64 + it.ty.bits() as u64 == max_end
-                && (it.length.is_some() || it.cond.is_some())
+                && (it.length.is_some() || it.cond.is_some() || it.terminator.is_some())
         })
         .map(|(it, f)| {
             let absent = format!("{}u", it.offset_bits.div_ceil(8));
-            let present = if it.length.is_some() {
+            let present = if it.length.is_some() || it.terminator.is_some() {
                 format!("{}u + {f}_n", it.offset_bits / 8)
             } else {
                 format!("{absent} + {}u", it.ty.bits().div_ceil(8))
@@ -829,15 +895,42 @@ fn write_def(
             }
             DataType::Text(octets) => {
                 let byte0 = it.offset_bits as u64 / 8;
-                let limit = if it.length.is_some() {
-                    format!("{f}_n")
+                if let Some(t) = it.terminator {
+                    // `{f}_n` is the span (payload + terminator octet).
+                    let _ = writeln!(
+                        body,
+                        "    for (uint32_t i = 0; i + 1u < {f}_n && in->{f}[i]; i++) data[{byte0}u + i] = (uint8_t)in->{f}[i];\n    data[{byte0}u + {f}_n - 1u] = {t}u;"
+                    );
                 } else {
-                    octets.to_string()
-                };
-                let _ = writeln!(
-                    body,
-                    "    for (uint32_t i = 0; i < ({limit}) && in->{f}[i]; i++) data[{byte0}u + i] = (uint8_t)in->{f}[i];"
-                );
+                    let limit = if it.length.is_some() {
+                        format!("{f}_n")
+                    } else {
+                        octets.to_string()
+                    };
+                    let _ = writeln!(
+                        body,
+                        "    for (uint32_t i = 0; i < ({limit}) && in->{f}[i]; i++) data[{byte0}u + i] = (uint8_t)in->{f}[i];"
+                    );
+                }
+            }
+            DataType::Bytes(octets) => {
+                let byte0 = it.offset_bits as u64 / 8;
+                if let Some(t) = it.terminator {
+                    let _ = writeln!(
+                        body,
+                        "    for (uint32_t i = 0; i + 1u < {f}_n; i++) data[{byte0}u + i] = in->{f}[i];\n    data[{byte0}u + {f}_n - 1u] = {t}u;"
+                    );
+                } else {
+                    let limit = if it.length.is_some() {
+                        format!("{f}_n")
+                    } else {
+                        octets.to_string()
+                    };
+                    let _ = writeln!(
+                        body,
+                        "    for (uint32_t i = 0; i < ({limit}); i++) data[{byte0}u + i] = in->{f}[i];"
+                    );
+                }
             }
             _ => body.push_str(&write_expr(
                 p,

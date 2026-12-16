@@ -1,0 +1,56 @@
+# Parity case: opaque byte blocks and terminator-delimited members.
+#
+# `bytes[N]` is an opaque block (decoded as `0x`-prefixed hex); `length`
+# counts octets; `terminator` ends the payload inside the cap — when the
+# terminator never arrives the member keeps its cap and a
+# TERMINATOR_MISSING anomaly is raised, never silently truncated.
+
+[mission]
+name = "BYT"
+version = "1.0.0"
+endianness = "big"
+description = "bytes[N]/terminator parity case (synthetic)"
+
+[[packet]]
+name = "BLOCK"
+apid = 0x050
+secondary_header = "none"
+  [[packet.field]]
+  name = "n"
+  offset_bits = 0
+  type = "u8"
+  unit = "1"
+  [[packet.field]]
+  name = "blob"
+  offset_bits = 8
+  type = "bytes[8]"
+  length = "n"
+  [[packet.field]]
+  name = "tag"
+  offset_bits = 72
+  type = "string[8]"
+  terminator = 0
+  [[packet.field]]
+  name = "key"
+  offset_bits = 136
+  type = "bytes[8]"
+  terminator = 88
+  [[packet.field]]
+  name = "tail"
+  offset_bits = 200
+  type = "bytes[8]"
+  length = "packet"
+
+[[command]]
+name = "LABEL"
+apid = 0x051
+secondary_header = "none"
+  [[command.arg]]
+  name = "label"
+  offset_bits = 0
+  type = "string[8]"
+  terminator = 0
+  [[command.arg]]
+  name = "sum"
+  offset_bits = 64
+  type = "u8"

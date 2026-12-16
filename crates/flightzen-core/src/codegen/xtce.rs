@@ -166,7 +166,7 @@ const PUS_TC: &[Header] = &[
 /// end in whitespace: element text trimming must not eat the delimiters.
 /// Ancillary data preserving dictionary semantics XTCE cannot express on a
 /// fixed-cap entry: the original member name and its runtime length source.
-fn item_ancillary(xtce_name: &str, it: &Item<'_>, cap: Option<u16>) -> Option<String> {
+fn item_ancillary(xtce_name: &str, it: &Item<'_>, cap: Option<u16>, v13: bool) -> Option<String> {
     let mut s = String::new();
     if xtce_name != it.name {
         let _ = write!(
@@ -211,6 +211,17 @@ fn item_ancillary(xtce_name: &str, it: &Item<'_>, cap: Option<u16>) -> Option<St
             s,
             "<xtce:AncillaryData name=\"FlightZen:cap\">{c}</xtce:AncillaryData>"
         );
+    }
+    // XTCE 1.2 BinaryDataEncoding has no terminator attribute; the octet
+    // rides as ancillary there. Strings carry it natively in both schema
+    // versions, and Binary does in 1.3.
+    if !v13 && matches!(it.ty, DataType::Bytes(_)) {
+        if let Some(t) = it.terminator {
+            let _ = write!(
+                s,
+                "<xtce:AncillaryData name=\"FlightZen:terminator\">{t:02X}</xtce:AncillaryData>"
+            );
+        }
     }
     (!s.is_empty()).then(|| format!("<xtce:AncillaryDataSet>{s}</xtce:AncillaryDataSet>"))
 }
@@ -282,27 +293,65 @@ fn type_xml(
         }
     });
     let bits = ty.bits();
+    let term_xml = |inner_is_v13: bool| {
+        if inner_is_v13 {
+            it.terminator
+                .map(|t| format!("<xtce:TerminationChar>{t:02X}</xtce:TerminationChar>"))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        }
+    };
     if let DataType::Text(_) = ty {
         // 1.3 drops the `terminationChar` attribute for the element form and
         // adds `Variable`: a buffer whose size (in bits) a DynamicValue gives.
         // Our count source is octets, so slope = 8. `maxSizeInBits` is the cap.
         let enc = match (v13, dyn_ref) {
             (true, Some(r)) => format!(
-                "<xtce:Variable maxSizeInBits=\"{bits}\"><xtce:DynamicValue>{r}<xtce:LinearAdjustment slope=\"8\"/></xtce:DynamicValue><xtce:TerminationChar>00</xtce:TerminationChar></xtce:Variable>"
+                "<xtce:Variable maxSizeInBits=\"{bits}\"><xtce:DynamicValue>{r}<xtce:LinearAdjustment slope=\"8\"/></xtce:DynamicValue>{}</xtce:Variable>",
+                term_xml(true)
             ),
             (true, None) => format!(
-                "<xtce:SizeInBits><xtce:Fixed><xtce:FixedValue>{bits}</xtce:FixedValue></xtce:Fixed><xtce:TerminationChar>00</xtce:TerminationChar></xtce:SizeInBits>"
+                "<xtce:SizeInBits><xtce:Fixed><xtce:FixedValue>{bits}</xtce:FixedValue></xtce:Fixed>{}</xtce:SizeInBits>",
+                term_xml(true)
             ),
             (false, _) => format!(
                 "<xtce:SizeInBits><xtce:Fixed><xtce:FixedValue>{bits}</xtce:FixedValue></xtce:Fixed></xtce:SizeInBits>"
             ),
         };
-        let term = if v13 { "" } else { " terminationChar=\"00\"" };
+        let term = it
+            .terminator
+            .filter(|_| !v13)
+            .map(|t| format!(" terminationChar=\"{t:02X}\""))
+            .unwrap_or_default();
         let _ = write!(
             inner,
             "<xtce:StringDataEncoding encoding=\"UTF-8\"{term}>{enc}</xtce:StringDataEncoding>"
         );
         return ("String", inner, String::new());
+    }
+    if let DataType::Bytes(_) = ty {
+        // BinaryDataEncoding: fixed bits, or (1.3) a Variable buffer whose
+        // octet count a DynamicValue gives. The terminator is an element in
+        // 1.3; for 1.2 it rides as `FlightZen:terminator` ancillary data.
+        let enc = match (v13, dyn_ref) {
+            (true, Some(r)) => format!(
+                "<xtce:Variable maxSizeInBits=\"{bits}\"><xtce:DynamicValue>{r}<xtce:LinearAdjustment slope=\"8\"/></xtce:DynamicValue>{}</xtce:Variable>",
+                term_xml(true)
+            ),
+            (true, None) => format!(
+                "<xtce:SizeInBits><xtce:Fixed><xtce:FixedValue>{bits}</xtce:FixedValue></xtce:Fixed>{}</xtce:SizeInBits>",
+                term_xml(true)
+            ),
+            (false, _) => format!(
+                "<xtce:SizeInBits><xtce:Fixed><xtce:FixedValue>{bits}</xtce:FixedValue></xtce:Fixed></xtce:SizeInBits>"
+            ),
+        };
+        let _ = write!(
+            inner,
+            "<xtce:BinaryDataEncoding>{enc}</xtce:BinaryDataEncoding>"
+        );
+        return ("Binary", inner, String::new());
     }
     let int_enc = |signed: bool, cal: &str| {
         format!(
@@ -380,6 +429,7 @@ fn type_elems(
                 ty: elem.dtype(),
                 endianness: it.endianness,
                 length: None,
+                terminator: None,
                 cond: None,
                 expr: None,
                 tail: false,
@@ -657,7 +707,7 @@ fn gen(d: &Dictionary, v13: bool) -> String {
                 (true, DataType::Array(_, c)) => Some(c),
                 _ => None,
             };
-            match item_ancillary(&pnames[&(di, ii)], it, cap) {
+            match item_ancillary(&pnames[&(di, ii)], it, cap, v13) {
                 Some(a) => {
                     let _ = writeln!(
                         o,
@@ -943,7 +993,7 @@ fn gen(d: &Dictionary, v13: bool) -> String {
                         (true, DataType::Array(_, c)) => Some(c),
                         _ => None,
                     };
-                    match item_ancillary(&lnames[ii], it, cap) {
+                    match item_ancillary(&lnames[ii], it, cap, v13) {
                         Some(a) => {
                             let _ = writeln!(
                                 o,

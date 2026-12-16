@@ -121,13 +121,6 @@ fn skipped_members_report_and_survive() {
     let cases: &[(&str, &str, &str)] = &[
         // (parameter type, parameter, want in the skip note)
         (
-            r#"<xtce:BinaryParameterType name="bin">
-               <xtce:BinaryDataEncoding><xtce:SizeInBits><xtce:Fixed><xtce:FixedValue>64</xtce:FixedValue></xtce:Fixed></xtce:SizeInBits></xtce:BinaryDataEncoding>
-               </xtce:BinaryParameterType>"#,
-            r#"<xtce:Parameter name="p" parameterTypeRef="bin"/>"#,
-            "BinaryParameterType types are not supported",
-        ),
-        (
             r#"<xtce:IntegerParameterType name="badenc" signed="true" sizeInBits="8">
                <xtce:IntegerDataEncoding sizeInBits="8" encoding="onesComplement"/></xtce:IntegerParameterType>"#,
             r#"<xtce:Parameter name="p" parameterTypeRef="badenc"/>"#,
@@ -191,12 +184,6 @@ fn unsizable_members_fail_with_the_reason() {
                <xtce:Encoding units="seconds"><xtce:IntegerDataEncoding sizeInBits="32" encoding="unsigned"/></xtce:Encoding>
                <xtce:ReferenceTime><xtce:OffsetFrom parameterRef="n"/></xtce:ReferenceTime></xtce:AbsoluteTimeParameterType>"#,
             "AbsoluteTimeParameterType types are not supported",
-        ),
-        (
-            r#"<xtce:StringParameterType name="ls"><xtce:StringDataEncoding>
-               <xtce:Variable maxSizeInBits="128"><xtce:LeadingSize sizeInBitsOfSizeTag="8"/></xtce:Variable>
-               </xtce:StringDataEncoding></xtce:StringParameterType>"#,
-            "leading size tag",
         ),
         (
             r#"<xtce:StringParameterType name="nofix"><xtce:StringDataEncoding>

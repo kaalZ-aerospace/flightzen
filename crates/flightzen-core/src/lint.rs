@@ -94,7 +94,11 @@ pub const RULES: &[(&str, &str)] = &[
     ),
     (
         "FZ018",
-        "invalid variable member: `length` needs `u8[N]`/`string[N]` on an octet boundary, `\"packet\"` last, a unique earlier unsigned-integer source",
+        "invalid variable member: `length` needs `u8[N]`/`string[N]`/`bytes[N]` and `terminator` needs `string[N]`/`bytes[N]`, on an octet boundary, `\"packet\"` last, a unique earlier unsigned-integer source; `length` and `terminator` are exclusive",
+    ),
+    (
+        "FZ023",
+        "member or argument name uses a forbidden character (`.`, `[`, `]` are reserved for decoded keys)",
     ),
     (
         "FZ019",
@@ -401,19 +405,20 @@ struct ValueSpec<'a> {
 fn value_checks(cx: &mut Ctx<'_>, v: &ValueSpec<'_>) -> Option<(f64, f64)> {
     let endian = v.endianness.unwrap_or(cx.d.mission.endianness);
     // FZ017: what a non-scalar member may not carry.
-    if v.ty.is_text() {
+    if v.ty.is_text() || matches!(v.ty, DataType::Bytes(_)) {
+        let what = if v.ty.is_text() { "string" } else { "bytes" };
         if v.calibration.is_some() || !v.enumeration.is_empty() {
             cx.error(
                 "FZ017",
                 &v.path,
-                "a string field takes no calibration or enumeration".into(),
+                format!("a {what} field takes no calibration or enumeration"),
             );
         }
         if v.endianness.is_some() {
             cx.warn(
                 "FZ017",
                 &v.path,
-                "endianness has no effect on a string field".into(),
+                format!("endianness has no effect on a {what} field"),
             );
         }
         if !v.offset_bits.is_multiple_of(8) {
@@ -421,7 +426,7 @@ fn value_checks(cx: &mut Ctx<'_>, v: &ValueSpec<'_>) -> Option<(f64, f64)> {
                 "FZ017",
                 &v.path,
                 format!(
-                    "a string field must start on an octet boundary (offset {})",
+                    "a {what} field must start on an octet boundary (offset {})",
                     v.offset_bits
                 ),
             );
@@ -542,6 +547,7 @@ struct MemberSpec<'a> {
     offset_bits: u32,
     ty: DataType,
     length: Option<&'a LenSource>,
+    terminator: Option<u8>,
     if_: Option<&'a Cond>,
     expr: Option<&'a Expr>,
     unit: Option<&'a str>,
@@ -569,19 +575,49 @@ fn always_present(items: &[MemberSpec<'_>], i: usize) -> bool {
     }
 }
 
-/// FZ018: capped variable members (`u8[N]`/`string[N]` plus `length`) have
-/// to resolve their runtime count before they are read, and packet-rest
-/// members must be the physical tail.
+/// FZ018: capped variable members (`u8[N]`/`string[N]`/`bytes[N]` plus
+/// `length`, or `string[N]`/`bytes[N]` plus `terminator`) have to resolve
+/// their runtime span before they are read; packet-rest members must be
+/// the physical tail; a member carries at most one length rule.
 fn length_checks(cx: &mut Ctx<'_>, owner: &str, kind: &str, items: &[MemberSpec<'_>]) {
     let mut used_sources = BTreeMap::new();
     for (i, item) in items.iter().enumerate() {
-        let Some(length) = item.length else { continue };
         let path = format!("{owner}.{kind}[{}]", item.name);
+        if let Some(t) = item.terminator {
+            if !matches!(item.ty, DataType::Text(_) | DataType::Bytes(_)) {
+                cx.error(
+                    "FZ018",
+                    &path,
+                    format!(
+                        "terminator applies only to `string[N]` or `bytes[N]`, not `{}`",
+                        item.ty
+                    ),
+                );
+            } else {
+                if item.length.is_some() {
+                    cx.error(
+                        "FZ018",
+                        &path,
+                        "a member carries one length rule — `length` or `terminator`, not both"
+                            .into(),
+                    );
+                }
+                if !item.offset_bits.is_multiple_of(8) {
+                    cx.error(
+                        "FZ018",
+                        &path,
+                        "a variable-length member must start on an octet boundary".into(),
+                    );
+                }
+                let _ = t;
+            }
+        }
+        let Some(length) = item.length else { continue };
         if !item.ty.is_capped_octets() {
             cx.error(
                 "FZ018",
                 &path,
-                "length applies only to `u8[N]` or `string[N]`".into(),
+                "length applies only to `u8[N]`, `string[N]` or `bytes[N]`".into(),
             );
             continue;
         }
@@ -893,6 +929,18 @@ fn unit_checks(cx: &mut Ctx<'_>, owner: &str, kind: &str, items: &[MemberSpec<'_
     }
 }
 
+/// FZ023: `.`, `[` and `]` are reserved for decoded dotted/indexed keys —
+/// a member name containing one would collide with `position.x`/`a[2]`.
+fn name_charset(cx: &mut Ctx<'_>, path: &str, name: &str) {
+    if let Some(c) = name.chars().find(|c| matches!(c, '.' | '[' | ']')) {
+        cx.error(
+            "FZ023",
+            path,
+            format!("`{c}` is not allowed in member names — reserved for decoded keys"),
+        );
+    }
+}
+
 fn packets(cx: &mut Ctx<'_>) {
     let d = cx.d;
     let mut names = BTreeMap::new();
@@ -981,6 +1029,7 @@ fn packets(cx: &mut Ctx<'_>) {
         let mut max_end: u64 = 0;
         for f in &p.fields {
             let fpath = format!("{path}.field[{}]", f.name);
+            name_charset(cx, &fpath, &f.name);
             if fnames.insert(f.name.as_str(), ()).is_some() {
                 cx.error(
                     "FZ001",
@@ -1020,6 +1069,10 @@ fn packets(cx: &mut Ctx<'_>) {
             if f.ty.is_text() {
                 if f.limits.is_some() {
                     cx.error("FZ017", &fpath, "a string field takes no limits".into());
+                }
+            } else if matches!(f.ty, DataType::Bytes(_)) {
+                if f.limits.is_some() {
+                    cx.error("FZ017", &fpath, "a bytes field takes no limits".into());
                 }
             } else if needs_unit(&f.calibration, f.limits.is_some(), &f.enumeration)
                 && f.unit.is_none()
@@ -1090,6 +1143,7 @@ fn packets(cx: &mut Ctx<'_>) {
                 offset_bits: f.offset_bits,
                 ty: f.ty,
                 length: f.length.as_ref(),
+                terminator: f.terminator,
                 if_: f.if_.as_ref(),
                 expr: f.expr.as_ref(),
                 unit: f.unit.as_deref(),
@@ -1179,6 +1233,7 @@ fn commands(cx: &mut Ctx<'_>) {
         let mut anames = BTreeMap::new();
         for a in &c.args {
             let apath = format!("{path}.arg[{}]", a.name);
+            name_charset(cx, &apath, &a.name);
             if anames.insert(a.name.as_str(), ()).is_some() {
                 cx.error(
                     "FZ001",
@@ -1198,12 +1253,12 @@ fn commands(cx: &mut Ctx<'_>) {
                     enumeration: &a.enumeration,
                 },
             );
-            if a.ty.is_text() {
+            if a.ty.is_text() || matches!(a.ty, DataType::Bytes(_)) {
                 if a.range.is_some() || a.default.is_some() {
                     cx.error(
                         "FZ017",
                         &apath,
-                        "a string argument takes no range or default".into(),
+                        "a string or bytes argument takes no range or default".into(),
                     );
                 }
             } else if a.ty.count().is_some() && a.default.is_some() {
@@ -1237,6 +1292,7 @@ fn commands(cx: &mut Ctx<'_>) {
                 offset_bits: a.offset_bits,
                 ty: a.ty,
                 length: a.length.as_ref(),
+                terminator: a.terminator,
                 if_: a.if_.as_ref(),
                 expr: None,
                 unit: a.unit.as_deref(),
@@ -1812,5 +1868,108 @@ apid = 0x10
             .map(|x| (x.code, x.severity, x.path))
             .collect();
         assert_eq!(got, [("FZ022", Severity::Error, "signature".to_string())]);
+    }
+
+    #[test]
+    fn terminator_members() {
+        let pkt = |fields: &str| {
+            alloc::format!(
+                "{HEAD}
+[[packet]]
+name = \"P\"
+apid = 0x50
+{fields}"
+            )
+        };
+        // Terminated string and byte block on octet boundaries: clean.
+        let got = codes(&pkt(r#"  [[packet.field]]
+  name = "s"
+  offset_bits = 0
+  type = "string[16]"
+  terminator = 0
+  [[packet.field]]
+  name = "b"
+  offset_bits = 128
+  type = "bytes[32]"
+  terminator = 255
+"#));
+        assert_eq!(got, [], "{got:?}");
+        // `terminator` is one length rule: it excludes `length`.
+        let got = codes(&pkt(r#"  [[packet.field]]
+  name = "n"
+  offset_bits = 0
+  type = "u8"
+  [[packet.field]]
+  name = "s"
+  offset_bits = 8
+  type = "string[16]"
+  terminator = 0
+  length = "n"
+"#));
+        assert!(
+            got.iter()
+                .any(|(c, _, p)| *c == "FZ018" && p.ends_with("[s]")),
+            "{got:?}"
+        );
+        // …and applies only to `string[N]`/`bytes[N]`.
+        let got = codes(&pkt(r#"  [[packet.field]]
+  name = "s"
+  offset_bits = 0
+  type = "u8"
+  terminator = 0
+"#));
+        assert!(got.iter().any(|(c, _, _)| *c == "FZ018"), "{got:?}");
+        // …and starts on an octet boundary.
+        let got = codes(&pkt(r#"  [[packet.field]]
+  name = "s"
+  offset_bits = 4
+  type = "string[16]"
+  terminator = 0
+"#));
+        assert!(got.iter().any(|(c, _, _)| *c == "FZ018"), "{got:?}");
+    }
+
+    #[test]
+    fn name_charset() {
+        // `.`, `[` and `]` are reserved for decoded keys (FZ023).
+        for bad in ["a.b", "a[2]", "a]"] {
+            let src = alloc::format!(
+                "{HEAD}
+[[packet]]
+name = \"P\"
+apid = 0x51
+  [[packet.field]]
+  name = \"{bad}\"
+  offset_bits = 0
+  type = \"u8\"
+"
+            );
+            let err = from_str(&src).map(|_| ()).unwrap_err();
+            assert!(
+                err.message.contains("not allowed in member names"),
+                "{bad}: {err}"
+            );
+        }
+        // The lint path reports the same shape for programmatically built
+        // dictionaries (e.g. an importer that forgot to sanitize).
+        let src = alloc::format!(
+            "{HEAD}
+[[packet]]
+name = \"P\"
+apid = 0x51
+  [[packet.field]]
+  name = \"ok\"
+  offset_bits = 0
+  type = \"u8\"
+"
+        );
+        let mut d = from_str(&src).unwrap();
+        d.packets[0].fields[0].name = "a.b".to_string();
+        let got = lint(&d);
+        assert!(
+            got.iter()
+                .any(|x| x.code == "FZ023" && x.severity == Severity::Error),
+            "{got:?}"
+        );
     }
 }

@@ -71,7 +71,7 @@ fn imports_the_annotated_structs() {
         f("batt_temp").description.as_deref(),
         Some("raw thermistor count")
     );
-    assert_eq!(f("sa_7.current").unit.as_deref(), Some("mA"));
+    assert_eq!(f("sa_7_current").unit.as_deref(), Some("mA"));
     let diags = lint::lint(&d);
     assert_eq!(lint::error_count(&diags), 0, "{diags:?}");
     let text = dict::to_string(&d);
@@ -171,7 +171,7 @@ fn natural_alignment_and_little_endian_bit_fields() {
     assert_eq!(at("temp"), (64, DataType::Int(16)));
     // `cell_t cells[4]` folds into one `u16[4]` array.
     assert_eq!(at("cells"), (80, DataType::Array(Scalar::Uint(16), 4)));
-    assert_eq!(at("rate.z"), (208, DataType::F32));
+    assert_eq!(at("rate_z"), (208, DataType::F32));
     assert_eq!(at("mode"), (240, DataType::Int(32)));
     // `char label[8]` is a fixed string; `big` is a `u8[100]` array.
     assert_eq!(at("label"), (272, DataType::Text(8)));
