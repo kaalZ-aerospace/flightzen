@@ -4,6 +4,8 @@ All notable changes to FlightZen. The format follows [Keep a Changelog](https://
 
 ## Unreleased
 
+## [0.4.0] - 2026-12-17
+
 ### Added
 
 - **`npm` package** (`npm/`): the `flightzen` JS package — `init()` returns `lint`, `decode` (packets and frames), `explain`, `diff`, `fmt` and `gen` (c/python/xtce/xtce13) over dictionary text and hex, returning plain JSON objects like the Python package, plus an `npx flightzen` CLI shim. It is the same `no_std` core compiled to WASM — no native addon, no downloads, no dependencies; works in Node ≥ 18 and browsers. `wasm/` grew the exports it needs (`fz_decode`, `fz_diff`, `fz_fmt`, `fz_gen` and a second-dictionary input slot; `report::events_jsonl`/`diff_json` were already in core). `scripts/build-npm.sh` builds and packs; the `wasm-playground` CI job smoke-tests and uploads the tarball; `npm.yml` publishes on manual dispatch through npm trusted publishing (`--provenance`, environment-gated like `pypi.yml`).
