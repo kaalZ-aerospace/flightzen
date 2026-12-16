@@ -6,7 +6,7 @@
 use flightzen_core::cheader::{import, CHeaderOptions};
 use flightzen_core::decode::{Decoder, Event};
 use flightzen_core::eds::Source;
-use flightzen_core::{dict, hex, lint, DataType, Dictionary, Endianness, SecondaryHeader};
+use flightzen_core::{dict, hex, lint, DataType, Dictionary, Endianness, Scalar, SecondaryHeader};
 use std::collections::BTreeMap;
 
 const EPS_H: &str = include_str!("../../../fixtures/c/kz-sim-1-eps.h");
@@ -169,24 +169,22 @@ fn natural_alignment_and_little_endian_bit_fields() {
     assert_eq!(at("flags_a"), (61, DataType::Uint(3)));
     assert_eq!(at("flags_b"), (57, DataType::Uint(4)));
     assert_eq!(at("temp"), (64, DataType::Int(16)));
-    assert_eq!(at("cells_3"), (128, DataType::Uint(16)));
+    // `cell_t cells[4]` folds into one `u16[4]` array.
+    assert_eq!(at("cells"), (80, DataType::Array(Scalar::Uint(16), 4)));
     assert_eq!(at("rate.z"), (208, DataType::F32));
     assert_eq!(at("mode"), (240, DataType::Int(32)));
+    // `char label[8]` is a fixed string; `big` is a `u8[100]` array.
+    assert_eq!(at("label"), (272, DataType::Text(8)));
+    assert_eq!(at("big"), (464, DataType::Array(Scalar::Uint(8), 100)));
     assert_eq!(at("t"), (400, DataType::F64));
     assert_eq!(at("last"), (1264, DataType::Uint(8)));
     let mode = p.fields.iter().find(|f| f.name == "mode").unwrap();
     assert_eq!(mode.enumeration[1].label, "MODE_B");
-    for want in [
-        "char array `label`",
-        "union `raw`",
-        "array `big` (100 elements) skipped",
-    ] {
-        assert!(
-            r.notes.iter().any(|n| n.contains(want)),
-            "{want}: {:?}",
-            r.notes
-        );
-    }
+    assert!(
+        r.notes.iter().any(|n| n.contains("union `raw`")),
+        "{:?}",
+        r.notes
+    );
     let diags = lint::lint(&r.dictionary);
     assert_eq!(lint::error_count(&diags), 0, "{diags:?}");
 }

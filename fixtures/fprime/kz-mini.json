@@ -70,7 +70,7 @@
   "containers": [],
   "telemetryPacketSets": [
     { "name": "KzPackets", "members": [
-        { "name": "EpsHk", "id": 1, "group": 1, "members": [ "Kz.eps.Mode", "Kz.eps.Batt", "Kz.eps.Label", "Kz.eps.Temp", "Kz.eps.Count" ], "annotation": "EPS housekeeping" },
+        { "name": "EpsHk", "id": 1, "group": 1, "members": [ "Kz.eps.Mode", "Kz.eps.Batt", "Kz.eps.Temp", "Kz.eps.Count", "Kz.eps.Label" ], "annotation": "EPS housekeeping" },
         { "name": "AdcsHk", "id": 2, "group": 1, "members": [ "Kz.adcs.Rate", "Kz.adcs.Dump" ] }
       ], "omitted": [ "Kz.adcs.Spare" ] }
   ]

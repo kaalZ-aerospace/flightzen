@@ -48,12 +48,15 @@
 //!   is a 32-bit signed integer with the enum's labels.
 //! * A member comment that starts with `[unit]` sets the unit, e.g.
 //!   `uint16_t vbat; /**< [mV] battery voltage */`.
+//! * `char s[N]` is `string[N]`; `char s[M][N]` expands into `s_0`, `s_1`, ….
+//!   Scalar members with a count — `uint16_t v[3]`, `float f[4][2]` — are
+//!   `scalar[N]` fields (dimensions fold flat).
 //!
 //! ## Not read (reported as notes)
 //!
-//! `char` arrays (strings) and unions keep their space but are not decoded;
-//! arrays over 64 elements are not expanded; structs without a `@flightzen`
-//! line are used only as member types.
+//! Unions keep their space but are not decoded; arrays over 65 535 elements
+//! (or over 64 strings / struct elements) are skipped; structs without a
+//! `@flightzen` line are used only as member types.
 
 use crate::eds::{Source, MAX_EXPANDED_ARRAY};
 use crate::icd::Imported;
@@ -1603,14 +1606,62 @@ impl<'d> Layout<'d> {
             if dims.is_empty() {
                 return self.emit(out, name, bits, DataType::Uint(8), Vec::new(), m);
             }
-            self.note(format!(
-                "{}: char array `{name}` (a string) keeps its space but is not decoded",
-                self.owner
-            ));
+            // `char s[N]` is a fixed string; `char s[M][N]` is M strings —
+            // rows expand into `s_0`, `s_1`, … one `text[N]` field each.
+            let (&row, rows_dims) = dims.split_last().expect("dims");
+            let rows: u64 = rows_dims.iter().product();
+            if rows > MAX_EXPANDED_ARRAY {
+                self.note(format!(
+                    "{}: char array `{name}` ({rows} strings) keeps its space but is not decoded",
+                    self.owner
+                ));
+                return Ok(());
+            }
+            if row == 0 || row > u16::MAX as u64 {
+                self.note(format!(
+                    "{}: char array `{name}` ({row} octets) keeps its space but is not decoded",
+                    self.owner
+                ));
+                return Ok(());
+            }
+            if rows_dims.is_empty() {
+                return self.emit(out, name, bits, DataType::Text(row as u16), Vec::new(), m);
+            }
+            for i in 0..rows {
+                self.emit(
+                    out,
+                    &format!("{name}_{i}"),
+                    bits + i * row * 8,
+                    DataType::Text(row as u16),
+                    Vec::new(),
+                    m,
+                )?;
+            }
             return Ok(());
         }
         if let Some((&n, rest)) = dims.split_first() {
             let total: u64 = dims.iter().product();
+            // A scalar element is one `scalar[total]` field (multi-dimension
+            // members are contiguous, so they fold into a flat array).
+            if let R::Scalar(dt, en) = r {
+                if let Some(s) = dt.scalar() {
+                    if total <= u16::MAX as u64 && total > 0 {
+                        return self.emit(
+                            out,
+                            name,
+                            bits,
+                            DataType::Array(s, total as u16),
+                            en.clone(),
+                            m,
+                        );
+                    }
+                    self.note(format!(
+                        "{}: array `{name}` ({total} elements) skipped; a field holds at most 65 535 elements",
+                        self.owner
+                    ));
+                    return Ok(());
+                }
+            }
             if total > MAX_EXPANDED_ARRAY {
                 self.note(format!(
                     "{}: array `{name}` ({total} elements) skipped; arrays over {MAX_EXPANDED_ARRAY} elements are not expanded",

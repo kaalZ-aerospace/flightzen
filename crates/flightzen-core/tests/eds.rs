@@ -4,7 +4,7 @@
 
 use flightzen_core::decode::{Decoder, Event};
 use flightzen_core::eds::{import, EdsOptions, Source};
-use flightzen_core::{bits::Raw, lint, DataType, Dictionary, Endianness};
+use flightzen_core::{bits::Raw, lint, DataType, Dictionary, Endianness, Scalar};
 
 macro_rules! fixture {
     ($p:literal) => {
@@ -156,10 +156,11 @@ fn edge_cases_padding_arrays_aliases_little_endian() {
     assert_eq!(f("Status_Mode").offset_bits, 48);
     assert_eq!(f("Status_Mode").enumeration.len(), 2);
     assert_eq!(f("Status_Heater").offset_bits, 51);
-    // 4 bits of padding, then the 4-cell little-endian array (alias of i16le).
-    assert_eq!(f("Cells_0").offset_bits, 56);
-    assert_eq!(f("Cells_3").offset_bits, 104);
-    assert_eq!(f("Cells_3").endianness, Some(Endianness::Little));
+    // 4 bits of padding, then the 4-cell little-endian array (alias of i16le)
+    // as one `i16[4]` field.
+    assert_eq!(f("Cells").offset_bits, 56);
+    assert_eq!(f("Cells").ty, DataType::Array(Scalar::Int(16), 4));
+    assert_eq!(f("Cells").endianness, Some(Endianness::Little));
     assert_eq!((f("Temp").offset_bits, f("Temp").ty), (120, DataType::F64));
     assert_eq!(f("Temp").description.as_deref(), Some("Board temperature"));
     assert_eq!(f("Count").offset_bits, 184);

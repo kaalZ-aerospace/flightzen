@@ -15,7 +15,10 @@
 //! | integer / float types, aliases | field type |
 //! | `enum` | representation type + enum states |
 //! | `bool` | `u8` with `FW_SERIALIZE_TRUE_VALUE` / `FALSE_VALUE` states |
-//! | `struct`, `array` (up to 64 elements) | flattened fields `name.member`, `name_0` … |
+//! | `struct` | flattened fields `name.member` |
+//! | `array` of a scalar / enum / bool element | one `scalar[N]` field |
+//! | `array` of a non-scalar element | flattened fields `name_0` … up to 64 elements |
+//! | `string` | a `name_len` count (`FwSizeStoreType`) plus `string[N]` `length="name_len"` — the wire value ends with the count, so members after it are skipped |
 //! | channel `limits` yellow / red | `warn` / `alarm` (both sides needed) |
 //! | `annotation` | description |
 //!
@@ -31,10 +34,9 @@
 //! ## Not read (reported as notes)
 //!
 //! Channels outside packet sets (TlmChan packets interleave channels, so they
-//! have no fixed layout), parameters, data products, string values (a
-//! telemetry string keeps its slot, so later channels stay in place; in
-//! commands and events strings have no fixed size, so later arguments are
-//! dropped), orange limits and one-sided limits.
+//! have no fixed layout), parameters, data products, members after a string
+//! (its wire size is the character count, so later offsets are not fixed),
+//! orange limits and one-sided limits.
 
 use crate::eds::MAX_EXPANDED_ARRAY;
 use crate::icd::Imported;
@@ -43,6 +45,7 @@ use crate::model::*;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -96,11 +99,12 @@ impl Ctx<'_> {
     }
 }
 
-/// One laid-out scalar.
+/// One laid-out member.
 struct Slot {
     name: String,
     offset_bits: u32,
     ty: DataType,
+    length: Option<LenSource>,
     enumeration: Vec<EnumEntry>,
     description: Option<String>,
 }
@@ -116,8 +120,6 @@ enum Placed {
 struct Layout<'c, 'a> {
     cx: &'c mut Ctx<'a>,
     owner: String,
-    /// Strings keep a maximum-size slot (telemetry) or have no fixed size.
-    fixed_strings: bool,
     cursor: u32,
     slots: Vec<Slot>,
 }
@@ -144,6 +146,7 @@ impl Layout<'_, '_> {
             name,
             offset_bits: self.cursor,
             ty,
+            length: None,
             enumeration: en,
             description: d,
         });
@@ -186,23 +189,34 @@ impl Layout<'_, '_> {
                 Ok(Placed::Fixed)
             }
             "string" => {
-                if !self.fixed_strings {
+                let max = desc.get("size").and_then(Value::as_u64).unwrap_or(0);
+                let sb = self.cx.size_store_bits;
+                // An FPP string serializes as a `FwSizeStoreType` character
+                // count followed by that many octets — a `uN` member plus a
+                // `string[max]` member counting from it. The wire value ends
+                // with the count, so nothing after it has a fixed offset.
+                if max == 0
+                    || max > u16::MAX as u64
+                    || !(1..=64).contains(&sb)
+                    || !sb.is_multiple_of(8)
+                    || !self.cursor.is_multiple_of(8)
+                {
                     self.cx.note(format!(
-                        "{}: string `{name}` has no fixed size; it and everything after it are skipped",
+                        "{}: string `{name}` ({max} characters) cannot be placed; it and everything after it are skipped",
                         self.owner
                     ));
                     return Ok(Placed::Variable);
                 }
-                let max = desc.get("size").and_then(Value::as_u64).unwrap_or(0);
-                let bits = (self.cx.size_store_bits as u64).saturating_add(max.saturating_mul(8));
-                self.cursor = self
-                    .cursor
-                    .saturating_add(u32::try_from(bits).unwrap_or(u32::MAX));
-                self.cx.note(format!(
-                    "{}: string `{name}` skipped (its {max}-character slot is kept)",
-                    self.owner
-                ));
-                Ok(Placed::Fixed)
+                let len = format!("{name}_len");
+                self.push(len.clone(), DataType::Uint(sb as u8), Vec::new(), None);
+                self.push(
+                    name.to_string(),
+                    DataType::Text(max as u16),
+                    Vec::new(),
+                    description,
+                );
+                self.slots.last_mut().expect("string slot").length = Some(LenSource::Member(len));
+                Ok(Placed::Variable)
             }
             "qualifiedIdentifier" => {
                 let Some(def) = self.cx.types.get(tname).copied() else {
@@ -233,23 +247,7 @@ impl Layout<'_, '_> {
                 let Some(ty) = def.get("representationType").and_then(scalar) else {
                     return err(format!("enum `{tname}`: unsupported representation type"));
                 };
-                let mut en = Vec::new();
-                for c in def
-                    .get("enumeratedConstants")
-                    .and_then(Value::as_array)
-                    .unwrap_or(&[])
-                {
-                    let (Some(label), Some(raw)) = (
-                        c.get("name").and_then(Value::as_str),
-                        c.get("value").and_then(Value::as_i64),
-                    ) else {
-                        return err(format!("enum `{tname}`: constant without name or value"));
-                    };
-                    en.push(EnumEntry {
-                        raw,
-                        label: label.to_string(),
-                    });
-                }
+                let en = enum_entries(tname, def)?;
                 let d = description.or_else(|| annotation(def));
                 self.push(name.to_string(), ty, en, d);
                 Ok(Placed::Fixed)
@@ -291,6 +289,59 @@ impl Layout<'_, '_> {
         }
     }
 
+    /// The scalar element of an FPP array: `Ok(None)` for strings, structs
+    /// and nested arrays, which the model holds flattened instead.
+    fn scalar_elem(
+        &mut self,
+        desc: &Value,
+        depth: usize,
+    ) -> Result<Option<(Scalar, Vec<EnumEntry>)>, FprimeError> {
+        if depth > MAX_TYPE_DEPTH {
+            return err("array: types nest too deeply (alias loop?)");
+        }
+        match desc.get("kind").and_then(Value::as_str).unwrap_or("") {
+            "integer" | "float" => Ok(scalar(desc)
+                .and_then(|d| d.scalar())
+                .map(|s| (s, Vec::new()))),
+            "bool" => Ok(Some((
+                Scalar::Uint(8),
+                vec![
+                    EnumEntry {
+                        raw: self.cx.bool_false,
+                        label: "FALSE".into(),
+                    },
+                    EnumEntry {
+                        raw: self.cx.bool_true,
+                        label: "TRUE".into(),
+                    },
+                ],
+            ))),
+            "qualifiedIdentifier" => {
+                let tname = desc.get("name").and_then(Value::as_str).unwrap_or("");
+                let Some(def) = self.cx.types.get(tname).copied() else {
+                    return err(format!("array element: type `{tname}` is not defined"));
+                };
+                match def.get("kind").and_then(Value::as_str).unwrap_or("") {
+                    "alias" => match def.get("type") {
+                        Some(t) => self.scalar_elem(t, depth + 1),
+                        None => err(format!("alias `{tname}` has no type")),
+                    },
+                    "enum" => {
+                        let Some(d) = def.get("representationType").and_then(scalar) else {
+                            return err(format!("enum `{tname}`: unsupported representation type"));
+                        };
+                        let Some(s) = d.scalar() else {
+                            return err(format!("enum `{tname}`: unsupported representation type"));
+                        };
+                        Ok(Some((s, enum_entries(tname, def)?)))
+                    }
+                    _ => Ok(None),
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn array(
         &mut self,
         name: &str,
@@ -298,6 +349,22 @@ impl Layout<'_, '_> {
         elem: &Value,
         depth: usize,
     ) -> Result<Placed, FprimeError> {
+        // A scalar element is one `scalar[N]` field.
+        if let Some((s, en)) = self.scalar_elem(elem, depth + 1)? {
+            let each = DataType::Array(s, 1).bits() as u64;
+            if n <= u16::MAX as u64 {
+                self.push(name.to_string(), DataType::Array(s, n as u16), en, None);
+            } else {
+                self.cx.note(format!(
+                    "{}: array `{name}` ({n} elements) skipped; a field holds at most 65 535 elements",
+                    self.owner
+                ));
+                self.cursor = self
+                    .cursor
+                    .saturating_add(u32::try_from(each * n).unwrap_or(u32::MAX));
+            }
+            return Ok(Placed::Fixed);
+        }
         if n > MAX_EXPANDED_ARRAY {
             // Lay out one element to learn its size, then skip the rest.
             let start = self.cursor;
@@ -321,6 +388,27 @@ impl Layout<'_, '_> {
         }
         Ok(Placed::Fixed)
     }
+}
+
+fn enum_entries(tname: &str, def: &Value) -> Result<Vec<EnumEntry>, FprimeError> {
+    let mut en = Vec::new();
+    for c in def
+        .get("enumeratedConstants")
+        .and_then(Value::as_array)
+        .unwrap_or(&[])
+    {
+        let (Some(label), Some(raw)) = (
+            c.get("name").and_then(Value::as_str),
+            c.get("value").and_then(Value::as_i64),
+        ) else {
+            return err(format!("enum `{tname}`: constant without name or value"));
+        };
+        en.push(EnumEntry {
+            raw,
+            label: label.to_string(),
+        });
+    }
+    Ok(en)
 }
 
 fn annotation(v: &Value) -> Option<String> {
@@ -417,7 +505,7 @@ fn to_field(s: Slot) -> Field {
         offset_bits: s.offset_bits,
         ty: s.ty,
         endianness: None,
-        length: None,
+        length: s.length,
         if_: None,
         expr: None,
         calibration: None,
@@ -522,13 +610,13 @@ pub fn import(text: &str, opts: FprimeOptions) -> Result<Imported, FprimeError> 
             let mut l = Layout {
                 cx: &mut cx,
                 owner: owner.clone(),
-                fixed_strings: true,
                 cursor: 0,
                 slots: Vec::new(),
             };
             header(&mut l, "packet_id", id_bits, true);
             let mut lims: Vec<(String, Limits)> = Vec::new();
-            for m in pk.get("members").and_then(Value::as_array).unwrap_or(&[]) {
+            let members = pk.get("members").and_then(Value::as_array).unwrap_or(&[]);
+            for (i, m) in members.iter().enumerate() {
                 let Some(cname) = m.as_str() else { continue };
                 let Some(ch) = channels.get(cname).copied() else {
                     return err(format!("{owner}: channel `{cname}` is not defined"));
@@ -538,12 +626,20 @@ pub fn import(text: &str, opts: FprimeOptions) -> Result<Imported, FprimeError> 
                     return err(format!("channel `{cname}` has no type"));
                 };
                 let before = l.slots.len();
-                l.place(cname, t, annotation(ch), 0)?;
+                let placed = l.place(cname, t, annotation(ch), 0)?;
                 // Limits apply to a scalar channel only.
                 if l.slots.len() == before + 1 && l.slots[before].name == cname {
                     if let Some(lim) = limits(l.cx, &owner, ch) {
                         lims.push((cname.to_string(), lim));
                     }
+                }
+                if let Placed::Variable = placed {
+                    if i + 1 < members.len() {
+                        l.cx.note(format!(
+                            "{owner}: channel(s) after `{cname}` skipped (a string's wire size is its character count)"
+                        ));
+                    }
+                    break;
                 }
             }
             let mut fields: Vec<Field> = l.slots.into_iter().map(to_field).collect();
@@ -592,7 +688,6 @@ pub fn import(text: &str, opts: FprimeOptions) -> Result<Imported, FprimeError> 
             let mut l = Layout {
                 cx: &mut cx,
                 owner: format!("event `{name}`"),
-                fixed_strings: false,
                 cursor: 0,
                 slots: Vec::new(),
             };
@@ -643,7 +738,6 @@ pub fn import(text: &str, opts: FprimeOptions) -> Result<Imported, FprimeError> 
             let mut l = Layout {
                 cx: &mut cx,
                 owner: format!("command `{name}`"),
-                fixed_strings: false,
                 cursor: 0,
                 slots: Vec::new(),
             };
@@ -663,7 +757,7 @@ pub fn import(text: &str, opts: FprimeOptions) -> Result<Imported, FprimeError> 
                         offset_bits: s.offset_bits,
                         ty: s.ty,
                         endianness: None,
-                        length: None,
+                        length: s.length,
                         if_: None,
                         calibration: None,
                         unit: None,
@@ -754,15 +848,21 @@ pub fn import(text: &str, opts: FprimeOptions) -> Result<Imported, FprimeError> 
 
 /// Lays out `formalParams` in order, stopping at the first variable-size one.
 fn params(l: &mut Layout<'_, '_>, def: &Value) -> Result<(), FprimeError> {
-    for p in def
+    let list = def
         .get("formalParams")
         .and_then(Value::as_array)
-        .unwrap_or(&[])
-    {
+        .unwrap_or(&[]);
+    for (i, p) in list.iter().enumerate() {
         let (Some(n), Some(t)) = (p.get("name").and_then(Value::as_str), p.get("type")) else {
             return err(format!("{}: parameter without name or type", l.owner));
         };
         if let Placed::Variable = l.place(n, t, annotation(p), 0)? {
+            if i + 1 < list.len() {
+                l.cx.note(format!(
+                    "{}: member(s) after `{n}` skipped (a string's wire size is its character count)",
+                    l.owner
+                ));
+            }
             break;
         }
     }
