@@ -37,7 +37,7 @@
 //! cannot key on yet), constraints, list and length entries, error-control
 //! entries, and calibrations.
 
-use crate::icd::Imported;
+use crate::icd::{FlattenMark, Imported};
 use crate::model::*;
 use crate::xml::{self, Element};
 use alloc::collections::btree_map::Entry;
@@ -111,6 +111,8 @@ struct Ctx<'a> {
     record_busy: BTreeSet<String>,
     /// Dictionary type names already taken (cross-package collisions).
     record_names: BTreeSet<String>,
+    /// `# flattened:` markers collected while `--flatten` inlines records.
+    markers: Vec<FlattenMark>,
 }
 
 #[derive(Debug, Clone)]
@@ -305,6 +307,26 @@ fn join(prefix: &str, name: &str) -> String {
     }
 }
 
+/// `join` for `# flattened:` marker paths: `.`-joined member names with
+/// `[i]` for array elements (`.`/`[` never appear in member names — FZ023).
+fn join_path(prefix: &str, name: &str) -> String {
+    match (prefix.is_empty(), name) {
+        (_, "Payload") => prefix.to_string(),
+        (true, _) => name.to_string(),
+        (false, _) => format!("{prefix}.{name}"),
+    }
+}
+
+/// The innermost inlined container a flattened leaf belongs to: the
+/// record type it would have been and the container's `.`-joined path.
+/// `span_bits` on the emitted marker is patched once the container's
+/// entries have been laid out (0 = not yet patched).
+#[derive(Clone)]
+struct Flat {
+    ty: String,
+    path: String,
+}
+
 impl Layout<'_, '_> {
     fn advance(&mut self, bits: u64, file: usize, line: usize) -> R<()> {
         self.cursor = self.cursor.saturating_add(bits);
@@ -325,7 +347,21 @@ impl Layout<'_, '_> {
         endian: Option<Endianness>,
         enumeration: Vec<EnumEntry>,
         desc: Option<String>,
+        flat: Option<&Flat>,
     ) {
+        if self.cx.flatten {
+            if let Some(f) = flat {
+                if !f.path.is_empty() {
+                    self.cx.markers.push(FlattenMark {
+                        owner: format!("packet:{}", self.packet),
+                        member: sanitize_name(&name),
+                        ty: f.ty.clone(),
+                        path: f.path.clone(),
+                        span_bits: 0,
+                    });
+                }
+            }
+        }
         self.fields.push(Field {
             name: sanitize_name(&name),
             // Relative to the packet start here; rebased by the caller.
@@ -409,7 +445,17 @@ impl Layout<'_, '_> {
             // The base type inlines first, under a fresh name prefix —
             // its entries become this type's leading fields.
             if let Some(base) = t.attr("baseType") {
-                sub.place(base, tpkg, "", None, (file, t.line), depth + 1, None)?;
+                sub.place(
+                    base,
+                    tpkg,
+                    "",
+                    None,
+                    (file, t.line),
+                    depth + 1,
+                    None,
+                    "",
+                    None,
+                )?;
             }
             let Some(list) = t.child("EntryList") else {
                 return Ok((Vec::new(), 0));
@@ -427,6 +473,8 @@ impl Layout<'_, '_> {
                             (file, e.line),
                             depth + 1,
                             Some(en),
+                            "",
+                            None,
                         )?;
                     }
                     "PaddingEntry" => {
@@ -640,6 +688,8 @@ impl Layout<'_, '_> {
         from: (usize, usize),
         depth: usize,
         mname: Option<&str>,
+        path: &str,
+        flat: Option<&Flat>,
     ) -> R<()> {
         let (file0, line0) = from;
         if depth > 32 {
@@ -664,7 +714,7 @@ impl Layout<'_, '_> {
                 let Some((ty, endian, en)) = self.describe_scalar(t, file)? else {
                     unreachable!()
                 };
-                self.push(name.to_string(), ty, endian, en, desc);
+                self.push(name.to_string(), ty, endian, en, desc, flat);
                 self.advance(ty.bits() as u64, file, line)
             }
             "StringDataType" => {
@@ -678,6 +728,7 @@ impl Layout<'_, '_> {
                         None,
                         Vec::new(),
                         desc,
+                        flat,
                     );
                 } else {
                     let p = self.packet.clone();
@@ -694,7 +745,17 @@ impl Layout<'_, '_> {
             }
             "AliasDataType" => {
                 let target = t.attr("type").unwrap_or("");
-                self.place(target, &tpkg, name, desc, (file, line), depth + 1, mname)
+                self.place(
+                    target,
+                    &tpkg,
+                    name,
+                    desc,
+                    (file, line),
+                    depth + 1,
+                    mname,
+                    path,
+                    flat,
+                )
             }
             "ArrayDataType" => {
                 let elem = t.attr("dataTypeRef").unwrap_or("");
@@ -746,6 +807,7 @@ impl Layout<'_, '_> {
                             endian,
                             en,
                             desc,
+                            flat,
                         );
                         return self.advance(ty.bits() as u64 * count, file, line);
                     }
@@ -756,16 +818,39 @@ impl Layout<'_, '_> {
                 if count <= MAX_EXPANDED_ARRAY {
                     for i in 0..count {
                         let n = format!("{name}_{i}");
-                        self.place(elem, &tpkg, &n, None, (file, line), depth + 1, None)?;
+                        let ep = format!("{path}[{i}]");
+                        self.place(
+                            elem,
+                            &tpkg,
+                            &n,
+                            None,
+                            (file, line),
+                            depth + 1,
+                            mname.or(Some("")),
+                            &ep,
+                            flat,
+                        )?;
                     }
                     Ok(())
                 } else {
                     // Measure one element, then skip the whole array.
                     let mark = (self.cursor, self.fields.len());
-                    self.place(elem, &tpkg, name, None, (file, line), depth + 1, mname)?;
+                    let mmark = self.cx.markers.len();
+                    self.place(
+                        elem,
+                        &tpkg,
+                        name,
+                        None,
+                        (file, line),
+                        depth + 1,
+                        mname,
+                        path,
+                        flat,
+                    )?;
                     let each = self.cursor - mark.0;
                     self.cursor = mark.0;
                     self.fields.truncate(mark.1);
+                    self.cx.markers.truncate(mmark);
                     let p = self.packet.clone();
                     self.cx.note(format!("packet `{p}`: array `{name}` ({count} elements) skipped; arrays over {MAX_EXPANDED_ARRAY} elements are not expanded"));
                     self.advance(each.saturating_mul(count), file, line)
@@ -779,9 +864,34 @@ impl Layout<'_, '_> {
                     self.push_record(own, tn, 1, desc);
                     return self.advance(span, file, line);
                 }
+                // `--flatten`: leaves record which inlined container they
+                // came from so `fmt --migrate` can fold them back. A
+                // member-position container becomes the innermost marker
+                // context for its entries; `baseType` and the root keep
+                // the caller's context (base fields belong to this type).
+                let eff_flat = if self.cx.flatten && mname.is_some() {
+                    Some(Flat {
+                        ty: sanitize_name(&tname),
+                        path: path.to_string(),
+                    })
+                } else {
+                    flat.cloned()
+                };
+                let m0 = self.cx.markers.len();
+                let start = self.cursor;
                 if let Some(base) = t.attr("baseType") {
                     if self.cx.resolve(base, &tpkg).is_some() {
-                        self.place(base, &tpkg, name, None, (file, line), depth + 1, None)?;
+                        self.place(
+                            base,
+                            &tpkg,
+                            name,
+                            None,
+                            (file, line),
+                            depth + 1,
+                            None,
+                            path,
+                            eff_flat.as_ref(),
+                        )?;
                     } else if depth > 0 {
                         return Err(Stop {
                             file,
@@ -800,6 +910,7 @@ impl Layout<'_, '_> {
                             let en = e.attr("name").unwrap_or("?");
                             let et = e.attr("type").unwrap_or("");
                             let n = join(name, en);
+                            let ep = join_path(path, en);
                             self.place(
                                 et,
                                 &tpkg,
@@ -808,6 +919,8 @@ impl Layout<'_, '_> {
                                 (file, e.line),
                                 depth + 1,
                                 Some(en),
+                                &ep,
+                                eff_flat.as_ref(),
                             )?;
                         }
                         "PaddingEntry" => {
@@ -825,6 +938,17 @@ impl Layout<'_, '_> {
                                 line: e.line,
                                 message: format!("`{tname}`: `{other}` entries are not supported"),
                             })
+                        }
+                    }
+                }
+                if self.cx.flatten {
+                    // Patch this container's span onto the markers its
+                    // direct leaves recorded (nested containers already
+                    // patched theirs — the 0 sentinel keeps them intact).
+                    let span = self.cursor - start;
+                    for m in &mut self.cx.markers[m0..] {
+                        if m.span_bits == 0 {
+                            m.span_bits = span;
                         }
                     }
                 }
@@ -890,6 +1014,7 @@ pub fn import(sources: &[Source<'_>], opts: EdsOptions) -> Result<Imported, EdsE
         record_list: Vec::new(),
         record_busy: BTreeSet::new(),
         record_names: BTreeSet::new(),
+        markers: Vec::new(),
     };
     // Packages: types and defines.
     for (fi, root) in roots.iter().enumerate() {
@@ -1018,6 +1143,7 @@ pub fn import(sources: &[Source<'_>], opts: EdsOptions) -> Result<Imported, EdsE
                         ));
                         continue;
                     }
+                    let m0 = cx.markers.len();
                     let mut lay = Layout {
                         cx: &mut cx,
                         fields: Vec::new(),
@@ -1030,6 +1156,7 @@ pub fn import(sources: &[Source<'_>], opts: EdsOptions) -> Result<Imported, EdsE
                         None,
                         Vec::new(),
                         Some("cFE telemetry header: seconds".into()),
+                        None,
                     );
                     lay.cursor += 32;
                     lay.push(
@@ -1038,11 +1165,13 @@ pub fn import(sources: &[Source<'_>], opts: EdsOptions) -> Result<Imported, EdsE
                         None,
                         Vec::new(),
                         Some("cFE telemetry header: subseconds".into()),
+                        None,
                     );
                     lay.cursor += sub_bits as u64;
-                    let r = lay.place(dtype, &pname, "", None, (fi, iface.line), 0, None);
+                    let r = lay.place(dtype, &pname, "", None, (fi, iface.line), 0, None, "", None);
                     let fields = core::mem::take(&mut lay.fields);
                     if let Err(s) = r {
+                        cx.markers.truncate(m0);
                         let e = to_err(&cx, s);
                         cx.note(format!("packet `{packet}` skipped: {e}"));
                         continue;
@@ -1112,6 +1241,7 @@ pub fn import(sources: &[Source<'_>], opts: EdsOptions) -> Result<Imported, EdsE
     Ok(Imported {
         dictionary,
         notes: cx.notes,
+        markers: cx.markers,
     })
 }
 

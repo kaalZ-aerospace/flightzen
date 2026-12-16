@@ -2394,5 +2394,6 @@ pub fn import(text: &str, opts: XtceOptions) -> Result<Imported, XtceError> {
             signature: None,
         },
         notes: cx.notes,
+        markers: Vec::new(),
     })
 }

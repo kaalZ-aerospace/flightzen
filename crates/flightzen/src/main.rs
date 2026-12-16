@@ -5,8 +5,8 @@
 use flightzen_core::decode::{Decoder, Event};
 use flightzen_core::lint;
 use flightzen_core::{
-    book, cheader, codegen, dict, diff, eds, explain, fprime, hex, icd, json, report, sig, sim, tm,
-    verify, xtce, Dictionary, Endianness, FrameConfig, TimeCode, Version,
+    book, cheader, codegen, dict, diff, eds, explain, fprime, hex, icd, json, migrate, report, sig,
+    sim, tm, verify, xtce, Dictionary, Endianness, FrameConfig, TimeCode, Version,
 };
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
@@ -705,6 +705,74 @@ fn cmd_sim(mut a: Args) -> CliResult {
 // ---------------------------------------------------------------------------
 // import
 
+/// Inserts `# flattened: <type> <path> <span>` comments before the
+/// `[[packet.field]]`/`[[command.arg]]` tables `import --flatten`
+/// marked, so `fmt --migrate` can fold the run back into `[[type]]`.
+fn inject_flatten_markers(toml: &str, marks: &[icd::FlattenMark]) -> String {
+    use std::collections::HashMap;
+    if marks.is_empty() {
+        return toml.to_string();
+    }
+    let map: HashMap<(&str, &str), &icd::FlattenMark> = marks
+        .iter()
+        .map(|m| ((m.owner.as_str(), m.member.as_str()), m))
+        .collect();
+    let mut out = String::with_capacity(toml.len() + marks.len() * 48);
+    let mut owner = String::new();
+    let mut owner_kind = String::new();
+    let mut member_of: Option<String> = None; // table kind awaiting `name`
+    let mut held: Option<String> = None; // deferred `[[*.field]]`/`[[*.arg]]` header
+    for line in toml.lines() {
+        let t = line.trim_start();
+        if t == "[[packet]]" || t == "[[command]]" {
+            member_of = None;
+            held = None;
+            if let Some(v) = t.strip_prefix("[[").and_then(|r| r.split(']').next()) {
+                member_of = Some(format!("owner:{v}"));
+                owner_kind = v.to_string();
+            }
+        } else if t == "[[packet.field]]" || t == "[[command.arg]]" {
+            member_of = Some("member".into());
+            held = Some(line.to_string());
+            continue;
+        } else if t.starts_with("[[") {
+            member_of = None;
+            held = None;
+        }
+        if let Some(kind) = &member_of {
+            if kind == "member" && t.starts_with("name") {
+                let name = t
+                    .split_once('"')
+                    .and_then(|(_, r)| r.split_once('"'))
+                    .map(|(v, _)| v)
+                    .unwrap_or("");
+                if let Some(h) = held.take() {
+                    if let Some(m) = map.get(&(owner.as_str(), name)) {
+                        out.push_str(&format!(
+                            "  # flattened: {} {} {}\n",
+                            m.ty, m.path, m.span_bits
+                        ));
+                    }
+                    out.push_str(&h);
+                    out.push('\n');
+                }
+                member_of = None;
+            } else if kind.starts_with("owner:") && t.starts_with("name") {
+                let n = t
+                    .split_once('"')
+                    .and_then(|(_, r)| r.split_once('"'))
+                    .map(|(v, _)| v)
+                    .unwrap_or("");
+                owner = format!("{owner_kind}:{n}");
+                member_of = None;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 fn cmd_import(mut a: Args) -> CliResult {
     let mission = a.value(&["--mission"])?;
     let version = match a.value(&["--version"])? {
@@ -902,7 +970,7 @@ fn cmd_import(mut a: Args) -> CliResult {
         .unwrap_or(path);
     let text = format!(
         "# Imported by flightzen from {file_name}.\n# Review before use: add [mission].time_code, secondary headers and lengths.\n\n{}",
-        dict::to_string(d)
+        inject_flatten_markers(&dict::to_string(d), &imported.markers)
     );
     match out {
         Some(o) => std::fs::write(&o, text).map_err(|e| input_err(format!("{o}: {e}")))?,
@@ -1186,6 +1254,7 @@ fn cmd_book(mut a: Args) -> CliResult {
 fn cmd_fmt(mut a: Args) -> CliResult {
     let check = a.flag(&["--check"]);
     let write = a.flag(&["--write", "-w"]);
+    let migrate = a.flag(&["--migrate"]);
     let paths = a.positionals(usize::MAX)?;
     if paths.is_empty() {
         return Err(usage_err("fmt needs a dictionary file"));
@@ -1196,7 +1265,30 @@ fn cmd_fmt(mut a: Args) -> CliResult {
     let mut differ = false;
     for path in &paths {
         let text = read_text(path)?;
-        let canonical = dict::reformat(&text).map_err(|e| input_err(format!("{path}: {e}")))?;
+        let canonical = if migrate {
+            match migrate::migrate_marked(&text) {
+                Ok(Some(m)) => {
+                    // Drop the consumed `# flattened:` comment lines, then
+                    // re-emit canonically with the remaining comments.
+                    let drop: std::collections::BTreeSet<usize> = migrate::mark_lines(&text)
+                        .into_iter()
+                        .filter(|(_, o, mem)| m.consumed.contains(&(o.clone(), mem.clone())))
+                        .map(|(l, _, _)| l)
+                        .collect();
+                    let filtered: String = text
+                        .lines()
+                        .enumerate()
+                        .filter(|(i, _)| !drop.contains(i))
+                        .map(|(_, l)| l)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    dict::reformat_model(&filtered, &m.dictionary)
+                }
+                _ => dict::reformat(&text).map_err(|e| input_err(format!("{path}: {e}")))?,
+            }
+        } else {
+            dict::reformat(&text).map_err(|e| input_err(format!("{path}: {e}")))?
+        };
         if check {
             if canonical != text {
                 eprintln!("{path}: not in canonical form (run `flightzen fmt --write {path}`)");

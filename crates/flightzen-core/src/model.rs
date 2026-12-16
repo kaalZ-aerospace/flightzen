@@ -143,13 +143,7 @@ impl Dictionary {
     /// the record span (× element count) for a `Record` member.
     /// `0` when the named type is missing — lint names that separately.
     pub fn member_bits(&self, ty: DataType, tref: Option<&TypeRef>) -> u64 {
-        match ty {
-            DataType::Record => {
-                let Some(t) = tref else { return 0 };
-                self.type_span(&t.name).unwrap_or(0) * t.count as u64
-            }
-            _ => ty.bits() as u64,
-        }
+        member_bits_in(&self.types, ty, tref)
     }
 
     /// Sequence-unit bit width `length` counts in: an array's element, an
@@ -1580,6 +1574,31 @@ impl Limits {
 pub struct EnumEntry {
     pub raw: i64,
     pub label: String,
+}
+
+/// [`Dictionary::member_bits`] over a bare type list — used where only
+/// `[[type]]`s are at hand (e.g. `fmt --migrate`).
+pub(crate) fn member_bits_in(types: &[NamedType], ty: DataType, tref: Option<&TypeRef>) -> u64 {
+    match ty {
+        DataType::Record => {
+            let Some(t) = tref else { return 0 };
+            type_span_in(types, &t.name).unwrap_or(0) * t.count as u64
+        }
+        _ => ty.bits() as u64,
+    }
+}
+
+/// [`Dictionary::type_span`] over a bare type list.
+pub(crate) fn type_span_in(types: &[NamedType], name: &str) -> Option<u64> {
+    types.iter().find(|t| t.name == name).map(|t| {
+        t.size_bits.unwrap_or_else(|| {
+            t.fields
+                .iter()
+                .map(|f| f.offset_bits as u64 + member_bits_in(types, f.ty, f.type_ref.as_ref()))
+                .max()
+                .unwrap_or(0)
+        })
+    })
 }
 
 #[cfg(test)]

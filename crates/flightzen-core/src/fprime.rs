@@ -39,7 +39,7 @@
 //! orange limits and one-sided limits.
 
 use crate::eds::MAX_EXPANDED_ARRAY;
-use crate::icd::Imported;
+use crate::icd::{FlattenMark, Imported};
 use crate::json::{self, Value};
 use crate::model::*;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -102,6 +102,8 @@ struct Ctx<'a> {
     record_names: BTreeSet<String>,
     /// `[[type]]` records emitted so far, in discovery order.
     record_list: Vec<NamedType>,
+    /// `# flattened:` markers collected while `--flatten` inlines records.
+    markers: Vec<FlattenMark>,
 }
 
 impl Ctx<'_> {
@@ -123,6 +125,25 @@ struct Slot {
     description: Option<String>,
 }
 
+/// The innermost inlined struct a flattened leaf belongs to: the record
+/// type it would have been and the struct's `.`-joined path (`[i]` for
+/// array elements). `span_bits` on the marker is patched once the
+/// struct's members have been laid out (0 = not yet patched).
+#[derive(Clone)]
+struct Flat {
+    ty: String,
+    path: String,
+}
+
+/// `a.b` + `c` → `a.b.c`; the root member is its own path.
+fn join_path(path: &str, name: &str) -> String {
+    if path.is_empty() {
+        name.to_string()
+    } else {
+        format!("{path}.{name}")
+    }
+}
+
 /// What `place` did with a value.
 enum Placed {
     /// Laid out; the cursor moved on.
@@ -134,6 +155,9 @@ enum Placed {
 struct Layout<'c, 'a> {
     cx: &'c mut Ctx<'a>,
     owner: String,
+    /// `"packet:Name"`/`"command:Name"` for `# flattened:` markers;
+    /// `None` for events and record-type layout (no markers).
+    mark_owner: Option<String>,
     cursor: u32,
     slots: Vec<Slot>,
 }
@@ -155,7 +179,31 @@ fn scalar(desc: &Value) -> Option<DataType> {
 }
 
 impl Layout<'_, '_> {
-    fn push(&mut self, name: String, ty: DataType, en: Vec<EnumEntry>, d: Option<String>) {
+    fn push(
+        &mut self,
+        name: String,
+        ty: DataType,
+        en: Vec<EnumEntry>,
+        d: Option<String>,
+        flat: Option<&Flat>,
+    ) {
+        if self.cx.flatten {
+            if let (Some(f), Some(o)) = (flat, &self.mark_owner) {
+                self.cx.note(format!(
+                    "DBG mark {o} {} ty={} path={}",
+                    sanitize_name(&name),
+                    f.ty,
+                    f.path
+                ));
+                self.cx.markers.push(FlattenMark {
+                    owner: o.clone(),
+                    member: sanitize_name(&name),
+                    ty: f.ty.clone(),
+                    path: f.path.clone(),
+                    span_bits: 0,
+                });
+            }
+        }
         self.slots.push(Slot {
             name: sanitize_name(&name),
             offset_bits: self.cursor,
@@ -229,6 +277,7 @@ impl Layout<'_, '_> {
             let mut sub = Layout {
                 cx: &mut *self.cx,
                 owner: tname.to_string(),
+                mark_owner: None,
                 cursor: 0,
                 slots: Vec::new(),
             };
@@ -237,8 +286,8 @@ impl Layout<'_, '_> {
                     return err(format!("struct `{tname}`: member `{m}` has no type"));
                 };
                 let placed = match v.get("size").and_then(Value::as_u64) {
-                    Some(n) => sub.array(m, n, t, depth + 1)?,
-                    None => sub.place(m, t, annotation(v), depth + 1)?,
+                    Some(n) => sub.array(m, n, t, depth + 1, "", None)?,
+                    None => sub.place(m, t, annotation(v), depth + 1, "", None)?,
                 };
                 if let Placed::Variable = placed {
                     return Ok(None);
@@ -268,12 +317,15 @@ impl Layout<'_, '_> {
     }
 
     /// Lays out one value of type `desc` (a type descriptor) named `name`.
+    #[allow(clippy::too_many_arguments)]
     fn place(
         &mut self,
         name: &str,
         desc: &Value,
         description: Option<String>,
         depth: usize,
+        path: &str,
+        flat: Option<&Flat>,
     ) -> Result<Placed, FprimeError> {
         if depth > MAX_TYPE_DEPTH {
             return err(format!("`{name}`: types nest too deeply (alias loop?)"));
@@ -285,7 +337,7 @@ impl Layout<'_, '_> {
                 let Some(ty) = scalar(desc) else {
                     return err(format!("`{name}`: unsupported type `{tname}`"));
                 };
-                self.push(name.to_string(), ty, Vec::new(), description);
+                self.push(name.to_string(), ty, Vec::new(), description, flat);
                 Ok(Placed::Fixed)
             }
             "bool" => {
@@ -299,7 +351,7 @@ impl Layout<'_, '_> {
                         label: "TRUE".into(),
                     },
                 ];
-                self.push(name.to_string(), DataType::Uint(8), en, description);
+                self.push(name.to_string(), DataType::Uint(8), en, description, flat);
                 Ok(Placed::Fixed)
             }
             "string" => {
@@ -322,12 +374,19 @@ impl Layout<'_, '_> {
                     return Ok(Placed::Variable);
                 }
                 let len = sanitize_name(&format!("{name}_len"));
-                self.push(len.clone(), DataType::Uint(sb as u8), Vec::new(), None);
+                self.push(
+                    len.clone(),
+                    DataType::Uint(sb as u8),
+                    Vec::new(),
+                    None,
+                    flat,
+                );
                 self.push(
                     name.to_string(),
                     DataType::Text(max as u16),
                     Vec::new(),
                     description,
+                    flat,
                 );
                 self.slots.last_mut().expect("string slot").length = Some(LenSource::Member(len));
                 Ok(Placed::Variable)
@@ -336,12 +395,13 @@ impl Layout<'_, '_> {
                 let Some(def) = self.cx.types.get(tname).copied() else {
                     return err(format!("`{name}`: type `{tname}` is not defined"));
                 };
-                self.place_def(name, tname, def, description, depth + 1)
+                self.place_def(name, tname, def, description, depth + 1, path, flat)
             }
             _ => err(format!("`{name}`: unknown type kind `{kind}`")),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn place_def(
         &mut self,
         name: &str,
@@ -349,13 +409,15 @@ impl Layout<'_, '_> {
         def: &Value,
         description: Option<String>,
         depth: usize,
+        path: &str,
+        flat: Option<&Flat>,
     ) -> Result<Placed, FprimeError> {
         match def.get("kind").and_then(Value::as_str).unwrap_or("") {
             "alias" => {
                 let Some(t) = def.get("type") else {
                     return err(format!("alias `{tname}` has no type"));
                 };
-                self.place(name, t, description, depth)
+                self.place(name, t, description, depth, path, flat)
             }
             "enum" => {
                 let Some(ty) = def.get("representationType").and_then(scalar) else {
@@ -363,7 +425,7 @@ impl Layout<'_, '_> {
                 };
                 let en = enum_entries(tname, def)?;
                 let d = description.or_else(|| annotation(def));
-                self.push(name.to_string(), ty, en, d);
+                self.push(name.to_string(), ty, en, d, flat);
                 Ok(Placed::Fixed)
             }
             "array" => {
@@ -373,7 +435,7 @@ impl Layout<'_, '_> {
                 ) else {
                     return err(format!("array `{tname}` needs size and elementType"));
                 };
-                self.array(name, n, elem, depth)
+                self.array(name, n, elem, depth, path, flat)
             }
             "struct" => {
                 // A struct is a `[[type]]` record — unless `--flatten`
@@ -394,17 +456,39 @@ impl Layout<'_, '_> {
                     members.push((i, m, v));
                 }
                 members.sort_by_key(|(i, _, _)| *i);
+                // `--flatten`: members record this struct as their
+                // innermost container for `fmt --migrate`.
+                let child_flat = Flat {
+                    ty: sanitize_name(tname),
+                    path: path.to_string(),
+                };
+                let m0 = self.cx.markers.len();
+                let start = self.cursor;
                 for (_, m, v) in members {
                     let Some(t) = v.get("type") else {
                         return err(format!("struct `{tname}`: member `{m}` has no type"));
                     };
                     let mname = format!("{name}.{m}");
+                    let mpath = join_path(path, m);
                     let placed = match v.get("size").and_then(Value::as_u64) {
-                        Some(n) => self.array(&mname, n, t, depth)?,
-                        None => self.place(&mname, t, annotation(v), depth)?,
+                        Some(n) => self.array(&mname, n, t, depth, &mpath, Some(&child_flat))?,
+                        None => {
+                            self.place(&mname, t, annotation(v), depth, &mpath, Some(&child_flat))?
+                        }
                     };
                     if let Placed::Variable = placed {
                         return Ok(Placed::Variable);
+                    }
+                }
+                if self.cx.flatten {
+                    // Patch this struct's span onto the markers its
+                    // direct members recorded (nested structs patched
+                    // theirs already — the 0 sentinel keeps them).
+                    let span = u64::from(self.cursor - start);
+                    for m in &mut self.cx.markers[m0..] {
+                        if m.span_bits == 0 {
+                            m.span_bits = span;
+                        }
                     }
                 }
                 Ok(Placed::Fixed)
@@ -493,12 +577,15 @@ impl Layout<'_, '_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn array(
         &mut self,
         name: &str,
         n: u64,
         elem: &Value,
         depth: usize,
+        path: &str,
+        flat: Option<&Flat>,
     ) -> Result<Placed, FprimeError> {
         // A member-position array of structs is a record array:
         // `type = "Name[N]"` on one field.
@@ -524,7 +611,13 @@ impl Layout<'_, '_> {
         if let Some((s, en)) = self.scalar_elem(elem, depth + 1)? {
             let each = DataType::Array(s, 1).bits() as u64;
             if n <= u16::MAX as u64 {
-                self.push(name.to_string(), DataType::Array(s, n as u16), en, None);
+                self.push(
+                    name.to_string(),
+                    DataType::Array(s, n as u16),
+                    en,
+                    None,
+                    flat,
+                );
             } else {
                 self.cx.note(format!(
                     "{}: array `{name}` ({n} elements) skipped; a field holds at most 65 535 elements",
@@ -540,11 +633,13 @@ impl Layout<'_, '_> {
             // Lay out one element to learn its size, then skip the rest.
             let start = self.cursor;
             let kept = self.slots.len();
-            if let Placed::Variable = self.place(name, elem, None, depth)? {
+            let mkeep = self.cx.markers.len();
+            if let Placed::Variable = self.place(name, elem, None, depth, path, flat)? {
                 return Ok(Placed::Variable);
             }
             let each = (self.cursor - start) as u64;
             self.slots.truncate(kept);
+            self.cx.markers.truncate(mkeep);
             self.cursor = start.saturating_add(u32::try_from(each * n).unwrap_or(u32::MAX));
             self.cx.note(format!(
                 "{}: array `{name}` ({n} elements) skipped; arrays over {MAX_EXPANDED_ARRAY} elements are not expanded",
@@ -553,7 +648,10 @@ impl Layout<'_, '_> {
             return Ok(Placed::Fixed);
         }
         for i in 0..n {
-            if let Placed::Variable = self.place(&format!("{name}_{i}"), elem, None, depth)? {
+            let ep = format!("{path}[{i}]");
+            if let Placed::Variable =
+                self.place(&format!("{name}_{i}"), elem, None, depth, &ep, flat)?
+            {
                 return Ok(Placed::Variable);
             }
         }
@@ -710,6 +808,7 @@ pub fn import(text: &str, opts: FprimeOptions) -> Result<Imported, FprimeError> 
         record_busy: BTreeSet::new(),
         record_names: BTreeSet::new(),
         record_list: Vec::new(),
+        markers: Vec::new(),
     };
     for t in root
         .get("typeDefinitions")
@@ -731,13 +830,21 @@ pub fn import(text: &str, opts: FprimeOptions) -> Result<Imported, FprimeError> 
             DataType::Uint(desc_bits),
             Vec::new(),
             None,
+            None,
         );
-        l.push(id_name.into(), DataType::Uint(id_bits), Vec::new(), None);
+        l.push(
+            id_name.into(),
+            DataType::Uint(id_bits),
+            Vec::new(),
+            None,
+            None,
+        );
         if with_time {
             l.push(
                 "time_base".into(),
                 DataType::Uint(time_base),
                 Vec::new(),
+                None,
                 None,
             );
             l.push(
@@ -745,9 +852,22 @@ pub fn import(text: &str, opts: FprimeOptions) -> Result<Imported, FprimeError> 
                 DataType::Uint(time_ctx),
                 Vec::new(),
                 None,
+                None,
             );
-            l.push("time_seconds".into(), DataType::Uint(32), Vec::new(), None);
-            l.push("time_useconds".into(), DataType::Uint(32), Vec::new(), None);
+            l.push(
+                "time_seconds".into(),
+                DataType::Uint(32),
+                Vec::new(),
+                None,
+                None,
+            );
+            l.push(
+                "time_useconds".into(),
+                DataType::Uint(32),
+                Vec::new(),
+                None,
+                None,
+            );
         }
     };
 
@@ -788,6 +908,7 @@ pub fn import(text: &str, opts: FprimeOptions) -> Result<Imported, FprimeError> 
             let mut l = Layout {
                 cx: &mut cx,
                 owner: owner.clone(),
+                mark_owner: Some(format!("packet:{name}")),
                 cursor: 0,
                 slots: Vec::new(),
             };
@@ -804,7 +925,8 @@ pub fn import(text: &str, opts: FprimeOptions) -> Result<Imported, FprimeError> 
                     return err(format!("channel `{cname}` has no type"));
                 };
                 let before = l.slots.len();
-                let placed = l.place(cname, t, annotation(ch), 0)?;
+                let cpath = sanitize_name(cname);
+                let placed = l.place(cname, t, annotation(ch), 0, &cpath, None)?;
                 // Limits apply to a scalar channel only. Slot names are
                 // already sanitized; the channel name may carry dots.
                 let sname = sanitize_name(cname);
@@ -868,6 +990,7 @@ pub fn import(text: &str, opts: FprimeOptions) -> Result<Imported, FprimeError> 
             let mut l = Layout {
                 cx: &mut cx,
                 owner: format!("event `{name}`"),
+                mark_owner: None,
                 cursor: 0,
                 slots: Vec::new(),
             };
@@ -918,6 +1041,7 @@ pub fn import(text: &str, opts: FprimeOptions) -> Result<Imported, FprimeError> 
             let mut l = Layout {
                 cx: &mut cx,
                 owner: format!("command `{name}`"),
+                mark_owner: Some(format!("command:{name}")),
                 cursor: 0,
                 slots: Vec::new(),
             };
@@ -1028,6 +1152,7 @@ pub fn import(text: &str, opts: FprimeOptions) -> Result<Imported, FprimeError> 
     Ok(Imported {
         dictionary,
         notes: cx.notes,
+        markers: cx.markers,
     })
 }
 
@@ -1041,7 +1166,8 @@ fn params(l: &mut Layout<'_, '_>, def: &Value) -> Result<(), FprimeError> {
         let (Some(n), Some(t)) = (p.get("name").and_then(Value::as_str), p.get("type")) else {
             return err(format!("{}: parameter without name or type", l.owner));
         };
-        if let Placed::Variable = l.place(n, t, annotation(p), 0)? {
+        let ppath = sanitize_name(n);
+        if let Placed::Variable = l.place(n, t, annotation(p), 0, &ppath, None)? {
             if i + 1 < list.len() {
                 l.cx.note(format!(
                     "{}: member(s) after `{n}` skipped (a string's wire size is its character count)",

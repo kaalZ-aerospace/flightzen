@@ -59,7 +59,7 @@
 //! `@flightzen` line are used only as member types.
 
 use crate::eds::{Source, MAX_EXPANDED_ARRAY};
-use crate::icd::Imported;
+use crate::icd::{FlattenMark, Imported};
 use crate::model::*;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
@@ -1341,6 +1341,25 @@ struct RecordTypes {
     list: Vec<NamedType>,
 }
 
+/// The innermost inlined struct a flattened leaf belongs to: the record
+/// type it would have been and the struct's `.`-joined path (`[i]` for
+/// array elements). `span_bits` on the marker is patched once the
+/// struct's members have been laid out (0 = not yet patched).
+#[derive(Clone)]
+struct Flat {
+    ty: String,
+    path: String,
+}
+
+/// `a.b` + `c` → `a.b.c`; the root struct is the empty path.
+fn join_path(path: &str, name: &str) -> String {
+    if path.is_empty() {
+        name.to_string()
+    } else {
+        format!("{path}.{name}")
+    }
+}
+
 struct Layout<'d, 'r> {
     d: &'d Defs,
     records: &'r mut RecordTypes,
@@ -1349,6 +1368,10 @@ struct Layout<'d, 'r> {
     notes: Vec<String>,
     label: &'d str,
     owner: String,
+    /// `"packet:Name"`/`"command:Name"` for `# flattened:` markers.
+    mark_owner: String,
+    /// `# flattened:` markers collected while `--flatten` inlines structs.
+    markers: Vec<FlattenMark>,
 }
 
 /// A resolved member type.
@@ -1459,7 +1482,7 @@ impl<'d, 'r> Layout<'d, 'r> {
                 Ok((n, n))
             }
             R::Char => Ok((1, 1)),
-            R::Rec(rec) => self.rec(rec, 0, "", None, depth + 1, line),
+            R::Rec(rec) => self.rec(rec, 0, "", None, depth + 1, line, ""),
         }
     }
 
@@ -1485,7 +1508,7 @@ impl<'d, 'r> Layout<'d, 'r> {
         }
         let res = (|| -> PResult<(Vec<Slot>, u64)> {
             let mut slots = Vec::new();
-            let (size, _) = self.rec(rec, 0, "", Some(&mut slots), depth + 1, line)?;
+            let (size, _) = self.rec(rec, 0, "", Some(&mut slots), depth + 1, line, "")?;
             Ok((slots, size * 8))
         })();
         self.records.busy.remove(&key);
@@ -1561,6 +1584,7 @@ impl<'d, 'r> Layout<'d, 'r> {
 
     /// Lays out a struct or union. With `out`, also emits its scalars at
     /// `base` bits under `prefix`. Returns (size, alignment) in octets.
+    #[allow(clippy::too_many_arguments)]
     fn rec(
         &mut self,
         rec: &'d Rec,
@@ -1569,6 +1593,7 @@ impl<'d, 'r> Layout<'d, 'r> {
         mut out: Option<&mut Vec<Slot>>,
         depth: usize,
         line: usize,
+        path: &str,
     ) -> PResult<(u64, u64)> {
         if depth > MAX_DEPTH {
             return self.err(line, "structs nest too deeply (a loop?)");
@@ -1606,6 +1631,18 @@ impl<'d, 'r> Layout<'d, 'r> {
             let size = union_size.div_ceil(max_align) * max_align;
             return Ok((size, max_align));
         }
+        // `--flatten`: members record this struct as their innermost
+        // container for `fmt --migrate`. The root struct (empty path) is
+        // the packet itself — its members are fields, not record leaves.
+        let child_flat = if self.flatten && out.is_some() && !path.is_empty() {
+            Some(Flat {
+                ty: sanitize_name(rec.alias.as_deref().unwrap_or(&rec.key)),
+                path: path.to_string(),
+            })
+        } else {
+            None
+        };
+        let m0 = self.markers.len();
         for m in &rec.members {
             let (r, mut dims) = self.resolve(&m.ty, m.line)?;
             dims.splice(0..0, m.dims.iter().copied());
@@ -1616,6 +1653,12 @@ impl<'d, 'r> Layout<'d, 'r> {
                 // `_`-joined like the other importers: `.` is reserved for
                 // decoded keys (FZ023).
                 (false, false) => format!("{prefix}_{}", m.name),
+            };
+            let mpath = join_path(path, &m.name);
+            let mflat = if m.name.is_empty() {
+                None
+            } else {
+                child_flat.as_ref()
             };
             if let Some(w) = m.bits {
                 let R::Scalar(dt, en) = &r else {
@@ -1667,7 +1710,7 @@ impl<'d, 'r> Layout<'d, 'r> {
                         DataType::Int(_) if w >= 2 => DataType::Int(w as u8),
                         _ => DataType::Uint(w as u8),
                     };
-                    self.emit(o, &full_name, base + at, ty, en.clone(), m)?;
+                    self.emit(o, &full_name, base + at, ty, en.clone(), m, mflat)?;
                 }
                 pos_bits += w;
                 continue;
@@ -1678,7 +1721,18 @@ impl<'d, 'r> Layout<'d, 'r> {
             off = off.div_ceil(a) * a;
             let count: u64 = dims.iter().product();
             if let Some(o) = out.as_deref_mut() {
-                self.emit_value(o, &r, &dims, &full_name, base + off * 8, s, depth, m)?;
+                self.emit_value(
+                    o,
+                    &r,
+                    &dims,
+                    &full_name,
+                    base + off * 8,
+                    s,
+                    depth,
+                    m,
+                    &mpath,
+                    mflat,
+                )?;
             }
             pos_bits = (off + s.checked_mul(count).unwrap_or(u64::MAX / 16)) * 8;
             if pos_bits > u32::MAX as u64 {
@@ -1686,9 +1740,18 @@ impl<'d, 'r> Layout<'d, 'r> {
             }
         }
         let size = pos_bits.div_ceil(8).div_ceil(max_align) * max_align;
+        // Patch this struct's span onto the markers its direct members
+        // recorded (nested structs patched theirs already — the 0
+        // sentinel keeps them intact).
+        for m in &mut self.markers[m0..] {
+            if m.span_bits == 0 {
+                m.span_bits = size * 8;
+            }
+        }
         Ok((size, max_align))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit(
         &mut self,
         out: &mut Vec<Slot>,
@@ -1697,7 +1760,21 @@ impl<'d, 'r> Layout<'d, 'r> {
         ty: DataType,
         enumeration: Vec<EnumEntry>,
         m: &Member,
+        flat: Option<&Flat>,
     ) -> PResult<()> {
+        if self.flatten {
+            if let Some(f) = flat {
+                if !f.path.is_empty() {
+                    self.markers.push(FlattenMark {
+                        owner: self.mark_owner.clone(),
+                        member: name.to_string(),
+                        ty: f.ty.clone(),
+                        path: f.path.clone(),
+                        span_bits: 0,
+                    });
+                }
+            }
+        }
         let offset_bits =
             u32::try_from(bits).or_else(|_| self.err(m.line, "struct is too large"))?;
         let (unit, description) = split_unit(m.doc.as_deref());
@@ -1725,10 +1802,12 @@ impl<'d, 'r> Layout<'d, 'r> {
         elem: u64,
         depth: usize,
         m: &Member,
+        path: &str,
+        flat: Option<&Flat>,
     ) -> PResult<()> {
         if let R::Char = r {
             if dims.is_empty() {
-                return self.emit(out, name, bits, DataType::Uint(8), Vec::new(), m);
+                return self.emit(out, name, bits, DataType::Uint(8), Vec::new(), m, flat);
             }
             // `char s[N]` is a fixed string; `char s[M][N]` is M strings —
             // rows expand into `s_0`, `s_1`, … one `text[N]` field each.
@@ -1749,7 +1828,15 @@ impl<'d, 'r> Layout<'d, 'r> {
                 return Ok(());
             }
             if rows_dims.is_empty() {
-                return self.emit(out, name, bits, DataType::Text(row as u16), Vec::new(), m);
+                return self.emit(
+                    out,
+                    name,
+                    bits,
+                    DataType::Text(row as u16),
+                    Vec::new(),
+                    m,
+                    flat,
+                );
             }
             for i in 0..rows {
                 self.emit(
@@ -1759,6 +1846,7 @@ impl<'d, 'r> Layout<'d, 'r> {
                     DataType::Text(row as u16),
                     Vec::new(),
                     m,
+                    flat,
                 )?;
             }
             return Ok(());
@@ -1793,6 +1881,7 @@ impl<'d, 'r> Layout<'d, 'r> {
                             DataType::Array(s, total as u16),
                             en.clone(),
                             m,
+                            flat,
                         );
                     }
                     self.note(format!(
@@ -1811,6 +1900,7 @@ impl<'d, 'r> Layout<'d, 'r> {
             }
             let stride = elem * rest.iter().product::<u64>();
             for i in 0..n {
+                let ep = format!("{path}[{i}]");
                 self.emit_value(
                     out,
                     r,
@@ -1820,12 +1910,14 @@ impl<'d, 'r> Layout<'d, 'r> {
                     elem,
                     depth,
                     m,
+                    &ep,
+                    flat,
                 )?;
             }
             return Ok(());
         }
         match r {
-            R::Scalar(dt, en) => self.emit(out, name, bits, *dt, en.clone(), m),
+            R::Scalar(dt, en) => self.emit(out, name, bits, *dt, en.clone(), m, flat),
             R::Rec(rec) => {
                 // A struct member is a `[[type]]` record — unions keep
                 // their space undecoded as before, `--flatten` inlines.
@@ -1833,7 +1925,7 @@ impl<'d, 'r> Layout<'d, 'r> {
                     let (dict_name, span) = self.rec_type(rec, depth + 1, m.line)?;
                     self.emit_record(out, name, bits, dict_name, 1, span, m)
                 } else {
-                    self.rec(rec, bits, name, Some(out), depth + 1, m.line)?;
+                    self.rec(rec, bits, name, Some(out), depth + 1, m.line, path)?;
                     Ok(())
                 }
             }
@@ -1927,6 +2019,7 @@ pub fn import(files: &[Source<'_>], opts: CHeaderOptions) -> Result<Imported, CH
         .count();
 
     let mut notes = core::mem::take(&mut d.notes);
+    let mut markers = Vec::new();
     let mut record_types = RecordTypes::default();
     if chosen.is_empty() {
         return Err(CHeaderError {
@@ -1952,14 +2045,17 @@ pub fn import(files: &[Source<'_>], opts: CHeaderOptions) -> Result<Imported, CH
             notes: Vec::new(),
             label,
             owner: format!("{} `{name}`", if a.command { "command" } else { "packet" }),
+            mark_owner: format!("{}:{name}", if a.command { "command" } else { "packet" }),
+            markers: Vec::new(),
         };
         let mut slots = Vec::new();
-        lay.rec(r, 0, "", Some(&mut slots), 0, r.line)?;
+        lay.rec(r, 0, "", Some(&mut slots), 0, r.line, "")?;
         for n in lay.notes {
             if !notes.contains(&n) {
                 notes.push(n);
             }
         }
+        markers.append(&mut lay.markers);
         if a.primary_header {
             if let Some(s) = slots
                 .iter()
@@ -2072,7 +2168,11 @@ pub fn import(files: &[Source<'_>], opts: CHeaderOptions) -> Result<Imported, CH
         signature: None,
     };
     dictionary.retain_reachable_types();
-    Ok(Imported { dictionary, notes })
+    Ok(Imported {
+        dictionary,
+        notes,
+        markers,
+    })
 }
 
 #[cfg(test)]
