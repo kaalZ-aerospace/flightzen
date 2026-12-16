@@ -272,11 +272,37 @@ fn parse_enum(s: &str) -> Result<Vec<EnumEntry>, String> {
     Ok(out)
 }
 
+/// A `# flattened:` marker emitted by `import --flatten`: field `member`
+/// of packet or command `owner` (`"packet:Name"`/`"command:Name"`) was
+/// inlined from record type `ty` (span `span_bits`) at container path
+/// `path` — `.`-joined member names with `[i]` for array elements.
+/// `fmt --migrate` folds marked runs back into `[[type]]` records.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlattenMark {
+    /// `"packet:Name"` / `"command:Name"` — which container the leaf
+    /// field belongs to in the emitted TOML.
+    pub owner: String,
+    /// The flattened member's name (`Status_Mode`, `sa_0_voltage`).
+    pub member: String,
+    /// The `[[type]]` name the leaf's innermost container would get.
+    pub ty: String,
+    /// The record member chain to that container, `.`-joined with `[i]`
+    /// on array elements (`Status`, `Outer.Inner`, `Kz_eps_Batt`,
+    /// `sa[0]`). `fmt --migrate` rebuilds the type tree from it; the
+    /// leaf name inside the record is the flattened member name minus
+    /// `path` with `.`→`_` plus a trailing `_`.
+    pub path: String,
+    /// The container's wire span in bits.
+    pub span_bits: u64,
+}
+
 /// Result of an import: the dictionary plus non-fatal notes (ignored columns).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Imported {
     pub dictionary: Dictionary,
     pub notes: Vec<String>,
+    /// `# flattened:` markers, empty unless `--flatten` inlined records.
+    pub markers: Vec<FlattenMark>,
 }
 
 /// Converts spreadsheet rows (first row = header) into a dictionary.
@@ -520,6 +546,7 @@ pub fn import_rows(rows: &[Vec<String>], mission: MissionInfo) -> Result<Importe
             signature: None,
         },
         notes,
+        markers: Vec::new(),
     })
 }
 

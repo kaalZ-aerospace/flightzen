@@ -37,11 +37,11 @@
 //! cannot key on yet), constraints, list and length entries, error-control
 //! entries, and calibrations.
 
-use crate::icd::Imported;
+use crate::icd::{FlattenMark, Imported};
 use crate::model::*;
 use crate::xml::{self, Element};
 use alloc::collections::btree_map::Entry;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -80,6 +80,9 @@ pub struct EdsOptions {
     pub time_code: Option<TimeCode>,
     /// `PKG/NAME` → value; these win over `Define`s in the files.
     pub defines: BTreeMap<String, String>,
+    /// Keep the pre-`[[type]]` `_`-joined member names instead of emitting
+    /// record types (deprecated emission, kept for one release).
+    pub flatten: bool,
 }
 
 /// One input file: a label for messages (usually the path) and its text.
@@ -96,6 +99,20 @@ struct Ctx<'a> {
     defines: BTreeMap<String, String>,
     labels: Vec<String>,
     notes: Vec<String>,
+    /// `import --flatten`: member containers inline with `_`-joined names
+    /// instead of becoming `[[type]]` records.
+    flatten: bool,
+    /// `PKG/name` → (dictionary type name, span in bits) for every
+    /// `ContainerDataType` already laid out as a `[[type]]`.
+    record_types: BTreeMap<String, (String, u64)>,
+    /// `[[type]]`s collected so far, in first-use order.
+    record_list: Vec<NamedType>,
+    /// Container keys currently being laid out (cycle guard).
+    record_busy: BTreeSet<String>,
+    /// Dictionary type names already taken (cross-package collisions).
+    record_names: BTreeSet<String>,
+    /// `# flattened:` markers collected while `--flatten` inlines records.
+    markers: Vec<FlattenMark>,
 }
 
 #[derive(Debug, Clone)]
@@ -290,6 +307,26 @@ fn join(prefix: &str, name: &str) -> String {
     }
 }
 
+/// `join` for `# flattened:` marker paths: `.`-joined member names with
+/// `[i]` for array elements (`.`/`[` never appear in member names — FZ023).
+fn join_path(prefix: &str, name: &str) -> String {
+    match (prefix.is_empty(), name) {
+        (_, "Payload") => prefix.to_string(),
+        (true, _) => name.to_string(),
+        (false, _) => format!("{prefix}.{name}"),
+    }
+}
+
+/// The innermost inlined container a flattened leaf belongs to: the
+/// record type it would have been and the container's `.`-joined path.
+/// `span_bits` on the emitted marker is patched once the container's
+/// entries have been laid out (0 = not yet patched).
+#[derive(Clone)]
+struct Flat {
+    ty: String,
+    path: String,
+}
+
 impl Layout<'_, '_> {
     fn advance(&mut self, bits: u64, file: usize, line: usize) -> R<()> {
         self.cursor = self.cursor.saturating_add(bits);
@@ -310,7 +347,21 @@ impl Layout<'_, '_> {
         endian: Option<Endianness>,
         enumeration: Vec<EnumEntry>,
         desc: Option<String>,
+        flat: Option<&Flat>,
     ) {
+        if self.cx.flatten {
+            if let Some(f) = flat {
+                if !f.path.is_empty() {
+                    self.cx.markers.push(FlattenMark {
+                        owner: format!("packet:{}", self.packet),
+                        member: sanitize_name(&name),
+                        ty: f.ty.clone(),
+                        path: f.path.clone(),
+                        span_bits: 0,
+                    });
+                }
+            }
+        }
         self.fields.push(Field {
             name: sanitize_name(&name),
             // Relative to the packet start here; rebased by the caller.
@@ -330,6 +381,160 @@ impl Layout<'_, '_> {
         });
     }
 
+    /// A `[[type]]` record member: `name` is the entry's own name.
+    fn push_record(&mut self, name: &str, ty_name: String, count: u16, desc: Option<String>) {
+        self.fields.push(Field {
+            name: sanitize_name(name),
+            offset_bits: self.cursor as u32,
+            ty: DataType::Record,
+            type_ref: Some(TypeRef {
+                name: ty_name,
+                count,
+            }),
+            endianness: None,
+            length: None,
+            terminator: None,
+            if_: None,
+            expr: None,
+            calibration: None,
+            unit: None,
+            limits: None,
+            enumeration: Vec::new(),
+            description: desc,
+        });
+    }
+
+    /// Lays out a `ContainerDataType` as a `[[type]]`: the base type's
+    /// fields first (records have no inheritance — the base is inlined),
+    /// then the entry list. Nested containers become record members of
+    /// their own types. Memoized per `PKG/name`; returns the dictionary
+    /// type name and the record's span in bits.
+    fn container_type(
+        &mut self,
+        tpkg: &str,
+        t: &Element,
+        file: usize,
+        depth: usize,
+    ) -> R<(String, u64)> {
+        let tname = t.attr("name").unwrap_or("?").to_string();
+        let key = format!("{tpkg}/{tname}");
+        if let Some((n, span)) = self.cx.record_types.get(&key) {
+            return Ok((n.clone(), *span));
+        }
+        if !self.cx.record_busy.insert(key.clone()) {
+            return Err(Stop {
+                file,
+                line: t.line,
+                message: format!("type `{tname}` nests inside itself"),
+            });
+        }
+        let base_name = sanitize_name(&tname);
+        let mut dict_name = base_name.clone();
+        let mut k = 2;
+        while !self.cx.record_names.insert(dict_name.clone()) {
+            dict_name = format!("{base_name}_{k}");
+            k += 1;
+        }
+        let res = (|| -> R<(Vec<Field>, u64)> {
+            let mut sub = Layout {
+                cx: &mut *self.cx,
+                fields: Vec::new(),
+                cursor: 0,
+                packet: tname.clone(),
+            };
+            // The base type inlines first, under a fresh name prefix —
+            // its entries become this type's leading fields.
+            if let Some(base) = t.attr("baseType") {
+                sub.place(
+                    base,
+                    tpkg,
+                    "",
+                    None,
+                    (file, t.line),
+                    depth + 1,
+                    None,
+                    "",
+                    None,
+                )?;
+            }
+            let Some(list) = t.child("EntryList") else {
+                return Ok((Vec::new(), 0));
+            };
+            for e in &list.children {
+                match e.name.as_str() {
+                    "Entry" => {
+                        let en = e.attr("name").unwrap_or("?");
+                        let et = e.attr("type").unwrap_or("");
+                        sub.place(
+                            et,
+                            tpkg,
+                            en,
+                            description(e),
+                            (file, e.line),
+                            depth + 1,
+                            Some(en),
+                            "",
+                            None,
+                        )?;
+                    }
+                    "PaddingEntry" => {
+                        let bits = sub.cx.eval_num(
+                            e.attr("sizeInBits").unwrap_or("0"),
+                            file,
+                            e.line,
+                            "padding",
+                        )?;
+                        sub.advance(bits.max(0) as u64, file, e.line)?;
+                    }
+                    other => {
+                        return Err(Stop {
+                            file,
+                            line: e.line,
+                            message: format!("`{tname}`: `{other}` entries are not supported"),
+                        })
+                    }
+                }
+            }
+            Ok((core::mem::take(&mut sub.fields), sub.cursor))
+        })();
+        self.cx.record_busy.remove(&key);
+        let (fields, span) = match res {
+            Ok(x) => x,
+            Err(s) => {
+                self.cx.record_names.remove(&dict_name);
+                return Err(s);
+            }
+        };
+        self.cx.record_types.insert(key, (dict_name.clone(), span));
+        self.cx.record_list.push(NamedType {
+            name: dict_name.clone(),
+            fields,
+            description: description(t),
+            size_bits: Some(span),
+        });
+        Ok((dict_name, span))
+    }
+
+    /// Follows `AliasDataType` chains to the element a type reference
+    /// ultimately names.
+    fn resolve_alias<'a>(
+        &'a self,
+        mut r: &'a str,
+        mut pkg: &'a str,
+    ) -> Option<(&'a str, &'a Element)> {
+        for _ in 0..33 {
+            let (tpkg, _, t) = self.cx.resolve(r, pkg)?;
+            if t.name == "AliasDataType" {
+                r = t.attr("type")?;
+                pkg = tpkg;
+            } else {
+                return Some((tpkg, t));
+            }
+        }
+        None
+    }
+
+    /// A `[[type]]` record member: `name` is the entry's own name.
     /// The scalar content of an integer / enumerated / boolean / float type:
     /// its `DataType` (never `Array` or `Text`), byte order and enumerations.
     /// `Ok(None)` for the kinds that are not scalar (`describe_scalar` is only
@@ -470,6 +675,10 @@ impl Layout<'_, '_> {
     }
 
     /// Lays out one value of type `r` (resolved in package `pkg`) named `name`.
+    /// `mname` marks member position: `Some(own)` is the entry's own name
+    /// (the `name` argument may carry a flattened prefix). Member-position
+    /// containers become `[[type]]` records unless `flatten` is set.
+    #[allow(clippy::too_many_arguments)]
     fn place(
         &mut self,
         r: &str,
@@ -478,6 +687,9 @@ impl Layout<'_, '_> {
         desc: Option<String>,
         from: (usize, usize),
         depth: usize,
+        mname: Option<&str>,
+        path: &str,
+        flat: Option<&Flat>,
     ) -> R<()> {
         let (file0, line0) = from;
         if depth > 32 {
@@ -502,7 +714,7 @@ impl Layout<'_, '_> {
                 let Some((ty, endian, en)) = self.describe_scalar(t, file)? else {
                     unreachable!()
                 };
-                self.push(name.to_string(), ty, endian, en, desc);
+                self.push(name.to_string(), ty, endian, en, desc, flat);
                 self.advance(ty.bits() as u64, file, line)
             }
             "StringDataType" => {
@@ -516,6 +728,7 @@ impl Layout<'_, '_> {
                         None,
                         Vec::new(),
                         desc,
+                        flat,
                     );
                 } else {
                     let p = self.packet.clone();
@@ -532,7 +745,17 @@ impl Layout<'_, '_> {
             }
             "AliasDataType" => {
                 let target = t.attr("type").unwrap_or("");
-                self.place(target, &tpkg, name, desc, (file, line), depth + 1)
+                self.place(
+                    target,
+                    &tpkg,
+                    name,
+                    desc,
+                    (file, line),
+                    depth + 1,
+                    mname,
+                    path,
+                    flat,
+                )
             }
             "ArrayDataType" => {
                 let elem = t.attr("dataTypeRef").unwrap_or("");
@@ -548,6 +771,30 @@ impl Layout<'_, '_> {
                         count = count.saturating_mul(n.max(0) as u64);
                     }
                 }
+                // A member-position array of containers is a record array:
+                // `type = "Name[N]"` on one field.
+                if let Some(own) = mname {
+                    if !self.cx.flatten {
+                        if let Some((etpkg, et)) = self
+                            .resolve_alias(elem, &tpkg)
+                            .map(|(p, t)| (p.to_string(), t.clone()))
+                        {
+                            if et.name == "ContainerDataType" {
+                                if count > u16::MAX as u64 {
+                                    let p = self.packet.clone();
+                                    self.cx.note(format!("packet `{p}`: array `{name}` ({count} elements) skipped; a field holds at most 65 535 elements"));
+                                    let (_, span) =
+                                        self.container_type(&etpkg, &et, file, depth + 1)?;
+                                    return self.advance(span * count, file, line);
+                                }
+                                let (tn, span) =
+                                    self.container_type(&etpkg, &et, file, depth + 1)?;
+                                self.push_record(own, tn, count as u16, desc);
+                                return self.advance(span * count, file, line);
+                            }
+                        }
+                    }
+                }
                 if let Some((ty, endian, en)) =
                     self.scalar_elem(elem, &tpkg, (file, line), depth + 1)?
                 {
@@ -560,6 +807,7 @@ impl Layout<'_, '_> {
                             endian,
                             en,
                             desc,
+                            flat,
                         );
                         return self.advance(ty.bits() as u64 * count, file, line);
                     }
@@ -570,25 +818,80 @@ impl Layout<'_, '_> {
                 if count <= MAX_EXPANDED_ARRAY {
                     for i in 0..count {
                         let n = format!("{name}_{i}");
-                        self.place(elem, &tpkg, &n, None, (file, line), depth + 1)?;
+                        let ep = format!("{path}[{i}]");
+                        self.place(
+                            elem,
+                            &tpkg,
+                            &n,
+                            None,
+                            (file, line),
+                            depth + 1,
+                            mname.or(Some("")),
+                            &ep,
+                            flat,
+                        )?;
                     }
                     Ok(())
                 } else {
                     // Measure one element, then skip the whole array.
                     let mark = (self.cursor, self.fields.len());
-                    self.place(elem, &tpkg, name, None, (file, line), depth + 1)?;
+                    let mmark = self.cx.markers.len();
+                    self.place(
+                        elem,
+                        &tpkg,
+                        name,
+                        None,
+                        (file, line),
+                        depth + 1,
+                        mname,
+                        path,
+                        flat,
+                    )?;
                     let each = self.cursor - mark.0;
                     self.cursor = mark.0;
                     self.fields.truncate(mark.1);
+                    self.cx.markers.truncate(mmark);
                     let p = self.packet.clone();
                     self.cx.note(format!("packet `{p}`: array `{name}` ({count} elements) skipped; arrays over {MAX_EXPANDED_ARRAY} elements are not expanded"));
                     self.advance(each.saturating_mul(count), file, line)
                 }
             }
             "ContainerDataType" => {
+                // A member-position container is a `[[type]]` record —
+                // unless `--flatten` keeps the old `_`-joined inlining.
+                if let (Some(own), false) = (mname, self.cx.flatten) {
+                    let (tn, span) = self.container_type(&tpkg, t, file, depth)?;
+                    self.push_record(own, tn, 1, desc);
+                    return self.advance(span, file, line);
+                }
+                // `--flatten`: leaves record which inlined container they
+                // came from so `fmt --migrate` can fold them back. A
+                // member-position container becomes the innermost marker
+                // context for its entries; `baseType` and the root keep
+                // the caller's context (base fields belong to this type).
+                let eff_flat = if self.cx.flatten && mname.is_some() {
+                    Some(Flat {
+                        ty: sanitize_name(&tname),
+                        path: path.to_string(),
+                    })
+                } else {
+                    flat.cloned()
+                };
+                let m0 = self.cx.markers.len();
+                let start = self.cursor;
                 if let Some(base) = t.attr("baseType") {
                     if self.cx.resolve(base, &tpkg).is_some() {
-                        self.place(base, &tpkg, name, None, (file, line), depth + 1)?;
+                        self.place(
+                            base,
+                            &tpkg,
+                            name,
+                            None,
+                            (file, line),
+                            depth + 1,
+                            None,
+                            path,
+                            eff_flat.as_ref(),
+                        )?;
                     } else if depth > 0 {
                         return Err(Stop {
                             file,
@@ -607,7 +910,18 @@ impl Layout<'_, '_> {
                             let en = e.attr("name").unwrap_or("?");
                             let et = e.attr("type").unwrap_or("");
                             let n = join(name, en);
-                            self.place(et, &tpkg, &n, description(e), (file, e.line), depth + 1)?;
+                            let ep = join_path(path, en);
+                            self.place(
+                                et,
+                                &tpkg,
+                                &n,
+                                description(e),
+                                (file, e.line),
+                                depth + 1,
+                                Some(en),
+                                &ep,
+                                eff_flat.as_ref(),
+                            )?;
                         }
                         "PaddingEntry" => {
                             let bits = self.cx.eval_num(
@@ -624,6 +938,17 @@ impl Layout<'_, '_> {
                                 line: e.line,
                                 message: format!("`{tname}`: `{other}` entries are not supported"),
                             })
+                        }
+                    }
+                }
+                if self.cx.flatten {
+                    // Patch this container's span onto the markers its
+                    // direct leaves recorded (nested containers already
+                    // patched theirs — the 0 sentinel keeps them intact).
+                    let span = self.cursor - start;
+                    for m in &mut self.cx.markers[m0..] {
+                        if m.span_bits == 0 {
+                            m.span_bits = span;
                         }
                     }
                 }
@@ -684,6 +1009,12 @@ pub fn import(sources: &[Source<'_>], opts: EdsOptions) -> Result<Imported, EdsE
         defines: BTreeMap::new(),
         labels: sources.iter().map(|s| s.label.to_string()).collect(),
         notes: Vec::new(),
+        flatten: opts.flatten,
+        record_types: BTreeMap::new(),
+        record_list: Vec::new(),
+        record_busy: BTreeSet::new(),
+        record_names: BTreeSet::new(),
+        markers: Vec::new(),
     };
     // Packages: types and defines.
     for (fi, root) in roots.iter().enumerate() {
@@ -812,6 +1143,7 @@ pub fn import(sources: &[Source<'_>], opts: EdsOptions) -> Result<Imported, EdsE
                         ));
                         continue;
                     }
+                    let m0 = cx.markers.len();
                     let mut lay = Layout {
                         cx: &mut cx,
                         fields: Vec::new(),
@@ -824,6 +1156,7 @@ pub fn import(sources: &[Source<'_>], opts: EdsOptions) -> Result<Imported, EdsE
                         None,
                         Vec::new(),
                         Some("cFE telemetry header: seconds".into()),
+                        None,
                     );
                     lay.cursor += 32;
                     lay.push(
@@ -832,11 +1165,13 @@ pub fn import(sources: &[Source<'_>], opts: EdsOptions) -> Result<Imported, EdsE
                         None,
                         Vec::new(),
                         Some("cFE telemetry header: subseconds".into()),
+                        None,
                     );
                     lay.cursor += sub_bits as u64;
-                    let r = lay.place(dtype, &pname, "", None, (fi, iface.line), 0);
+                    let r = lay.place(dtype, &pname, "", None, (fi, iface.line), 0, None, "", None);
                     let fields = core::mem::take(&mut lay.fields);
                     if let Err(s) = r {
+                        cx.markers.truncate(m0);
                         let e = to_err(&cx, s);
                         cx.note(format!("packet `{packet}` skipped: {e}"));
                         continue;
@@ -885,25 +1220,28 @@ pub fn import(sources: &[Source<'_>], opts: EdsOptions) -> Result<Imported, EdsE
         line: 0,
         message: "no data sheet with interfaces found; pass the PackageFile(s)".into(),
     })?;
-    Ok(Imported {
-        dictionary: Dictionary {
-            imports: Vec::new(),
-            mission: Mission {
-                name,
-                version: opts.version.unwrap_or(Version::new(0, 1, 0)),
-                endianness: Endianness::Big,
-                time_code: opts.time_code,
-                spacecraft_id,
-                frame: None,
-                description: None,
-            },
-            calibrations: Vec::new(),
-            types: Vec::new(),
-            packets,
-            commands: Vec::new(),
-            signature: None,
+    let mut dictionary = Dictionary {
+        imports: Vec::new(),
+        mission: Mission {
+            name,
+            version: opts.version.unwrap_or(Version::new(0, 1, 0)),
+            endianness: Endianness::Big,
+            time_code: opts.time_code,
+            spacecraft_id,
+            frame: None,
+            description: None,
         },
+        calibrations: Vec::new(),
+        types: core::mem::take(&mut cx.record_list),
+        packets,
+        commands: Vec::new(),
+        signature: None,
+    };
+    dictionary.retain_reachable_types();
+    Ok(Imported {
+        dictionary,
         notes: cx.notes,
+        markers: cx.markers,
     })
 }
 

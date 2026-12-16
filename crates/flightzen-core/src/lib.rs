@@ -43,6 +43,7 @@ pub mod icd;
 pub mod json;
 pub mod lint;
 pub mod locate;
+pub mod migrate;
 pub mod model;
 pub mod report;
 pub mod sig;

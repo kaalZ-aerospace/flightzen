@@ -76,16 +76,21 @@ fn layout_follows_the_fprime_header() {
     assert_eq!(at(&d, "EpsHk", "time_context"), (48, DataType::Uint(8)));
     assert_eq!(at(&d, "EpsHk", "time_useconds"), (88, DataType::Uint(32)));
     assert_eq!(at(&d, "EpsHk", "Kz_eps_Mode"), (120, DataType::Int(8)));
-    // Struct members by index, member arrays as one `scalar[N]`, bool as u8.
-    assert_eq!(at(&d, "EpsHk", "Kz_eps_Batt_voltage"), (128, DataType::F32));
-    assert_eq!(
-        at(&d, "EpsHk", "Kz_eps_Batt_cells"),
-        (160, DataType::Array(Scalar::Uint(16), 4))
-    );
-    assert_eq!(
-        at(&d, "EpsHk", "Kz_eps_Batt_healthy"),
-        (224, DataType::Uint(8))
-    );
+    // The `Kz.Batt` struct is a `[[type]]` record; its members keep their
+    // serialized order (by index) inside the type.
+    assert_eq!(at(&d, "EpsHk", "Kz_eps_Batt"), (128, DataType::Record));
+    let batt = d
+        .types
+        .iter()
+        .find(|t| t.name == "Kz_Batt")
+        .expect("Kz_Batt type");
+    let tat = |n: &str| {
+        let f = batt.fields.iter().find(|f| f.name == n).unwrap();
+        (f.offset_bits, f.ty)
+    };
+    assert_eq!(tat("voltage"), (0, DataType::F32));
+    assert_eq!(tat("cells"), (32, DataType::Array(Scalar::Uint(16), 4)));
+    assert_eq!(tat("healthy"), (96, DataType::Uint(8)));
     assert_eq!(at(&d, "EpsHk", "Kz_eps_Temp"), (232, DataType::F64));
     assert_eq!(at(&d, "EpsHk", "Kz_eps_Count"), (296, DataType::Uint(32)));
     // The string channel is `u16` count + `string[8]` counting from it.
@@ -114,7 +119,15 @@ fn layout_follows_the_fprime_header() {
     );
     assert_eq!(f("Kz_eps_Count").limits, None);
     assert_eq!(f("Kz_eps_Mode").enumeration[0].raw, -1);
-    assert_eq!(f("Kz_eps_Batt_healthy").enumeration[1].raw, 255);
+    assert_eq!(
+        batt.fields
+            .iter()
+            .find(|x| x.name == "healthy")
+            .unwrap()
+            .enumeration[1]
+            .raw,
+        255
+    );
     assert_eq!(
         f("Kz_eps_Temp").description.as_deref(),
         Some("Board temperature")
@@ -242,8 +255,8 @@ fn decodes_packets_told_apart_by_id() {
             .clone()
     };
     assert_eq!(v(0, "Kz_eps_Mode").state, Some("SAFE"));
-    assert_eq!(elem(0, "Kz_eps_Batt_cells", 3).raw, Raw::Uint(3303));
-    assert_eq!(v(0, "Kz_eps_Batt_healthy").state, Some("TRUE"));
+    assert_eq!(elem(0, "Kz_eps_Batt.cells", 3).raw, Raw::Uint(3303));
+    assert_eq!(v(0, "Kz_eps_Batt.healthy").state, Some("TRUE"));
     assert_eq!(v(0, "Kz_eps_Temp").eng, Some(45.0));
     assert!(v(0, "Kz_eps_Temp").limit.is_some());
     assert_eq!(v(0, "Kz_eps_Count").raw, Raw::Uint(7));
@@ -296,6 +309,7 @@ fn options_and_errors() {
     let opts = FprimeOptions {
         name: Some("OTHER".into()),
         version: Some(Version::new(2, 0, 0)),
+        flatten: false,
     };
     let d = import(MINI, opts).unwrap().dictionary;
     assert_eq!(
@@ -312,4 +326,25 @@ fn options_and_errors() {
     );
     let e = import(&undefined, FprimeOptions::default()).unwrap_err();
     assert!(e.message.contains("`Kz.Nope` is not defined"), "{e}");
+}
+
+#[test]
+fn flatten_keeps_joined_names() {
+    let opts = FprimeOptions {
+        flatten: true,
+        ..FprimeOptions::default()
+    };
+    let d = import(MINI, opts).unwrap().dictionary;
+    assert!(d.types.is_empty());
+    let p = d.packets.iter().find(|p| p.name == "EpsHk").unwrap();
+    let f = |n: &str| p.fields.iter().find(|f| f.name == n).unwrap();
+    // The v0.3 `member_member` names.
+    assert_eq!(f("Kz_eps_Batt_voltage").offset_bits, 128);
+    assert_eq!(f("Kz_eps_Batt_voltage").ty, DataType::F32);
+    assert_eq!(
+        f("Kz_eps_Batt_cells").ty,
+        DataType::Array(Scalar::Uint(16), 4)
+    );
+    assert_eq!(f("Kz_eps_Batt_healthy").offset_bits, 224);
+    assert_eq!(f("Kz_eps_Temp").offset_bits, 232);
 }

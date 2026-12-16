@@ -59,9 +59,9 @@
 //! `@flightzen` line are used only as member types.
 
 use crate::eds::{Source, MAX_EXPANDED_ARRAY};
-use crate::icd::Imported;
+use crate::icd::{FlattenMark, Imported};
 use crate::model::*;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -98,6 +98,9 @@ pub struct CHeaderOptions {
     pub packets: BTreeMap<String, u16>,
     /// Struct name → APID for telecommands.
     pub commands: BTreeMap<String, u16>,
+    /// Keep the pre-`[[type]]` `_`-joined member names instead of emitting
+    /// record types (deprecated emission, kept for one release).
+    pub flatten: bool,
 }
 
 impl Default for CHeaderOptions {
@@ -109,6 +112,7 @@ impl Default for CHeaderOptions {
             time_code: None,
             packets: BTreeMap::new(),
             commands: BTreeMap::new(),
+            flatten: false,
         }
     }
 }
@@ -1314,17 +1318,60 @@ struct Slot {
     name: String,
     offset_bits: u32,
     ty: DataType,
+    /// Record reference for `DataType::Record` members.
+    type_ref: Option<TypeRef>,
+    /// Wire span in bits (`ty.bits()` for scalars, record span × count).
+    span_bits: u64,
     enumeration: Vec<EnumEntry>,
     unit: Option<String>,
     description: Option<String>,
 }
 
-struct Layout<'d> {
+/// `[[type]]` records emitted while laying out member structs, shared by
+/// every `Layout` of one import run.
+#[derive(Default)]
+struct RecordTypes {
+    /// `Rec` pointer → (dictionary type name, span in bits).
+    types: BTreeMap<usize, (String, u64)>,
+    /// Rec pointers currently being laid out (cycle guard).
+    busy: BTreeSet<usize>,
+    /// Dictionary type names already taken.
+    names: BTreeSet<String>,
+    /// `[[type]]` records in discovery order.
+    list: Vec<NamedType>,
+}
+
+/// The innermost inlined struct a flattened leaf belongs to: the record
+/// type it would have been and the struct's `.`-joined path (`[i]` for
+/// array elements). `span_bits` on the marker is patched once the
+/// struct's members have been laid out (0 = not yet patched).
+#[derive(Clone)]
+struct Flat {
+    ty: String,
+    path: String,
+}
+
+/// `a.b` + `c` → `a.b.c`; the root struct is the empty path.
+fn join_path(path: &str, name: &str) -> String {
+    if path.is_empty() {
+        name.to_string()
+    } else {
+        format!("{path}.{name}")
+    }
+}
+
+struct Layout<'d, 'r> {
     d: &'d Defs,
+    records: &'r mut RecordTypes,
+    flatten: bool,
     endian: Endianness,
     notes: Vec<String>,
     label: &'d str,
     owner: String,
+    /// `"packet:Name"`/`"command:Name"` for `# flattened:` markers.
+    mark_owner: String,
+    /// `# flattened:` markers collected while `--flatten` inlines structs.
+    markers: Vec<FlattenMark>,
 }
 
 /// A resolved member type.
@@ -1335,7 +1382,7 @@ enum R<'d> {
     Rec(&'d Rec),
 }
 
-impl<'d> Layout<'d> {
+impl<'d, 'r> Layout<'d, 'r> {
     fn err<T>(&self, line: usize, msg: impl Into<String>) -> PResult<T> {
         Err(CHeaderError {
             file: self.label.to_string(),
@@ -1435,12 +1482,109 @@ impl<'d> Layout<'d> {
                 Ok((n, n))
             }
             R::Char => Ok((1, 1)),
-            R::Rec(rec) => self.rec(rec, 0, "", None, depth + 1, line),
+            R::Rec(rec) => self.rec(rec, 0, "", None, depth + 1, line, ""),
         }
+    }
+
+    /// Lays out a member struct as a `[[type]]` record: its members keep
+    /// their C names and offsets (padding included), nested structs become
+    /// record members of their own types. Memoized per `Rec`; the span is
+    /// the struct's aligned size — tail padding a member-end computation
+    /// cannot see.
+    fn rec_type(&mut self, rec: &'d Rec, depth: usize, line: usize) -> PResult<(String, u64)> {
+        let key = rec as *const Rec as usize;
+        if let Some((n, span)) = self.records.types.get(&key) {
+            return Ok((n.clone(), *span));
+        }
+        if !self.records.busy.insert(key) {
+            return self.err(line, format!("struct `{}` nests inside itself", rec.key));
+        }
+        let base = sanitize_name(rec.alias.as_deref().unwrap_or(&rec.key));
+        let mut dict_name = base.clone();
+        let mut k = 2;
+        while !self.records.names.insert(dict_name.clone()) {
+            dict_name = format!("{base}_{k}");
+            k += 1;
+        }
+        let res = (|| -> PResult<(Vec<Slot>, u64)> {
+            let mut slots = Vec::new();
+            let (size, _) = self.rec(rec, 0, "", Some(&mut slots), depth + 1, line, "")?;
+            Ok((slots, size * 8))
+        })();
+        self.records.busy.remove(&key);
+        let (slots, span) = match res {
+            Ok(x) => x,
+            Err(e) => {
+                self.records.names.remove(&dict_name);
+                return Err(e);
+            }
+        };
+        let fields = slots
+            .into_iter()
+            .map(|s| Field {
+                name: s.name,
+                offset_bits: s.offset_bits,
+                ty: s.ty,
+                type_ref: s.type_ref,
+                endianness: None,
+                length: None,
+                terminator: None,
+                if_: None,
+                expr: None,
+                calibration: None,
+                unit: s.unit,
+                limits: None,
+                enumeration: s.enumeration,
+                description: s.description,
+            })
+            .collect();
+        self.records.types.insert(key, (dict_name.clone(), span));
+        self.records.list.push(NamedType {
+            name: dict_name.clone(),
+            fields,
+            description: rec.doc.clone(),
+            size_bits: Some(span),
+        });
+        Ok((dict_name, span))
+    }
+
+    /// A record member slot: `name` is the member's own (possibly
+    /// `_`-joined) name; `span` is one element's wire span in bits.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_record(
+        &mut self,
+        out: &mut Vec<Slot>,
+        name: &str,
+        bits: u64,
+        ty_name: String,
+        count: u16,
+        span: u64,
+        m: &Member,
+    ) -> PResult<()> {
+        let offset_bits =
+            u32::try_from(bits).or_else(|_| self.err(m.line, "struct is too large"))?;
+        // A record member has no scalar value — a `[unit]` doc tag has
+        // nowhere to go (lint FZ024); the text stays as the description.
+        let (_, description) = split_unit(m.doc.as_deref());
+        out.push(Slot {
+            name: name.to_string(),
+            offset_bits,
+            ty: DataType::Record,
+            type_ref: Some(TypeRef {
+                name: ty_name,
+                count,
+            }),
+            span_bits: span * u64::from(count),
+            enumeration: Vec::new(),
+            unit: None,
+            description,
+        });
+        Ok(())
     }
 
     /// Lays out a struct or union. With `out`, also emits its scalars at
     /// `base` bits under `prefix`. Returns (size, alignment) in octets.
+    #[allow(clippy::too_many_arguments)]
     fn rec(
         &mut self,
         rec: &'d Rec,
@@ -1449,6 +1593,7 @@ impl<'d> Layout<'d> {
         mut out: Option<&mut Vec<Slot>>,
         depth: usize,
         line: usize,
+        path: &str,
     ) -> PResult<(u64, u64)> {
         if depth > MAX_DEPTH {
             return self.err(line, "structs nest too deeply (a loop?)");
@@ -1486,6 +1631,18 @@ impl<'d> Layout<'d> {
             let size = union_size.div_ceil(max_align) * max_align;
             return Ok((size, max_align));
         }
+        // `--flatten`: members record this struct as their innermost
+        // container for `fmt --migrate`. The root struct (empty path) is
+        // the packet itself — its members are fields, not record leaves.
+        let child_flat = if self.flatten && out.is_some() && !path.is_empty() {
+            Some(Flat {
+                ty: sanitize_name(rec.alias.as_deref().unwrap_or(&rec.key)),
+                path: path.to_string(),
+            })
+        } else {
+            None
+        };
+        let m0 = self.markers.len();
         for m in &rec.members {
             let (r, mut dims) = self.resolve(&m.ty, m.line)?;
             dims.splice(0..0, m.dims.iter().copied());
@@ -1496,6 +1653,12 @@ impl<'d> Layout<'d> {
                 // `_`-joined like the other importers: `.` is reserved for
                 // decoded keys (FZ023).
                 (false, false) => format!("{prefix}_{}", m.name),
+            };
+            let mpath = join_path(path, &m.name);
+            let mflat = if m.name.is_empty() {
+                None
+            } else {
+                child_flat.as_ref()
             };
             if let Some(w) = m.bits {
                 let R::Scalar(dt, en) = &r else {
@@ -1547,7 +1710,7 @@ impl<'d> Layout<'d> {
                         DataType::Int(_) if w >= 2 => DataType::Int(w as u8),
                         _ => DataType::Uint(w as u8),
                     };
-                    self.emit(o, &full_name, base + at, ty, en.clone(), m)?;
+                    self.emit(o, &full_name, base + at, ty, en.clone(), m, mflat)?;
                 }
                 pos_bits += w;
                 continue;
@@ -1558,7 +1721,18 @@ impl<'d> Layout<'d> {
             off = off.div_ceil(a) * a;
             let count: u64 = dims.iter().product();
             if let Some(o) = out.as_deref_mut() {
-                self.emit_value(o, &r, &dims, &full_name, base + off * 8, s, depth, m)?;
+                self.emit_value(
+                    o,
+                    &r,
+                    &dims,
+                    &full_name,
+                    base + off * 8,
+                    s,
+                    depth,
+                    m,
+                    &mpath,
+                    mflat,
+                )?;
             }
             pos_bits = (off + s.checked_mul(count).unwrap_or(u64::MAX / 16)) * 8;
             if pos_bits > u32::MAX as u64 {
@@ -1566,9 +1740,18 @@ impl<'d> Layout<'d> {
             }
         }
         let size = pos_bits.div_ceil(8).div_ceil(max_align) * max_align;
+        // Patch this struct's span onto the markers its direct members
+        // recorded (nested structs patched theirs already — the 0
+        // sentinel keeps them intact).
+        for m in &mut self.markers[m0..] {
+            if m.span_bits == 0 {
+                m.span_bits = size * 8;
+            }
+        }
         Ok((size, max_align))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit(
         &mut self,
         out: &mut Vec<Slot>,
@@ -1577,7 +1760,21 @@ impl<'d> Layout<'d> {
         ty: DataType,
         enumeration: Vec<EnumEntry>,
         m: &Member,
+        flat: Option<&Flat>,
     ) -> PResult<()> {
+        if self.flatten {
+            if let Some(f) = flat {
+                if !f.path.is_empty() {
+                    self.markers.push(FlattenMark {
+                        owner: self.mark_owner.clone(),
+                        member: name.to_string(),
+                        ty: f.ty.clone(),
+                        path: f.path.clone(),
+                        span_bits: 0,
+                    });
+                }
+            }
+        }
         let offset_bits =
             u32::try_from(bits).or_else(|_| self.err(m.line, "struct is too large"))?;
         let (unit, description) = split_unit(m.doc.as_deref());
@@ -1585,6 +1782,8 @@ impl<'d> Layout<'d> {
             name: name.to_string(),
             offset_bits,
             ty,
+            type_ref: None,
+            span_bits: u64::from(ty.bits()),
             enumeration,
             unit,
             description,
@@ -1603,10 +1802,12 @@ impl<'d> Layout<'d> {
         elem: u64,
         depth: usize,
         m: &Member,
+        path: &str,
+        flat: Option<&Flat>,
     ) -> PResult<()> {
         if let R::Char = r {
             if dims.is_empty() {
-                return self.emit(out, name, bits, DataType::Uint(8), Vec::new(), m);
+                return self.emit(out, name, bits, DataType::Uint(8), Vec::new(), m, flat);
             }
             // `char s[N]` is a fixed string; `char s[M][N]` is M strings —
             // rows expand into `s_0`, `s_1`, … one `text[N]` field each.
@@ -1627,7 +1828,15 @@ impl<'d> Layout<'d> {
                 return Ok(());
             }
             if rows_dims.is_empty() {
-                return self.emit(out, name, bits, DataType::Text(row as u16), Vec::new(), m);
+                return self.emit(
+                    out,
+                    name,
+                    bits,
+                    DataType::Text(row as u16),
+                    Vec::new(),
+                    m,
+                    flat,
+                );
             }
             for i in 0..rows {
                 self.emit(
@@ -1637,12 +1846,29 @@ impl<'d> Layout<'d> {
                     DataType::Text(row as u16),
                     Vec::new(),
                     m,
+                    flat,
                 )?;
             }
             return Ok(());
         }
         if let Some((&n, rest)) = dims.split_first() {
             let total: u64 = dims.iter().product();
+            // An array of structs is one record-array field
+            // (`type = "Name[N]"`), unless `--flatten` or a union keeps
+            // the old per-element inlining.
+            if let R::Rec(rec) = r {
+                if !self.flatten && !rec.union {
+                    if total > 0 && total <= u16::MAX as u64 {
+                        let (dict_name, span) = self.rec_type(rec, depth + 1, m.line)?;
+                        return self.emit_record(out, name, bits, dict_name, total as u16, span, m);
+                    }
+                    self.note(format!(
+                        "{}: array `{name}` ({total} elements) skipped; a field holds at most 65 535 elements",
+                        self.owner
+                    ));
+                    return Ok(());
+                }
+            }
             // A scalar element is one `scalar[total]` field (multi-dimension
             // members are contiguous, so they fold into a flat array).
             if let R::Scalar(dt, en) = r {
@@ -1655,6 +1881,7 @@ impl<'d> Layout<'d> {
                             DataType::Array(s, total as u16),
                             en.clone(),
                             m,
+                            flat,
                         );
                     }
                     self.note(format!(
@@ -1673,6 +1900,7 @@ impl<'d> Layout<'d> {
             }
             let stride = elem * rest.iter().product::<u64>();
             for i in 0..n {
+                let ep = format!("{path}[{i}]");
                 self.emit_value(
                     out,
                     r,
@@ -1682,15 +1910,24 @@ impl<'d> Layout<'d> {
                     elem,
                     depth,
                     m,
+                    &ep,
+                    flat,
                 )?;
             }
             return Ok(());
         }
         match r {
-            R::Scalar(dt, en) => self.emit(out, name, bits, *dt, en.clone(), m),
+            R::Scalar(dt, en) => self.emit(out, name, bits, *dt, en.clone(), m, flat),
             R::Rec(rec) => {
-                self.rec(rec, bits, name, Some(out), depth + 1, m.line)?;
-                Ok(())
+                // A struct member is a `[[type]]` record — unions keep
+                // their space undecoded as before, `--flatten` inlines.
+                if !self.flatten && !rec.union {
+                    let (dict_name, span) = self.rec_type(rec, depth + 1, m.line)?;
+                    self.emit_record(out, name, bits, dict_name, 1, span, m)
+                } else {
+                    self.rec(rec, bits, name, Some(out), depth + 1, m.line, path)?;
+                    Ok(())
+                }
             }
             R::Char => Ok(()),
         }
@@ -1782,6 +2019,8 @@ pub fn import(files: &[Source<'_>], opts: CHeaderOptions) -> Result<Imported, CH
         .count();
 
     let mut notes = core::mem::take(&mut d.notes);
+    let mut markers = Vec::new();
+    let mut record_types = RecordTypes::default();
     if chosen.is_empty() {
         return Err(CHeaderError {
             file: String::new(),
@@ -1800,22 +2039,27 @@ pub fn import(files: &[Source<'_>], opts: CHeaderOptions) -> Result<Imported, CH
         let label = files[r.file].label;
         let mut lay = Layout {
             d: &d,
+            records: &mut record_types,
+            flatten: opts.flatten,
             endian,
             notes: Vec::new(),
             label,
             owner: format!("{} `{name}`", if a.command { "command" } else { "packet" }),
+            mark_owner: format!("{}:{name}", if a.command { "command" } else { "packet" }),
+            markers: Vec::new(),
         };
         let mut slots = Vec::new();
-        lay.rec(r, 0, "", Some(&mut slots), 0, r.line)?;
+        lay.rec(r, 0, "", Some(&mut slots), 0, r.line, "")?;
         for n in lay.notes {
             if !notes.contains(&n) {
                 notes.push(n);
             }
         }
+        markers.append(&mut lay.markers);
         if a.primary_header {
             if let Some(s) = slots
                 .iter()
-                .find(|s| s.offset_bits < 48 && s.offset_bits + s.ty.bits() > 48)
+                .find(|s| s.offset_bits < 48 && s.offset_bits as u64 + s.span_bits > 48)
             {
                 return Err(CHeaderError {
                     file: label.to_string(),
@@ -1844,7 +2088,7 @@ pub fn import(files: &[Source<'_>], opts: CHeaderOptions) -> Result<Imported, CH
                     name: s.name,
                     offset_bits: s.offset_bits,
                     ty: s.ty,
-                    type_ref: None,
+                    type_ref: s.type_ref,
                     endianness: None,
                     length: None,
                     terminator: None,
@@ -1873,7 +2117,7 @@ pub fn import(files: &[Source<'_>], opts: CHeaderOptions) -> Result<Imported, CH
                     name: s.name,
                     offset_bits: s.offset_bits,
                     ty: s.ty,
-                    type_ref: None,
+                    type_ref: s.type_ref,
                     endianness: None,
                     length: None,
                     terminator: None,
@@ -1906,25 +2150,28 @@ pub fn import(files: &[Source<'_>], opts: CHeaderOptions) -> Result<Imported, CH
             "{unused} struct(s) without a @flightzen line used only as member types"
         ));
     }
-    Ok(Imported {
-        dictionary: Dictionary {
-            imports: Vec::new(),
-            mission: Mission {
-                name: opts.name,
-                version: opts.version,
-                endianness: endian,
-                time_code: opts.time_code,
-                spacecraft_id: None,
-                frame: None,
-                description: None,
-            },
-            calibrations: Vec::new(),
-            types: Vec::new(),
-            packets,
-            commands,
-            signature: None,
+    let mut dictionary = Dictionary {
+        imports: Vec::new(),
+        mission: Mission {
+            name: opts.name,
+            version: opts.version,
+            endianness: endian,
+            time_code: opts.time_code,
+            spacecraft_id: None,
+            frame: None,
+            description: None,
         },
+        calibrations: Vec::new(),
+        types: core::mem::take(&mut record_types.list),
+        packets,
+        commands,
+        signature: None,
+    };
+    dictionary.retain_reachable_types();
+    Ok(Imported {
+        dictionary,
         notes,
+        markers,
     })
 }
 

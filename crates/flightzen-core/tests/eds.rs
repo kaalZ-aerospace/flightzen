@@ -73,13 +73,31 @@ fn es_housekeeping_layout_follows_the_cfe_header() {
         let f = hk.fields.iter().find(|f| f.name == n).unwrap();
         (f.offset_bits, f.ty)
     };
-    // 6-octet secondary header: Seconds u32, Subseconds u16; then the payload.
+    // 6-octet secondary header: Seconds u32, Subseconds u16; then the payload
+    // as one `HousekeepingTlm_Payload` record.
     assert_eq!(at("Seconds"), (0, DataType::Uint(32)));
     assert_eq!(at("Subseconds"), (32, DataType::Uint(16)));
-    assert_eq!(at("CommandCounter"), (48, DataType::Uint(8)));
-    assert_eq!(at("CommandErrorCounter"), (56, DataType::Uint(8)));
-    assert_eq!(at("CFECoreChecksum"), (64, DataType::Uint(16)));
-    assert_eq!(at("CFEMajorVersion"), (80, DataType::Uint(8)));
+    let payload = hk.fields.iter().find(|f| f.name == "Payload").unwrap();
+    assert_eq!(payload.offset_bits, 48);
+    assert_eq!(payload.ty, DataType::Record);
+    assert_eq!(
+        payload.type_ref.as_ref().map(|t| t.name.as_str()),
+        Some("HousekeepingTlm_Payload")
+    );
+    // The record's members keep their cFE offsets, relative to the payload.
+    let ty = d
+        .types
+        .iter()
+        .find(|t| t.name == "HousekeepingTlm_Payload")
+        .unwrap();
+    let tat = |n: &str| {
+        let f = ty.fields.iter().find(|f| f.name == n).unwrap();
+        (f.offset_bits, f.ty)
+    };
+    assert_eq!(tat("CommandCounter"), (0, DataType::Uint(8)));
+    assert_eq!(tat("CommandErrorCounter"), (8, DataType::Uint(8)));
+    assert_eq!(tat("CFECoreChecksum"), (16, DataType::Uint(16)));
+    assert_eq!(tat("CFEMajorVersion"), (32, DataType::Uint(8)));
 }
 
 #[test]
@@ -98,7 +116,7 @@ fn decodes_a_built_es_housekeeping_packet() {
     let end = hk
         .fields
         .iter()
-        .map(|f| (f.offset_bits + f.ty.bits()) as usize)
+        .map(|f| (f.offset_bits as u64 + d.member_bits(f.ty, f.type_ref.as_ref())) as usize)
         .max()
         .unwrap()
         / 8;
@@ -117,10 +135,10 @@ fn decodes_a_built_es_housekeeping_packet() {
     assert_eq!(p.definition.unwrap().name(), "CFE_ES_HK_TLM");
     let raw = |n: &str| p.values.iter().find(|v| v.name == n).unwrap().raw.clone();
     assert_eq!(raw("Seconds"), Raw::Uint(256));
-    assert_eq!(raw("CommandCounter"), Raw::Uint(7));
-    assert_eq!(raw("CommandErrorCounter"), Raw::Uint(1));
-    assert_eq!(raw("CFECoreChecksum"), Raw::Uint(0xBEEF));
-    assert_eq!(raw("CFEMajorVersion"), Raw::Uint(7));
+    assert_eq!(raw("Payload.CommandCounter"), Raw::Uint(7));
+    assert_eq!(raw("Payload.CommandErrorCounter"), Raw::Uint(1));
+    assert_eq!(raw("Payload.CFECoreChecksum"), Raw::Uint(0xBEEF));
+    assert_eq!(raw("Payload.CFEMajorVersion"), Raw::Uint(7));
     assert!(p.anomalies.is_empty(), "{:?}", p.anomalies);
 }
 
@@ -150,19 +168,89 @@ fn defines_come_from_files_or_options() {
 #[test]
 fn edge_cases_padding_arrays_aliases_little_endian() {
     let r = import(&[fixture!("kz-mini.xml")], EdsOptions::default()).unwrap();
-    let p = &r.dictionary.packets[0];
+    let d = &r.dictionary;
+    let p = &d.packets[0];
     assert_eq!((p.name.as_str(), p.apid), ("KZ_MINI_HK_TLM", 0x42));
+    // The cFE header inlines; `Hk_Payload` becomes the `Payload` record.
+    let payload = p.fields.iter().find(|f| f.name == "Payload").unwrap();
+    assert_eq!(payload.offset_bits, 48);
+    assert_eq!(payload.ty, DataType::Record);
+    let hk = d
+        .types
+        .iter()
+        .find(|t| t.name == "Hk_Payload")
+        .expect("Hk_Payload type");
+    let tf = |n: &str| hk.fields.iter().find(|f| f.name == n).unwrap();
+    // `Status` is itself a record member of `Hk_Payload`.
+    let status = tf("Status");
+    assert_eq!(status.offset_bits, 0);
+    assert_eq!(status.ty, DataType::Record);
+    assert_eq!(
+        status.type_ref.as_ref().map(|t| t.name.as_str()),
+        Some("Status")
+    );
+    let st = d.types.iter().find(|t| t.name == "Status").unwrap();
+    let sf = |n: &str| st.fields.iter().find(|f| f.name == n).unwrap();
+    assert_eq!(sf("Mode").offset_bits, 0);
+    assert_eq!(sf("Mode").enumeration.len(), 2);
+    assert_eq!(sf("Heater").offset_bits, 3);
+    // 4 bits of padding inside `Status`, then the 4-cell little-endian
+    // array (alias of i16le) as one `i16[4]` field.
+    assert_eq!(tf("Cells").offset_bits, 8);
+    assert_eq!(tf("Cells").ty, DataType::Array(Scalar::Int(16), 4));
+    assert_eq!(tf("Cells").endianness, Some(Endianness::Little));
+    assert_eq!((tf("Temp").offset_bits, tf("Temp").ty), (72, DataType::F64));
+    assert_eq!(tf("Temp").description.as_deref(), Some("Board temperature"));
+    assert_eq!(tf("Count").offset_bits, 136);
+    // Decoded keys are dotted leaf paths.
+    let dec = {
+        // APID 0x42 in the primary header's low 11 bits.
+        let mut pkt = vec![0x08u8, 0x42, 0xC0, 0x01, 0x00, 0x00];
+        // Primary header (6) + field offsets are relative to what follows;
+        // the `Payload` record sits at bit 48 and spans `Hk_Payload`.
+        let span = (payload.offset_bits as u64
+            + d.member_bits(DataType::Record, payload.type_ref.as_ref()))
+            as usize
+            / 8;
+        pkt.resize(6 + span, 0);
+        let len = (pkt.len() - 7) as u16;
+        pkt[4..6].copy_from_slice(&len.to_be_bytes());
+        let mut dec = Decoder::new(d);
+        dec.decode_packets(&pkt)
+            .into_iter()
+            .find_map(|e| match e {
+                Event::Packet(p) => Some(p),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert!(dec.values.iter().any(|v| v.name == "Payload.Status.Mode"));
+    assert!(dec
+        .values
+        .iter()
+        .any(|v| v.name == "Payload.Cells" && v.index == Some(0)));
+    assert!(dec.values.iter().any(|v| v.name == "Payload.Temp"));
+}
+
+#[test]
+fn flatten_keeps_joined_names() {
+    let opts = EdsOptions {
+        flatten: true,
+        ..EdsOptions::default()
+    };
+    let r = import(&[fixture!("kz-mini.xml")], opts).unwrap();
+    let d = &r.dictionary;
+    assert!(d.types.is_empty());
+    let p = &d.packets[0];
     let f = |n: &str| p.fields.iter().find(|f| f.name == n).unwrap();
+    // The v0.3 `_`-joined names, exactly as before `[[type]]`.
     assert_eq!(f("Status_Mode").offset_bits, 48);
     assert_eq!(f("Status_Mode").enumeration.len(), 2);
     assert_eq!(f("Status_Heater").offset_bits, 51);
-    // 4 bits of padding, then the 4-cell little-endian array (alias of i16le)
-    // as one `i16[4]` field.
     assert_eq!(f("Cells").offset_bits, 56);
     assert_eq!(f("Cells").ty, DataType::Array(Scalar::Int(16), 4));
     assert_eq!(f("Cells").endianness, Some(Endianness::Little));
     assert_eq!((f("Temp").offset_bits, f("Temp").ty), (120, DataType::F64));
-    assert_eq!(f("Temp").description.as_deref(), Some("Board temperature"));
     assert_eq!(f("Count").offset_bits, 184);
 }
 

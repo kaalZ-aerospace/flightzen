@@ -1041,6 +1041,7 @@ fn xtce_records_round_trip() {
         calibrations: Vec::new(),
         types: vec![
             NamedType {
+                size_bits: None,
                 name: "Vec3".into(),
                 fields: vec![
                     Field {
@@ -1056,6 +1057,7 @@ fn xtce_records_round_trip() {
                 description: None,
             },
             NamedType {
+                size_bits: None,
                 name: "State".into(),
                 fields: vec![
                     field("mode", 0, DataType::Uint(2), None),
