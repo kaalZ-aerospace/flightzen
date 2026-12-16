@@ -853,9 +853,19 @@ fn sign_keygen_verify_tamper_end_to_end() {
     let (dict, key) = (dict.to_str().unwrap(), key_path.to_str().unwrap());
 
     // keygen → sign → verify round trip; comments and fmt survive.
-    let o = fz(&["keygen", key]);
-    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
-    assert!(stdout(&o).contains("signer = "), "{:?}", stdout(&o));
+    // `keygen` draws entropy from /dev/urandom — Unix only; elsewhere the
+    // documented fallback is writing 32 bytes as hex yourself.
+    #[cfg(unix)]
+    {
+        let o = fz(&["keygen", key]);
+        assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+        assert!(stdout(&o).contains("signer = "), "{:?}", stdout(&o));
+    }
+    #[cfg(not(unix))]
+    {
+        assert_eq!(fz(&["keygen", key]).status.code(), Some(2));
+        std::fs::write(&key_path, format!("{}\n", "42".repeat(32))).unwrap();
+    }
     let o = fz(&["sign", dict, "--key", key]);
     assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
     let signed = std::fs::read_to_string(dict).unwrap();
