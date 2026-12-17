@@ -2,7 +2,7 @@
 
 All notable changes to FlightZen. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## [0.5.0] - 2026-12-18
 
 ### Fixed
 
@@ -14,6 +14,7 @@ All notable changes to FlightZen. The format follows [Keep a Changelog](https://
 - **FZ025: padding inside `[[type]]` warns.** A gap between `[[type]]` members (or `size_bits` tail padding) has no XTCE form — aggregate members are sequential — so `gen --target xtce`/`xtce13` would silently collapse it and shift every later member's wire offset. Lint now warns; pad with an explicit member (see `fixtures/parity/records`). FZ024 was also added to the rule tables in code and docs.
 - **Parity coverage: conditional scalar inside a record array.** `fixtures/parity/records` grew `w i8 if "x > 0"` inside `Vec3` — a gate that travels with each `Vec3[2]` element and the nested `state.pos` instance. The four-packet capture covers every combination (pos present/absent, `w` decoded/skipped in each track element and inside present `pos`), held to Rust + generated C + generated Python + XTCE 1.2/1.3 re-import.
 
+- **`docs/why-flightzen.md`**: the pain-first positioning page — each flat-sat/integration failure mode (bit overlap found in test, ICDs drifting apart, "did this change break the wire format", 2am hex dumps, by-eye ICD review, untested packet boundary) mapped to the surface that catches it, bounded by `claims.md`.
 - **`docs/landscape.md`**: a documented competitive analysis — the surveyed tools (CCSDSPy, space-packet-parser, Yamcs, COSMOS, AMPCS/TTS, Hermes, and the ACSS/TTCP ops-system tier), what each was verified to do, where FlightZen's dictionary-governance niche is uncontested, and the honest gaps (no live link processing, no flight heritage, the XTCE aggregate-padding boundary). Versions and assessment depth are stated per tool.
 - **`flightzen init`**: scaffolds a starter dictionary — `[mission]` block (name, version, endianness, optional `--spacecraft-id`, CUC time code) plus `--packet NAME=APID` / `--command NAME=APID` stubs — so a new mission starts from a lint-clean file instead of a blank page. Refuses to overwrite without `--force`; packet stubs carry a placeholder `flags` field since an empty data field fails lint (FZ004). Documented in `docs/getting-started.md`, `docs/dictionary-format.md` and the man page; completions cover all four shells.
 
