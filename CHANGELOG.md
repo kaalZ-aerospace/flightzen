@@ -4,6 +4,10 @@ All notable changes to FlightZen. The format follows [Keep a Changelog](https://
 
 ## Unreleased
 
+### Fixed
+
+- **Generated Python `eng()` no longer crashes on absent conditional record members.** A `[[type]]` member gated by `if` (e.g. `pos Vec3` inside `State`) decodes to `None`, but `eng()` dereferenced it unconditionally — `NoneType has no attribute 'x'`. `eng_leaves` now tracks every conditional ancestor (record members *and* conditional arrays), so `eng()` emits `None`-safe expressions for the whole gated subtree.
+
 ### Added
 
 - **`flightzen init`**: scaffolds a starter dictionary — `[mission]` block (name, version, endianness, optional `--spacecraft-id`, CUC time code) plus `--packet NAME=APID` / `--command NAME=APID` stubs — so a new mission starts from a lint-clean file instead of a blank page. Refuses to overwrite without `--force`; packet stubs carry a placeholder `flags` field since an empty data field fails lint (FZ004). Documented in `docs/getting-started.md`, `docs/dictionary-format.md` and the man page; completions cover all four shells.

@@ -314,8 +314,11 @@ pub(crate) struct EngLeaf<'d> {
     pub calibration_name: Option<&'d str>,
     pub unit: Option<&'d str>,
     pub enumeration: &'d [EnumEntry],
-    /// The leaf carries an `if` — its value is `None` when absent.
-    pub conditional: bool,
+    /// Access paths (same `{iK}` template space as `access`) that must each
+    /// be non-`None` for the leaf to be present — every conditional record
+    /// ancestor, outermost first, then the leaf's own member path when the
+    /// leaf field itself carries `if`. Empty when unconditionally present.
+    pub guards: Vec<String>,
 }
 
 /// Flattens a record member's eng surface: every scalar leaf that can
@@ -339,6 +342,7 @@ pub(crate) fn eng_leaves<'d>(
     en: Endianness,
     depth: usize,
     names_of: &dyn Fn(&'d NamedType) -> Vec<String>,
+    guards: &mut Vec<String>,
     out: &mut Vec<EngLeaf<'d>>,
 ) -> usize {
     if ty == DataType::Record {
@@ -350,11 +354,22 @@ pub(crate) fn eng_leaves<'d>(
         let mut max = depth;
         for (i, lf) in nt.fields.iter().enumerate() {
             let fname = names.get(i).map_or(lf.name.as_str(), String::as_str);
-            let mut sub = format!("{base}.{fname}");
+            // The member's own path — for a record array this is the
+            // container (`self.f.items`), which is what `if` makes
+            // Optional; element paths get the `[{iK}]` slot below.
+            let member_path = format!("{base}.{fname}");
+            let mut sub = member_path.clone();
             let mut sub_depth = depth;
             if lf.ty == DataType::Record && lf.type_ref.as_ref().is_some_and(|t| t.count > 1) {
                 sub = format!("{sub}[{{i{depth}}}]");
                 sub_depth += 1;
+            }
+            // A conditional record member gates every leaf below it; the
+            // guard is its member path. Scalar leaves carry their own
+            // `if` at emission instead.
+            let gated = lf.if_.is_some() && lf.ty == DataType::Record;
+            if gated {
+                guards.push(member_path);
             }
             max = max.max(eng_leaves(
                 d,
@@ -367,8 +382,12 @@ pub(crate) fn eng_leaves<'d>(
                 lf.endianness.unwrap_or(en),
                 sub_depth,
                 names_of,
+                guards,
                 out,
             ));
+            if gated {
+                guards.pop();
+            }
         }
         return max;
     }
@@ -383,6 +402,10 @@ pub(crate) fn eng_leaves<'d>(
         DataType::Array(..) => format!("{base}[{{i{depth}}}]"),
         _ => base.to_string(),
     };
+    let mut leaf_guards = guards.clone();
+    if f.is_some_and(|f| f.if_.is_some()) {
+        leaf_guards.push(base.to_string());
+    }
     out.push(EngLeaf {
         suffix: suffix.to_string(),
         dotted: dotted.to_string(),
@@ -392,7 +415,7 @@ pub(crate) fn eng_leaves<'d>(
         calibration_name: f.and_then(|f| cal_name(&f.calibration)),
         unit: f.and_then(|f| f.unit.as_deref()),
         enumeration: f.map(|f| f.enumeration.as_slice()).unwrap_or(&[]),
-        conditional: f.is_some_and(|f| f.if_.is_some()),
+        guards: leaf_guards,
     });
     leaf_depth
 }

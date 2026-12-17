@@ -1595,6 +1595,7 @@ fn emit_record_eng(
     unit_ty: &BTreeMap<String, String>,
 ) {
     let mut leaves = Vec::new();
+    let mut guards = Vec::new();
     // An array member's own element index is `i0` in the access path.
     let is_array = it.length.is_some() || it.type_ref.is_some_and(|t| t.count > 1);
     let base = if is_array {
@@ -1614,6 +1615,7 @@ fn emit_record_eng(
         it.endianness,
         depth,
         &|nt| type_member_names(nt),
+        &mut guards,
         &mut leaves,
     );
     let mut fnames = BTreeSet::new();

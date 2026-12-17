@@ -755,3 +755,52 @@ fn units_are_types_in_generated_code() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// A conditional `[[type]]` member's leaves must not crash `eng()` when
+/// the gate is closed — the generated module emits `None` for them, and
+/// real values when it opens.
+#[test]
+fn python_eng_survives_absent_conditional_record() {
+    let d = dict::from_str(
+        "[mission]\nname = \"sat\"\nversion = \"1.0.0\"\n\n\
+         [[type]]\nname = \"Vec3\"\n\n\
+         [[type.field]]\nname = \"x\"\noffset_bits = 0\ntype = \"i16\"\n\n\
+         [[type.field]]\nname = \"y\"\noffset_bits = 16\ntype = \"i16\"\n\n\
+         [[type.field]]\nname = \"z\"\noffset_bits = 32\ntype = \"i16\"\n\n\
+         [[type]]\nname = \"State\"\n\n\
+         [[type.field]]\nname = \"mode\"\noffset_bits = 0\ntype = \"u8\"\n\n\
+         [[type.field]]\nname = \"pos\"\noffset_bits = 8\ntype = \"Vec3\"\nif = \"mode == 1\"\n\n\
+         [[packet]]\nname = \"nav\"\napid = 0x60\nsecondary_header = \"none\"\n\n\
+         [[packet.field]]\nname = \"state\"\noffset_bits = 0\ntype = \"State\"\n",
+    )
+    .unwrap();
+    assert_eq!(lint::error_count(&lint::lint(&d)), 0);
+    let py = python::generate(&d);
+    if !have("python3", "--version") {
+        eprintln!("skipped: no `python3` on PATH");
+        return;
+    }
+    let dir = scratch("cond-rec-py");
+    std::fs::write(dir.join("m.py"), &py).unwrap();
+    // mode=0 -> pos absent (the record's span is fixed — the gate only
+    // controls decoding); mode=1 -> pos present. Both packets carry the
+    // full 7-octet record span.
+    let script = "import sys\nsys.path.insert(0, sys.argv[1])\nimport m\n\
+        p = m.Nav.decode(bytes(7))\n\
+        e = p.eng()\n\
+        assert e['state.pos.x'] is None and e['state.pos.y'] is None and e['state.pos.z'] is None, e\n\
+        p = m.Nav.decode(bytes([1, 1, 2, 3, 4, 5, 6]))\n\
+        e = p.eng()\n\
+        assert e['state.pos.x'] == 258.0 and e['state.pos.z'] == 1286.0, e\n\
+        print('ok')";
+    let out = Command::new("python3")
+        .args(["-I", "-c", script, dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
