@@ -140,7 +140,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: cargo install flightzen --git https://github.com/kaalZ-aerospace/flightzen --tag v0.4.0 --locked
+      - run: cargo install flightzen --git https://github.com/kaalZ-aerospace/flightzen --tag v0.5.0 --locked
       - run: |
           flightzen lint mission.flightzen --deny-warnings
           flightzen gen mission.flightzen --target xtce -o mission-xtce.xml

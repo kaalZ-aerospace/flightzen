@@ -1,6 +1,6 @@
 {
   "name": "flightzen",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Spacecraft packet dictionaries as code: lint, decode, diff, explain and generate CCSDS packets — the flightzen-core WASM build with a small JS API and CLI.",
   "license": "Apache-2.0",
   "type": "module",
