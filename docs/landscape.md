@@ -27,6 +27,8 @@ documentation and source metadata. Versions surveyed:
 | OpenC3 COSMOS | 7.6.0 | Builder License (non-OSI) | docs |
 | NASA Hermes | 5.0.8 | Apache-2.0 | docs |
 | AMPCS dict schemas | R8.9 | MIT | docs + metadata |
+| ISRO TTCP | TT-105 datasheet | in-house (URSC/SCG) | docs + secondary sources |
+| ISRO ACSS | GSAW 2010 + papers | in-house (ISAC/SCG) | docs + secondary sources |
 
 "Gap vs FlightZen" below means *capability FlightZen has that the tool
 does not*, verified or documented — not a judgement of the tool's own
@@ -139,34 +141,53 @@ directly — `flightzen import` on an FPP dictionary produces the same
 channel/packet definitions Hermes consumes, plus the governance layer
 Hermes lacks.
 
-### ACSS and TTCP (ISRO-referenced ops systems)
+### ACSS and TTCP (ISRO ops systems, researched)
 
 Named in programme discussions as systems used for spacecraft testing,
-telemetry processing and validation. Public detail is thin — treat the
-following as a **layer analysis, not a feature comparison**:
+telemetry processing and validation. Sources: the URSC TT-105 product
+sheet, Space India (Jan–Jun 2017), the GSAW 2010 ACSS presentation,
+and the IJERT/IJAREEIE/IJRITCC papers from SCG authors — secondary
+sources, no hands-on. What they actually are:
 
-- **TTCP** (Telemetry, Tracking & Command Processor) is a
-  ground-segment function: frame sync, demultiplexing, packet
-  extraction, display/control — the same tier as Yamcs/COSMOS/MGSS.
-- **ACSS** sits in the spacecraft/ground software stack for control
-  and surveillance — again an operations system, not a dictionary
-  authoring tool.
+- **TTCP** (Telemetry & Telecommand Processor) is an **FPGA baseband
+  unit** built by the Spacecraft Checkout Group (SCG) at URSC for
+  Integrated Spacecraft Testing — an indigenous replacement for
+  imported TT&C equipment. TM side: configurable frame sync, VCID
+  processing, de-randomizer, CRC, Viterbi and Turbo decode at 70 MHz
+  IF or PCM. TC side: PM/FM carrier, PSK/FSK subcarrier, **COP-BD, BC
+  and AD**, carrier sweep, CLTU generation, IRIG timestamping, TCP/IP
+  distribution to up to 16 clients. It is configurable for **both
+  CCSDS and "ISRO formats"** — national missions fly an ISRO-proprietary
+  TM/TC layout; interplanetary missions fly CCSDS.
+- **ACSS** (Automated Checkout System Software) is the
+  parameter-processing tier above it: a set of real-time, offline and
+  support packages on the Spacecraft Checkout Computer (Linux) —
+  multi-stream/multi-format data acquisition, commanding, archive and
+  playback, page displays and plots, test-procedure execution in the
+  in-house **Checkout Command Language (CCL)**. Its mission dictionary
+  is the **"standard database for TM, TC and configuration" — a MySQL
+  relational schema** (~20,000 TM/TC/ground parameters per spacecraft),
+  loaded into shared memory by a `DBLoader` component for real-time
+  tasks. The schema is proprietary and unpublished.
 
-Both consume packet definitions exactly as Yamcs consumes XTCE or
-COSMOS consumes `cmd_tlm/`. **FlightZen does not replace them and
-should not be positioned against them.** The relevant relationship:
+**The dictionary-format question, answered:** TTCP consumes link-layer
+configuration (frame sync patterns, VCIDs, coding, COP parameters), not
+a parameter dictionary — the question does not apply at that layer.
+ACSS consumes a **relational database, not a document** — XTCE does not
+enter the picture; feeding it means emitting table rows against an
+internal schema that is not public. There is no Yamcs-style "drop an
+XTCE file in" interop path.
 
-- If their packet databases originate in spreadsheets, ICDs, EDS or
-  FPP, FlightZen is the tool that makes those definitions *correct and
-  governed* before they reach the ops system — lint in CI, semver diff
-  on change, `verify` on recorded captures.
-- FlightZen emits **XTCE 1.2/1.3**, the most widely consumed
-  dictionary export in this landscape (Yamcs, COSMOS, space-packet-
-  parser all read it), plus C and Python decoders for test and
-  on-board-adjacent tooling.
-- If ACSS/TTCP consume a bespoke ISRO-internal dictionary format, the
-  actionable gap is an importer for that format — worth confirming
-  what the format actually is before scoping it.
+**FlightZen's realistic position** is upstream of both: ISRO-format and
+CCSDS-format missions alike maintain packet definitions in spreadsheets
+and ICDs *before* they reach the ACSS database. FlightZen governs that
+artifact — `lint` in CI, semver `diff`, `verify` on recorded captures —
+and could emit ACSS table rows if the schema were disclosed. Until
+then the relationship is the same as with any ops system: governance in
+front, not competition inside.
+
+**FlightZen does not replace them and should not be positioned against
+them.**
 
 ## Where FlightZen stands
 
@@ -244,9 +265,10 @@ for the pain-first version of this argument.
 - Adoption evidence: a programme ICD run through `import` → `lint` →
   `diff` → `verify` end-to-end. Until then "uncontested niche" and
   "unproven demand" are both true.
-- An ISRO/ACSS-class dictionary format becoming a documented import
-  target — would convert the ACSS/TTCP section from layer analysis to
-  concrete interop.
+- The ACSS MySQL schema becoming accessible — the dictionary format is
+  now documented (relational tables, proprietary schema); an
+  `import`/export path for it would convert the section above from
+  upstream-governance positioning to concrete interop.
 
 ## Evidence index
 
