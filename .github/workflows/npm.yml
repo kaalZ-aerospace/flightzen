@@ -29,7 +29,11 @@ jobs:
     runs-on: ubuntu-latest
     environment: npm
     steps:
+      # Build the wasm from the tag being published, not main HEAD — a main
+      # build labels post-release code with the tag's version.
       - uses: actions/checkout@v4
+        with:
+          ref: v${{ inputs.tag }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
