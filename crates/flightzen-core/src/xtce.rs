@@ -56,7 +56,7 @@
 use crate::icd::Imported;
 use crate::model::*;
 use crate::xml::{self, Element};
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -1539,15 +1539,9 @@ fn build_types(d: &Defs<'_>, mission_en: Endianness, cx: &mut Ctx) -> Vec<NamedT
         .collect();
     aggs.sort_by(|a, b| a.0.cmp(b.0));
     let mut out = Vec::new();
-    let mut seen = BTreeSet::new();
+    let mut seen: BTreeMap<String, Vec<Field>> = BTreeMap::new();
     for (xtce_name, ty) in aggs {
         let dict_name = agg_dict_name(xtce_name);
-        if !seen.insert(dict_name.clone()) {
-            cx.note(format!(
-                "type `{dict_name}` is defined by more than one aggregate; the first is used"
-            ));
-            continue;
-        }
         let members = ty.record.clone().unwrap_or_default();
         let what = format!("type `{xtce_name}`");
         let mut fields = Vec::new();
@@ -1564,6 +1558,19 @@ fn build_types(d: &Defs<'_>, mission_en: Endianness, cx: &mut Ctx) -> Vec<NamedT
                 )),
             }
         }
+        // A shared name across the parameter and argument type sets (our
+        // own export emits `fz_Agg_*` on both sides) is unambiguous when
+        // the members agree — keep the first silently, note only a real
+        // conflict.
+        if let Some(first) = seen.get(&dict_name) {
+            if *first != fields {
+                cx.note(format!(
+                    "type `{dict_name}` is defined by more than one aggregate; the first is used"
+                ));
+            }
+            continue;
+        }
+        seen.insert(dict_name.clone(), fields.clone());
         out.push(NamedType {
             name: dict_name,
             fields,

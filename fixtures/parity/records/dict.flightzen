@@ -27,6 +27,13 @@ name = "Vec3"
   name = "z"
   offset_bits = 32
   type = "i16"
+  # Conditional scalar inside a record: decodes only when this record
+  # instance's `x` is positive — the gate travels with each element.
+  [[type.field]]
+  name = "w"
+  offset_bits = 48
+  type = "i8"
+  if = "x > 0"
 
 [[type]]
 name = "State"
@@ -56,11 +63,11 @@ secondary_header = "none"
   type = "State"
   [[packet.field]]
   name = "track"
-  offset_bits = 56
+  offset_bits = 64
   type = "Vec3[2]"
   [[packet.field]]
   name = "blob"
-  offset_bits = 152
+  offset_bits = 176
   type = "bytes[4]"
 
 [[command]]
