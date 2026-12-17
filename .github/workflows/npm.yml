@@ -38,6 +38,10 @@ jobs:
           node-version: 24
           # npm >= 11.5.1 for trusted publishing; node 24 bundles it
           # (node 22 ships npm 10 and the publish fails ENEEDAUTH).
+      - name: Pin npm CLI for trusted publishing
+        run: |
+          npm install -g "npm@^11.15.0"
+          npm --version
       - name: Set the published version
         run: |
           cd npm
