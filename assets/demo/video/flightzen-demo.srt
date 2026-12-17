@@ -1,0 +1,140 @@
+1
+00:00:01,900 --> 00:00:08,400
+In September 1999, NASA's Mars Climate Orbiter
+burned up in the Martian sky.
+
+2
+00:00:08,400 --> 00:00:13,300
+Three hundred and twenty-seven million dollars — gone.
+
+3
+00:00:13,300 --> 00:00:19,500
+The cause wasn't a broken engine, or a software bug.
+
+4
+00:00:19,500 --> 00:00:26,100
+It was a data dictionary — one team's numbers meant pounds,
+the other's meant newtons.
+
+5
+00:00:26,100 --> 00:00:29,900
+A tiny definition error, invisible for nine months —
+right up until it couldn't be fixed.
+
+6
+00:00:30,980 --> 00:00:38,880
+Meet Reena — flight software lead on a six-person CubeSat team.
+Launch is in twelve days.
+
+7
+00:00:38,880 --> 00:00:50,580
+Her spacecraft speaks in packets — thousands of bytes home every orbit.
+Every single bit is defined in one document: the packet dictionary.
+
+8
+00:00:51,580 --> 00:00:57,180
+Most teams keep that dictionary in a spreadsheet.
+Reena's was on version twenty-three.
+
+9
+00:00:57,180 --> 00:01:02,780
+Final. …Actually final.
+
+10
+00:01:02,780 --> 00:01:08,080
+Last night a teammate updated it — and moved one field
+sixteen bits to the left. Nobody noticed.
+
+11
+00:01:08,080 --> 00:01:10,080
+Spreadsheets never do.
+
+12
+00:01:10,080 --> 00:01:17,480
+On most missions you find out in orbit — when the battery
+telemetry reads garbage and nobody knows why.
+
+13
+00:01:18,500 --> 00:01:21,800
+But this team keeps their dictionary as code.
+
+14
+00:01:21,800 --> 00:01:28,900
+So the moment that change opened a pull request,
+FlightZen's CI gate said no.
+
+15
+00:01:28,900 --> 00:01:35,300
+BREAKING — battery state-of-charge moved
+from bit forty-eight to bit thirty-two.
+
+16
+00:01:35,300 --> 00:01:38,800
+In orbit, that's dead batteries and silence.
+
+17
+00:01:38,800 --> 00:01:43,500
+Here? It's a thirty-second fix — and a cup of coffee.
+
+18
+00:01:43,500 --> 00:01:47,000
+Caught on the ground — where mistakes are cheap.
+
+19
+00:01:48,060 --> 00:01:51,960
+FlightZen is the toolkit behind that moment.
+
+20
+00:01:51,960 --> 00:02:02,860
+It lints your dictionary for what spreadsheets can't see —
+overlapping fields, colliding addresses, impossible lengths, missing units.
+
+21
+00:02:02,860 --> 00:02:06,960
+Paste it any hex, and it explains every bit.
+
+22
+00:02:06,960 --> 00:02:18,060
+Feed it real telemetry and it decodes every packet —
+flagging CRC failures and sequence gaps in place.
+
+23
+00:02:18,060 --> 00:02:30,460
+It imports what you already have — spreadsheets, XTCE,
+cFS EDS, F Prime, even the C headers your firmware compiles.
+
+24
+00:02:30,460 --> 00:02:38,360
+And it generates the decoder your flight code actually flies —
+bit-for-bit identical, on every machine, every time.
+
+25
+00:02:39,380 --> 00:02:46,580
+Twelve days later, the rocket cleared the tower.
+
+26
+00:02:46,580 --> 00:02:54,380
+First beacon came in at oh-nine-forty.
+Every byte landed where the dictionary said it should.
+
+27
+00:02:54,380 --> 00:02:59,380
+No alarms. No two-AM war room.
+
+28
+00:02:59,380 --> 00:03:03,080
+Reena finished her coffee while it was still hot.
+That is what calm sounds like.
+
+29
+00:03:03,660 --> 00:03:09,410
+FlightZen — spacecraft packet dictionaries as code.
+
+30
+00:03:09,410 --> 00:03:15,360
+Lint it.  Diff it.  Gate it in CI.
+
+31
+00:03:15,360 --> 00:03:20,160
+Catch it on the ground —
+so nothing surprises you in orbit.

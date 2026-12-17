@@ -1,0 +1,46 @@
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+WrapStyle: 0
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name,Fontname,Fontsize,PrimaryColour,BackColour,OutlineColour,Bold,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding
+Style: Cap,JetBrains Mono,40,&H00F4F6F8,&H78101010,&H00000000,-1,3,0,0,2,90,90,86,1
+
+[Events]
+Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
+Dialogue: 0,0:00:01.90,0:00:08.40,Cap,,0,0,0,,In September 1999, NASA's Mars Climate Orbiter\Nburned up in the Martian sky.
+Dialogue: 0,0:00:08.40,0:00:13.30,Cap,,0,0,0,,Three hundred and twenty-seven million dollars — gone.
+Dialogue: 0,0:00:13.30,0:00:19.50,Cap,,0,0,0,,The cause wasn't a broken engine, or a software bug.
+Dialogue: 0,0:00:19.50,0:00:26.10,Cap,,0,0,0,,It was a data dictionary — one team's numbers meant pounds,\Nthe other's meant newtons.
+Dialogue: 0,0:00:26.10,0:00:29.90,Cap,,0,0,0,,A tiny definition error, invisible for nine months —\Nright up until it couldn't be fixed.
+Dialogue: 0,0:00:29.38,0:00:37.28,Cap,,0,0,0,,Meet Maya — flight software lead on a six-person CubeSat team.\NLaunch is in twelve days.
+Dialogue: 0,0:00:37.28,0:00:48.98,Cap,,0,0,0,,Her spacecraft speaks in packets — thousands of bytes home every orbit.\NEvery single bit is defined in one document: the packet dictionary.
+Dialogue: 0,0:00:48.38,0:00:53.98,Cap,,0,0,0,,Most teams keep that dictionary in a spreadsheet.\NMaya's was on version twenty-three.
+Dialogue: 0,0:00:53.98,0:00:59.58,Cap,,0,0,0,,Final. …Actually final.
+Dialogue: 0,0:00:59.58,0:01:04.88,Cap,,0,0,0,,Last night a teammate updated it — and moved one field\Nsixteen bits to the left. Nobody noticed.
+Dialogue: 0,0:01:04.88,0:01:06.88,Cap,,0,0,0,,Spreadsheets never do.
+Dialogue: 0,0:01:06.88,0:01:14.28,Cap,,0,0,0,,On most missions you find out in orbit — when the battery\Ntelemetry reads garbage and nobody knows why.
+Dialogue: 1,0:00:48.98,0:00:56.78,Cap,,0,0,0,,{\pos(960,120)\fs34\c&HFFFFFF\3c&HCC101010}ICD_FINAL_v23_ACTUALLY_FINAL(2).xlsx
+Dialogue: 1,0:00:58.58,0:01:10.38,Cap,,0,0,0,,{\pos(1390,190)\fs32\c&HFFFFFF\3c&HCC101010}Dev · 2:14 AM — "merged the icd update"
+Dialogue: 0,0:01:13.70,0:01:17.00,Cap,,0,0,0,,But this team keeps their dictionary as code.
+Dialogue: 0,0:01:17.00,0:01:24.10,Cap,,0,0,0,,So the moment that change opened a pull request,\NFlightZen's CI gate said no.
+Dialogue: 0,0:01:24.10,0:01:30.50,Cap,,0,0,0,,BREAKING — battery state-of-charge moved\Nfrom bit forty-eight to bit thirty-two.
+Dialogue: 0,0:01:30.50,0:01:34.00,Cap,,0,0,0,,In orbit, that's dead batteries and silence.
+Dialogue: 0,0:01:34.00,0:01:38.70,Cap,,0,0,0,,Here? It's a thirty-second fix — and a cup of coffee.
+Dialogue: 0,0:01:38.70,0:01:42.20,Cap,,0,0,0,,Caught on the ground — where mistakes are cheap.
+Dialogue: 0,0:01:41.66,0:01:45.56,Cap,,0,0,0,,FlightZen is the toolkit behind that moment.
+Dialogue: 0,0:01:45.56,0:01:56.46,Cap,,0,0,0,,It lints your dictionary for what spreadsheets can't see —\Noverlapping fields, colliding addresses, impossible lengths, missing units.
+Dialogue: 0,0:01:56.46,0:02:00.56,Cap,,0,0,0,,Paste it any hex, and it explains every bit.
+Dialogue: 0,0:02:00.56,0:02:11.66,Cap,,0,0,0,,Feed it real telemetry and it decodes every packet —\Nflagging CRC failures and sequence gaps in place.
+Dialogue: 0,0:02:11.66,0:02:24.06,Cap,,0,0,0,,It imports what you already have — spreadsheets, XTCE,\NcFS EDS, F Prime, even the C headers your firmware compiles.
+Dialogue: 0,0:02:24.06,0:02:31.96,Cap,,0,0,0,,And it generates the decoder your flight code actually flies —\Nbit-for-bit identical, on every machine, every time.
+Dialogue: 0,0:02:31.38,0:02:38.63,Cap,,0,0,0,,Twelve days later, the rocket cleared the tower.
+Dialogue: 0,0:02:38.63,0:02:46.88,Cap,,0,0,0,,First beacon came in at oh-nine-forty.\NEvery byte landed where the dictionary said it should.
+Dialogue: 0,0:02:46.88,0:02:51.48,Cap,,0,0,0,,No alarms. No two-AM war room.
+Dialogue: 0,0:02:51.48,0:02:54.58,Cap,,0,0,0,,Maya finished her coffee while it was still hot.\NThat is what calm sounds like.
+Dialogue: 0,0:02:54.06,0:02:59.81,Cap,,0,0,0,,FlightZen — spacecraft packet dictionaries as code.
+Dialogue: 0,0:02:59.81,0:03:05.76,Cap,,0,0,0,,Lint it.  Diff it.  Gate it in CI.
+Dialogue: 0,0:03:05.76,0:03:10.56,Cap,,0,0,0,,Catch it on the ground —\Nso nothing surprises you in orbit.
