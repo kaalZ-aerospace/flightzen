@@ -93,7 +93,9 @@ is cheap to test before hardware exists.
   operations loop, and does not replace Yamcs, COSMOS or a bespoke MCC.
   It is the layer *before* them: dictionary governance, verification
   and decoder generation. If your ground segment consumes XTCE, FlightZen
-  emits it.
+  emits it. How that positioning holds up against the surveyed tools —
+  including ISRO-referenced systems like ACSS and TTCP — is analysed in
+  [landscape.md](landscape.md).
 - **No flight heritage is claimed.** The format lineage — CCSDS,
   cFE/cFS, F Prime, PUS-C — is documented in
   [heritage.md](heritage.md) as format-level compatibility, not flown
