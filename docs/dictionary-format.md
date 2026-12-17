@@ -317,6 +317,8 @@ Run `flightzen rules` for the list. Codes are stable.
 | FZ021 | Unit outside the vocabulary, a `length` count with a physical unit, or a derived member whose declared unit or `+`/`-` operands disagree dimensionally |
 | FZ022 | `[signature]` does not verify — the dictionary was edited after signing |
 | FZ023 | `.`, `[` or `]` in a member, type or argument name — also a dictionary load error |
+| FZ024 | Invalid `[[type]]` or record member: unknown/missing type reference, `length`/`expr`/`terminator`/unit/limits inside a type, or an unreferenced type |
+| FZ025 | Padding inside a `[[type]]`: a gap between members or `size_bits` tail padding cannot be expressed in an XTCE aggregate — pad with an explicit member (warning) |
 
 ## Versioning: `flightzen diff`
 

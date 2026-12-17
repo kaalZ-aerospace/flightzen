@@ -30,6 +30,7 @@ Every member becomes a `Parameter`/`Argument`, a `*ParameterType`/
 | `id` | `Comparison` restriction (TM) / `ArgumentAssignment` (TC) on the named member |
 | `length = "<member>"` | `FlightZen:length` ancillary on the member — plus, in **1.3 only**, the native form where the wire semantics coincide: `EndingIndex/DynamicValue` (`count - 1` of an instance ref) for a last-member array, `Variable` encoding (`maxSizeInBits`, `8 * count` buffer, `TerminationChar 00`) for a last-member string. Interior variable members keep `Fixed` — XTCE's dynamic forms declare the span absent, which is only true for the last member — and `length = "packet"` has no XTCE form; it is ancillary only. An array's cap rides `FlightZen:cap` whenever the native `DynamicValue` is emitted |
 | `if = "<member> <op> <int>"` | `FlightZen:if` ancillary on the member — plus native `IncludeCondition`/`MatchCriteria`/`Comparison` (raw value only) when the member is last on the wire, since `IncludeCondition` declares the span absent |
+| `type = "Name"` on a member / `[[type]]` | `AggregateParameterType`/`AggregateArgumentType` named `fz_Agg_<name>` (emitted once per side — parameter-side and argument-side aggregates share the name, and the importer dedups identical definitions silently). A record array becomes `ArrayParameterType`/`ArrayArgumentType` whose `arrayTypeRef` is the aggregate; a bare record references it directly. Members inside an aggregate are **sequential** — XTCE has no intra-aggregate location, so a gap between `[[type]]` members or `size_bits` tail padding would change the wire layout; lint FZ025 warns and the fix is an explicit pad member (see `fixtures/parity/records`) |
 | `expr` | `FlightZen:expr` ancillary on the parameter (the expression text), `FlightZen:derived` ancillary on the container (`index⇥name` placement lines so declaration order round-trips). The member has no entry |
 | Names XTCE cannot spell | `FlightZen:name` ancillary |
 | `[mission]` | `SpaceSystem@name`, `Header@version`; secondary headers ride base containers and restrictions (`pus_tm_v2`/`pus_tc_v2` when the time code is known). The onboard time code itself has no XTCE form — pass `--cuc`/`--epoch` on import |
@@ -76,6 +77,11 @@ The member drops out; everything else is unaffected.
 - Malformed `FlightZen:*` ancillary lines (`enum` entries, `derived`
   placement lines) — dropped, never guessed.
 - Duplicate names across nested `SpaceSystem`s — the first wins.
+- A `[[type]]`-shaped aggregate declared identically in the parameter
+  and argument type sets (our own `fz_Agg_*` export does this) — the
+  definitions agree, so the first is kept without a note; genuinely
+  different aggregates under one name still note `defined by more than
+  one aggregate`.
 - A non-semver `Header@version` becomes `0.1.0` with a note.
 
 ### Hard error — the import fails

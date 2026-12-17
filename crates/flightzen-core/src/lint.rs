@@ -116,6 +116,14 @@ pub const RULES: &[(&str, &str)] = &[
         "FZ022",
         "invalid `[signature]`: the dictionary's canonical form does not verify under the embedded Ed25519 signature",
     ),
+    (
+        "FZ024",
+        "invalid `[[type]]` or record member: unknown or missing type reference, a `length`/`expr`/`terminator`/unit/limits member inside a type, or an unreferenced type",
+    ),
+    (
+        "FZ025",
+        "padding inside a `[[type]]`: gaps between members or declared tail padding cannot be expressed in an XTCE aggregate — pad with an explicit member",
+    ),
 ];
 
 /// FZ016: `id` must name an unsigned integer field/argument of the same
@@ -1574,6 +1582,42 @@ fn types(cx: &mut Ctx<'_>) {
                 )
             }),
         );
+        // FZ025: gaps between members (and `size_bits` tail padding) are
+        // legal wire layout but cannot survive XTCE — aggregate members
+        // are sequential and carry no location. Warn so a dictionary
+        // headed for export pads with an explicit member instead.
+        let mut order: Vec<&Field> = t.fields.iter().collect();
+        order.sort_by_key(|f| f.offset_bits);
+        let mut cursor = 0u64;
+        let mut end = 0u64;
+        for f in order {
+            if u64::from(f.offset_bits) > cursor {
+                cx.warn(
+                    "FZ025",
+                    &format!("{path}.field[{}]", f.name),
+                    format!(
+                        "member starts at bit {}, leaving a {}-bit gap — XTCE aggregates are sequential and lose it; pad with an explicit member",
+                        f.offset_bits,
+                        u64::from(f.offset_bits) - cursor
+                    ),
+                );
+            }
+            let e = u64::from(f.offset_bits) + cx.d.member_bits(f.ty, f.type_ref.as_ref());
+            cursor = cursor.max(e);
+            end = end.max(e);
+        }
+        if let Some(sb) = t.size_bits {
+            if sb > end {
+                cx.warn(
+                    "FZ025",
+                    &path,
+                    format!(
+                        "`size_bits` {sb} pads {} bit(s) past the last member — XTCE aggregates are sequential and lose it; pad with an explicit member",
+                        sb - end
+                    ),
+                );
+            }
+        }
     }
     // A `[[type]]` nothing references is dead weight — warn, don't error.
     let mut used = BTreeMap::new();
@@ -2336,6 +2380,85 @@ apid = 0x50
         assert!(
             got.iter()
                 .any(|(c, _, p)| *c == "FZ018" && p.ends_with("[v]")),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn type_member_gaps_warn_for_xtce() {
+        // A gap inside `[[type]]` is legal wire layout but cannot be
+        // expressed in an XTCE aggregate — warn (not error).
+        let case = |type_block: &str| {
+            alloc::format!(
+                "{HEAD}
+{type_block}
+
+[[packet]]
+name = \"P\"
+apid = 0x60
+secondary_header = \"none\"
+  [[packet.field]]
+  name = \"s\"
+  offset_bits = 0
+  type = \"S\"
+"
+            )
+        };
+        let got = codes(&case(
+            r#"[[type]]
+name = "S"
+  [[type.field]]
+  name = "mode"
+  offset_bits = 0
+  type = "u2"
+  [[type.field]]
+  name = "v"
+  offset_bits = 8
+  type = "u16"
+"#,
+        ));
+        assert_eq!(
+            got,
+            [(
+                "FZ025",
+                Severity::Warning,
+                "type[S].field[v]".to_string()
+            )],
+            "{got:?}"
+        );
+        // An explicit pad member is the fix — no finding.
+        let got = codes(&case(
+            r#"[[type]]
+name = "S"
+  [[type.field]]
+  name = "mode"
+  offset_bits = 0
+  type = "u2"
+  [[type.field]]
+  name = "pad"
+  offset_bits = 2
+  type = "u6"
+  [[type.field]]
+  name = "v"
+  offset_bits = 8
+  type = "u16"
+"#,
+        ));
+        assert_eq!(got, [], "{got:?}");
+        // Declared tail padding warns the same way.
+        let got = codes(&case(
+            r#"[[type]]
+name = "S"
+size_bits = 32
+  [[type.field]]
+  name = "v"
+  offset_bits = 0
+  type = "u16"
+"#,
+        ));
+        assert!(
+            got.iter()
+                .any(|(c, _, p)| *c == "FZ025" && *p == "type[S]"),
             "{got:?}"
         );
     }

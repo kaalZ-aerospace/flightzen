@@ -876,3 +876,94 @@ fn covered_surface_imports_clean() {
     let last = pkt.fields.iter().find(|f| f.name == "last").unwrap();
     assert!(last.if_.is_some());
 }
+
+/// One aggregate in each type set under the same `fz_Agg_*` name — the
+/// shape our own export emits.
+fn two_sided_doc(arg_members: &str) -> String {
+    format!(
+        r#"<xtce:SpaceSystem xmlns:xtce="http://www.omg.org/spec/XTCE/20180204" name="B">
+<xtce:TelemetryMetaData>
+<xtce:ParameterTypeSet>
+  <xtce:IntegerParameterType name="fz_U3" signed="false"><xtce:IntegerDataEncoding sizeInBits="3"/></xtce:IntegerParameterType>
+  <xtce:IntegerParameterType name="fz_U1" signed="false"><xtce:IntegerDataEncoding sizeInBits="1"/></xtce:IntegerParameterType>
+  <xtce:IntegerParameterType name="fz_U11" signed="false"><xtce:IntegerDataEncoding sizeInBits="11"/></xtce:IntegerParameterType>
+  <xtce:IntegerParameterType name="fz_U2" signed="false"><xtce:IntegerDataEncoding sizeInBits="2"/></xtce:IntegerParameterType>
+  <xtce:IntegerParameterType name="fz_U14" signed="false"><xtce:IntegerDataEncoding sizeInBits="14"/></xtce:IntegerParameterType>
+  <xtce:IntegerParameterType name="fz_U16" signed="false"><xtce:IntegerDataEncoding sizeInBits="16"/></xtce:IntegerParameterType>
+  <xtce:IntegerParameterType name="i16t" signed="true" sizeInBits="16"><xtce:IntegerDataEncoding sizeInBits="16" encoding="twosComplement"/></xtce:IntegerParameterType>
+  <xtce:AggregateParameterType name="fz_Agg_Vec3"><xtce:MemberList>
+    <xtce:Member name="x" typeRef="i16t"/>
+    <xtce:Member name="y" typeRef="i16t"/>
+  </xtce:MemberList></xtce:AggregateParameterType>
+</xtce:ParameterTypeSet>
+<xtce:ParameterSet>
+  <xtce:Parameter name="ccsds_version" parameterTypeRef="fz_U3"/>
+  <xtce:Parameter name="ccsds_type" parameterTypeRef="fz_U1"/>
+  <xtce:Parameter name="ccsds_sec_hdr_flag" parameterTypeRef="fz_U1"/>
+  <xtce:Parameter name="ccsds_apid" parameterTypeRef="fz_U11"/>
+  <xtce:Parameter name="ccsds_seq_flags" parameterTypeRef="fz_U2"/>
+  <xtce:Parameter name="ccsds_seq_count" parameterTypeRef="fz_U14"/>
+  <xtce:Parameter name="ccsds_length" parameterTypeRef="fz_U16"/>
+  <xtce:Parameter name="pos" parameterTypeRef="fz_Agg_Vec3"/>
+</xtce:ParameterSet>
+<xtce:ContainerSet>
+  <xtce:SequenceContainer name="CCSDS" abstract="true"><xtce:EntryList>
+    <xtce:ParameterRefEntry parameterRef="ccsds_version"/>
+    <xtce:ParameterRefEntry parameterRef="ccsds_type"/>
+    <xtce:ParameterRefEntry parameterRef="ccsds_sec_hdr_flag"/>
+    <xtce:ParameterRefEntry parameterRef="ccsds_apid"/>
+    <xtce:ParameterRefEntry parameterRef="ccsds_seq_flags"/>
+    <xtce:ParameterRefEntry parameterRef="ccsds_seq_count"/>
+    <xtce:ParameterRefEntry parameterRef="ccsds_length"/>
+  </xtce:EntryList></xtce:SequenceContainer>
+  {packet}
+</xtce:ContainerSet>
+</xtce:TelemetryMetaData>
+<xtce:CommandMetaData>
+<xtce:ArgumentTypeSet>
+  <xtce:IntegerArgumentType name="u8a" signed="false" sizeInBits="8"><xtce:IntegerDataEncoding sizeInBits="8" encoding="unsigned"/></xtce:IntegerArgumentType>
+  <xtce:IntegerArgumentType name="i16a" signed="true" sizeInBits="16"><xtce:IntegerDataEncoding sizeInBits="16" encoding="twosComplement"/></xtce:IntegerArgumentType>
+  <xtce:AggregateArgumentType name="fz_Agg_Vec3"><xtce:MemberList>
+    {arg_members}
+  </xtce:MemberList></xtce:AggregateArgumentType>
+</xtce:ArgumentTypeSet>
+<xtce:MetaCommandSet>
+  <xtce:MetaCommand name="C">
+    <xtce:ArgumentList><xtce:Argument name="target" argumentTypeRef="fz_Agg_Vec3"/></xtce:ArgumentList>
+    <xtce:CommandContainer name="CC"><xtce:EntryList>
+      <xtce:ArgumentRefEntry argumentRef="target"/>
+    </xtce:EntryList></xtce:CommandContainer>
+  </xtce:MetaCommand>
+</xtce:MetaCommandSet>
+</xtce:CommandMetaData>
+</xtce:SpaceSystem>"#,
+        packet = packet(r#"<xtce:ParameterRefEntry parameterRef="pos"/>"#)
+    )
+}
+
+#[test]
+fn identical_cross_side_aggregates_dedup_silently() {
+    // Same name, same members (our own export emits `fz_Agg_*` on both
+    // sides): unambiguous, so no note.
+    let text = two_sided_doc(
+        r#"<xtce:Member name="x" typeRef="i16a"/>
+           <xtce:Member name="y" typeRef="i16a"/>"#,
+    );
+    let r = xtce::import(&text, xtce::XtceOptions::default()).unwrap();
+    assert!(
+        !has(&r.notes, "more than one aggregate"),
+        "identical aggregates should dedup silently: {:?}",
+        r.notes
+    );
+    assert_eq!(r.dictionary.types.len(), 1);
+    assert_eq!(r.dictionary.types[0].name, "Vec3");
+    // A real conflict — different members under the shared name — keeps
+    // the note.
+    let text = two_sided_doc(r#"<xtce:Member name="x" typeRef="i16a"/>"#);
+    let r = xtce::import(&text, xtce::XtceOptions::default()).unwrap();
+    assert!(
+        has(&r.notes, "type `Vec3` is defined by more than one aggregate"),
+        "{:?}",
+        r.notes
+    );
+}
