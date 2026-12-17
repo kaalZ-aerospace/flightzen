@@ -2419,11 +2419,7 @@ name = "S"
         ));
         assert_eq!(
             got,
-            [(
-                "FZ025",
-                Severity::Warning,
-                "type[S].field[v]".to_string()
-            )],
+            [("FZ025", Severity::Warning, "type[S].field[v]".to_string())],
             "{got:?}"
         );
         // An explicit pad member is the fix — no finding.
@@ -2457,8 +2453,7 @@ size_bits = 32
 "#,
         ));
         assert!(
-            got.iter()
-                .any(|(c, _, p)| *c == "FZ025" && *p == "type[S]"),
+            got.iter().any(|(c, _, p)| *c == "FZ025" && *p == "type[S]"),
             "{got:?}"
         );
     }

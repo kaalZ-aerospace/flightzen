@@ -962,7 +962,10 @@ fn identical_cross_side_aggregates_dedup_silently() {
     let text = two_sided_doc(r#"<xtce:Member name="x" typeRef="i16a"/>"#);
     let r = xtce::import(&text, xtce::XtceOptions::default()).unwrap();
     assert!(
-        has(&r.notes, "type `Vec3` is defined by more than one aggregate"),
+        has(
+            &r.notes,
+            "type `Vec3` is defined by more than one aggregate"
+        ),
         "{:?}",
         r.notes
     );
