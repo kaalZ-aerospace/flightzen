@@ -21,7 +21,7 @@ use common::{camel, have, scratch};
 use flightzen_core::codegen::{c, python, xtce as gen_xtce};
 use flightzen_core::decode::{Decoder, Definition};
 use flightzen_core::json::{self, Value};
-use flightzen_core::model::{Argument, Field, LenSource};
+use flightzen_core::model::{Argument, Field, LenSource, TypeRef};
 use flightzen_core::report::events_jsonl;
 use flightzen_core::spp::PacketIter;
 use flightzen_core::{dict, hex, lint, verify, xtce, DataType, Dictionary};
@@ -107,6 +107,14 @@ const CASES: &[(&str, Case)] = &[
             golden: include_str!("../../../fixtures/parity/widelen/golden.jsonl"),
         },
     ),
+    (
+        "records",
+        Case {
+            dict: include_str!("../../../fixtures/parity/records/dict.flightzen"),
+            capture: include_str!("../../../fixtures/parity/records/capture.hex"),
+            golden: include_str!("../../../fixtures/parity/records/golden.jsonl"),
+        },
+    ),
 ];
 
 /// One decoded event as the generated-code drivers see it.
@@ -128,14 +136,314 @@ type MemberRow<'d> = (
 struct Route<'d> {
     name: &'d str,
     items: Vec<MemberRow<'d>>,
+    /// Scalar leaves reached through `[[type]]` record members, in
+    /// dictionary order — the member itself emits no row.
+    leaves: Vec<Leaf>,
     /// Application data: the octets after primary + secondary header.
     data: Vec<u8>,
+}
+
+/// The member attributes record-leaf expansion needs, shared by
+/// [`Field`] and [`Argument`].
+trait Mem {
+    fn m_name(&self) -> &str;
+    fn m_tref(&self) -> Option<&TypeRef>;
+    fn m_if(&self) -> bool;
+    fn m_len(&self) -> bool;
+}
+
+impl Mem for Field {
+    fn m_name(&self) -> &str {
+        &self.name
+    }
+    fn m_tref(&self) -> Option<&TypeRef> {
+        self.type_ref.as_ref()
+    }
+    fn m_if(&self) -> bool {
+        self.if_.is_some()
+    }
+    fn m_len(&self) -> bool {
+        self.length.is_some()
+    }
+}
+
+impl Mem for Argument {
+    fn m_name(&self) -> &str {
+        &self.name
+    }
+    fn m_tref(&self) -> Option<&TypeRef> {
+        self.type_ref.as_ref()
+    }
+    fn m_if(&self) -> bool {
+        self.if_.is_some()
+    }
+    fn m_len(&self) -> bool {
+        self.length.is_some()
+    }
+}
+
+/// One scalar leaf under a record member. `path` is relative to the
+/// decoded struct (`state.pos.x`, `track[0].x`); drivers prepend `v.` /
+/// `p.`. `eng_key` is the collapsed dotted form the eng map uses
+/// (`track.x`), indexed once per array dimension in `eng_idx`.
+struct Leaf {
+    key: String,
+    path: String,
+    eng_key: String,
+    eng_idx: Vec<usize>,
+    /// `, 0, 1` — the baked `size_t` arguments for the eng helper.
+    eng_args: String,
+    /// `{t}_{suffix}_eng` suffix when the leaf qualifies for an eng
+    /// helper (calibration, or unit on an unenumerated leaf).
+    eng_suffix: Option<String>,
+    /// The helper returns a `{p}_<unit>` struct — unwrap `.v`.
+    eng_dot: bool,
+    /// Enumerated and uncalibrated — eng is `null` (the label is `state`).
+    eng_null: bool,
+    ty: DataType,
+    /// `_present` flag paths relative to `v`, outermost first.
+    c_guards: Vec<String>,
+    /// Attribute paths relative to `p` that must be non-`None`.
+    py_guards: Vec<String>,
+}
+
+/// The unit names the generated C header typedefs — it collects them
+/// from top-level members alone, so a record leaf's eng helper returns
+/// the struct type only when its unit appears there too.
+fn unit_structs(d: &Dictionary) -> std::collections::BTreeSet<String> {
+    let mut units = std::collections::BTreeSet::new();
+    let mut see = |ty: DataType, unit: &Option<String>, cal: bool, en: usize| {
+        if ty.is_text() {
+            return;
+        }
+        if let Some(u) = unit {
+            if cal || en == 0 {
+                units.insert(u.clone());
+            }
+        }
+    };
+    for p in &d.packets {
+        for f in &p.fields {
+            see(f.ty, &f.unit, f.calibration.is_some(), f.enumeration.len());
+        }
+    }
+    for c in &d.commands {
+        for a in &c.args {
+            see(a.ty, &a.unit, a.calibration.is_some(), a.enumeration.len());
+        }
+    }
+    units
+}
+
+/// Expand the scalar leaves of one record member `m` (a `[[type]]`
+/// reference, possibly an array of them) into [`Leaf`] rows.
+fn record_leaves<M: Mem>(
+    d: &Dictionary,
+    m: &M,
+    units: &std::collections::BTreeSet<String>,
+    out: &mut Vec<Leaf>,
+) {
+    let Some(tref) = m.m_tref() else {
+        panic!("{}: record member without type ref", m.m_name())
+    };
+    if m.m_len() {
+        panic!(
+            "{}: variable-length record arrays are not in the parity corpus",
+            m.m_name()
+        )
+    }
+    let Some(nt) = d.named_type(&tref.name) else {
+        panic!("{}: unknown type {}", m.m_name(), tref.name)
+    };
+    let count = usize::from(tref.count.max(1));
+    for i in 0..count {
+        let mut path = m.m_name().to_string();
+        let mut eng_idx = Vec::new();
+        if count > 1 {
+            path = format!("{path}[{i}]");
+            eng_idx.push(i);
+        }
+        let mut c_guards = Vec::new();
+        let mut py_guards = Vec::new();
+        if m.m_if() {
+            c_guards.push(format!("{}_present", m.m_name()));
+            py_guards.push(m.m_name().to_string());
+        }
+        walk_type(
+            d,
+            nt,
+            units,
+            &path,
+            &path,
+            m.m_name(),
+            &mut eng_idx,
+            &mut c_guards,
+            &mut py_guards,
+            out,
+        );
+    }
+}
+
+/// Walk the fields of record type `nt` accessed at `path`/`key` (the
+/// same string — member names and baked `[i]` indices), emitting one
+/// [`Leaf`] per scalar. `eng_pre` is the dotted eng-key prefix;
+/// `eng_idx`/`guards` carry the accumulated array indices and
+/// conditional-ancestor paths.
+#[allow(clippy::too_many_arguments)]
+fn walk_type(
+    d: &Dictionary,
+    nt: &flightzen_core::model::NamedType,
+    units: &std::collections::BTreeSet<String>,
+    path: &str,
+    key: &str,
+    eng_pre: &str,
+    eng_idx: &mut Vec<usize>,
+    c_guards: &mut Vec<String>,
+    py_guards: &mut Vec<String>,
+    out: &mut Vec<Leaf>,
+) {
+    for lf in &nt.fields {
+        if lf.expr.is_some() || lf.length.is_some() || lf.terminator.is_some() {
+            panic!(
+                "{}: derived/variable members inside [[type]] are out of scope",
+                lf.name
+            )
+        }
+        let access = format!("{path}.{}", lf.name);
+        let lkey = format!("{key}.{}", lf.name);
+        let eng_key = format!("{eng_pre}.{}", lf.name);
+        // A conditional member gates the leaves below it — a record's
+        // whole subtree, a scalar's own elements.
+        let gated = lf.if_.is_some();
+        if gated {
+            c_guards.push(format!("{access}_present"));
+            py_guards.push(lkey.clone());
+        }
+        match lf.ty {
+            DataType::Record => {
+                let Some(t) = lf.type_ref.as_ref() else {
+                    panic!("{}: record leaf without type ref", lf.name)
+                };
+                let Some(inner) = d.named_type(&t.name) else {
+                    panic!("{}: unknown type {}", lf.name, t.name)
+                };
+                let n = usize::from(t.count.max(1));
+                for i in 0..n {
+                    let sub = if n > 1 {
+                        format!("{access}[{i}]")
+                    } else {
+                        access.clone()
+                    };
+                    let sub_key = if n > 1 {
+                        format!("{lkey}[{i}]")
+                    } else {
+                        lkey.clone()
+                    };
+                    if n > 1 {
+                        eng_idx.push(i);
+                    }
+                    walk_type(
+                        d, inner, units, &sub, &sub_key, &eng_key, eng_idx, c_guards, py_guards,
+                        out,
+                    );
+                    if n > 1 {
+                        eng_idx.pop();
+                    }
+                }
+            }
+            DataType::Array(elem, n) => {
+                let dt = elem.dtype();
+                if !matches!(
+                    dt,
+                    DataType::Uint(_) | DataType::Int(_) | DataType::F32 | DataType::F64
+                ) {
+                    panic!("{}: non-numeric array leaf inside [[type]]", lf.name)
+                }
+                for i in 0..usize::from(n) {
+                    eng_idx.push(i);
+                    let idx = eng_idx.clone();
+                    eng_idx.pop();
+                    out.push(leaf_row(
+                        lf,
+                        units,
+                        &format!("{access}[{i}]"),
+                        &format!("{lkey}[{i}]"),
+                        &eng_key,
+                        idx,
+                        dt,
+                        c_guards,
+                        py_guards,
+                    ));
+                }
+            }
+            DataType::Uint(_) | DataType::Int(_) | DataType::F32 | DataType::F64 => {
+                out.push(leaf_row(
+                    lf,
+                    units,
+                    &access,
+                    &lkey,
+                    &eng_key,
+                    eng_idx.clone(),
+                    lf.ty,
+                    c_guards,
+                    py_guards,
+                ));
+            }
+            other => panic!(
+                "{}: {other:?} leaf inside [[type]] is not in the parity corpus",
+                lf.name
+            ),
+        }
+        if gated {
+            c_guards.pop();
+            py_guards.pop();
+        }
+    }
+}
+
+/// Build one [`Leaf`] row for scalar `dt`.
+#[allow(clippy::too_many_arguments)]
+fn leaf_row(
+    lf: &Field,
+    units: &std::collections::BTreeSet<String>,
+    path: &str,
+    key: &str,
+    eng_key: &str,
+    eng_idx: Vec<usize>,
+    dt: DataType,
+    c_guards: &[String],
+    py_guards: &[String],
+) -> Leaf {
+    let qualifies = lf.calibration.is_some() || (lf.unit.is_some() && lf.enumeration.is_empty());
+    // Mirror emit_record_eng: the helper returns a `{p}_<unit>` struct
+    // only when the unit is one the header typedef'd (top-level members
+    // alone populate that map) and the leaf's own predicate holds.
+    let eng_dot = qualifies
+        && lf.unit.as_ref().is_some_and(|u| {
+            units.contains(u) && (lf.calibration.is_some() || lf.enumeration.is_empty())
+        });
+    Leaf {
+        key: key.to_string(),
+        path: path.to_string(),
+        eng_key: eng_key.to_string(),
+        eng_args: eng_idx.iter().map(|i| format!(", {i}")).collect(),
+        eng_idx,
+        // eng_leaves joins the member path with `_` — the eng key with
+        // dots replaced is the same suffix.
+        eng_suffix: qualifies.then(|| eng_key.replace('.', "_")),
+        eng_dot,
+        eng_null: !qualifies && !lf.enumeration.is_empty(),
+        ty: dt,
+        c_guards: c_guards.to_vec(),
+        py_guards: py_guards.to_vec(),
+    }
 }
 
 /// Route a capture through the Rust decoder: `(definition, app data)` per
 /// packet, in stream order.
 fn routed<'d>(d: &'d Dictionary, bytes: &[u8]) -> Vec<Route<'d>> {
     let mut dec = Decoder::new(d);
+    let units = unit_structs(d);
     let mut out = Vec::new();
     for (i, part) in PacketIter::new(bytes).enumerate() {
         let (_, sp) = part;
@@ -146,12 +454,16 @@ fn routed<'d>(d: &'d Dictionary, bytes: &[u8]) -> Vec<Route<'d>> {
         };
         // Anomalies (a missed terminator, a short tail) are golden-side
         // data — generated code decodes the same members regardless.
+        // Record members emit no member row; their scalar leaves expand
+        // into `leaves` instead.
+        let mut leaves = Vec::new();
         let (name, sh, items) = match def {
             Definition::Telemetry(p) => (
                 p.name.as_str(),
                 p.secondary_header,
                 p.fields
                     .iter()
+                    .filter(|f| f.ty != DataType::Record)
                     .map(|f: &Field| {
                         (
                             f.name.as_str(),
@@ -171,6 +483,7 @@ fn routed<'d>(d: &'d Dictionary, bytes: &[u8]) -> Vec<Route<'d>> {
                 cmd.secondary_header,
                 cmd.args
                     .iter()
+                    .filter(|a| a.ty != DataType::Record)
                     .map(|a: &Argument| {
                         (
                             a.name.as_str(),
@@ -186,10 +499,23 @@ fn routed<'d>(d: &'d Dictionary, bytes: &[u8]) -> Vec<Route<'d>> {
                     .collect(),
             ),
         };
+        match def {
+            Definition::Telemetry(p) => {
+                for f in p.fields.iter().filter(|f| f.ty == DataType::Record) {
+                    record_leaves(d, f, &units, &mut leaves);
+                }
+            }
+            Definition::Command(cmd) => {
+                for a in cmd.args.iter().filter(|a| a.ty == DataType::Record) {
+                    record_leaves(d, a, &units, &mut leaves);
+                }
+            }
+        }
         let skip = sh.len(d.mission.time_code.as_ref());
         out.push(Route {
             name,
             items,
+            leaves,
             data: sp.data[skip..].to_vec(),
         });
     }
@@ -417,6 +743,45 @@ fn c_driver(prefix: &str, routes: &[Route<'_>]) -> String {
                 m.push_str(&body);
             }
         }
+        // Record leaves: same `{raw, eng}` shape, paths carry the record
+        // member chain and baked array indices. Conditional ancestors
+        // gate emission on their `_present` flags.
+        for l in &r.leaves {
+            let raw = match l.ty {
+                DataType::Uint(_) => format!("num_u((uint64_t)v.{})", l.path),
+                DataType::Int(_) => format!("num_i((int64_t)v.{})", l.path),
+                _ => format!("jnum((double)v.{})", l.path),
+            };
+            let eng = if let Some(sfx) = &l.eng_suffix {
+                let dot = if l.eng_dot { ".v" } else { "" };
+                format!("jnum({ty}_{sfx}_eng(&v{}){dot})", l.eng_args)
+            } else if l.eng_null {
+                "printf(\"null\")".into()
+            } else {
+                format!("jnum((double)v.{})", l.path)
+            };
+            let body = format!(
+                "    if (!first) printf(\",\");\n    first = 0;\n    \
+                 js(\"{}\"); printf(\":{{\\\"raw\\\":\"); {raw}; \
+                 printf(\",\\\"eng\\\":\"); {eng}; printf(\"}}\");",
+                l.key
+            );
+            if l.c_guards.is_empty() {
+                m.push_str(&body);
+                m.push('\n');
+            } else {
+                let cond = l
+                    .c_guards
+                    .iter()
+                    .map(|g| format!("v.{g}"))
+                    .collect::<Vec<_>>()
+                    .join(" && ");
+                let _ = writeln!(m, "    if ({cond}) {{");
+                m.push_str(&body);
+                m.push('\n');
+                m.push_str("    }\n");
+            }
+        }
         m.push_str("    printf(\"}}\\n\");\n  }\n");
     }
     m.push_str("  return 0;\n}\n");
@@ -498,6 +863,35 @@ fn python_driver(module: &str, routes: &[Route<'_>]) -> String {
                         "{ind}vals[{f:?}] = {{'raw': clean(p.{f}), 'eng': clean(e[{f:?}])}}"
                     );
                 }
+            }
+        }
+        // Record leaves — `p.state.pos.x` reads, `e["state.pos.x"]` /
+        // `e["track.x"][i]` eng lookups, `_present`-equivalent `is not
+        // None` guards on conditional ancestors.
+        for l in &r.leaves {
+            let eng_idx = l
+                .eng_idx
+                .iter()
+                .map(|i| format!("[{i}]"))
+                .collect::<String>();
+            let emit = format!(
+                "vals[{key:?}] = {{'raw': clean(p.{path}), 'eng': clean(e[{ek:?}]{eidx})}}",
+                key = l.key,
+                path = l.path,
+                ek = l.eng_key,
+                eidx = eng_idx,
+            );
+            if l.py_guards.is_empty() {
+                let _ = writeln!(s, "{emit}");
+            } else {
+                let cond = l
+                    .py_guards
+                    .iter()
+                    .map(|g| format!("p.{g} is not None"))
+                    .collect::<Vec<_>>()
+                    .join(" and ");
+                let _ = writeln!(s, "if {cond}:");
+                let _ = writeln!(s, "    {emit}");
             }
         }
         let _ = writeln!(

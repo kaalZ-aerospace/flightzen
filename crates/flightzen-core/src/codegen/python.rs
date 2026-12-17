@@ -976,6 +976,8 @@ fn eng_record_lines(
     } else {
         format!("self.{f}")
     };
+    let member_absent = it.cond.is_some() || it.expr.is_some();
+    let mut guards = Vec::new();
     eng_leaves(
         d,
         &base,
@@ -987,9 +989,9 @@ fn eng_record_lines(
         it.endianness,
         usize::from(is_array),
         &|nt| field_names(nt),
+        &mut guards,
         &mut leaves,
     );
-    let member_absent = it.cond.is_some() || it.expr.is_some();
     leaves
         .iter()
         .map(|leaf| {
@@ -1014,8 +1016,26 @@ fn eng_record_lines(
                 (None, true) => at(format!("float({acc})")),
                 (None, false) => "None".into(),
             };
-            if leaf.conditional {
-                inner = format!("(None if {acc} is None else {inner})");
+            // Guards split by scope: slot-free paths (conditional record
+            // containers) wrap the finished comprehension — `len(None)`
+            // would crash inside it — while `{iK}` paths (conditional
+            // members inside an array element) guard each element.
+            let (outer_g, inner_g): (Vec<&String>, Vec<&String>) =
+                leaf.guards.iter().partition(|g| !g.contains("{i"));
+            let subst = |g: &str| -> String {
+                let mut s = g.to_string();
+                for k in 0..leaf.indices {
+                    s = s.replace(&format!("{{i{k}}}"), &format!("_i{k}"));
+                }
+                s
+            };
+            if !inner_g.is_empty() {
+                let cond = inner_g
+                    .iter()
+                    .map(|g| format!("{} is None", subst(g)))
+                    .collect::<Vec<_>>()
+                    .join(" or ");
+                inner = format!("(None if {cond} else {inner})");
             }
             // Wrap in one comprehension per index dimension, outermost
             // first — the container of `{iK}` is the access prefix.
@@ -1034,8 +1054,14 @@ fn eng_record_lines(
                 }
                 v = format!("[{v} for _i{k} in range(len({cont}))]");
             }
-            if member_absent {
-                v = format!("(None if self.{f} is None else {v})");
+            if member_absent || !outer_g.is_empty() {
+                // Slot-free guard paths name members below `self.{f}`.
+                let mut conds = Vec::new();
+                if member_absent {
+                    conds.push(format!("self.{f} is None"));
+                }
+                conds.extend(outer_g.iter().map(|g| format!("{} is None", subst(g))));
+                v = format!("(None if {} else {v})", conds.join(" or "));
             }
             format!("            {}: {v},", lit(&leaf.dotted))
         })
