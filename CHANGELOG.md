@@ -10,6 +10,7 @@ All notable changes to FlightZen. The format follows [Keep a Changelog](https://
 
 ### Added
 
+- **`docs/landscape.md`**: a documented competitive analysis — the surveyed tools (CCSDSPy, space-packet-parser, Yamcs, COSMOS, AMPCS/TTS, Hermes, and the ACSS/TTCP ops-system tier), what each was verified to do, where FlightZen's dictionary-governance niche is uncontested, and the honest gaps (no live link processing, no flight heritage, the XTCE aggregate-padding boundary). Versions and assessment depth are stated per tool.
 - **`flightzen init`**: scaffolds a starter dictionary — `[mission]` block (name, version, endianness, optional `--spacecraft-id`, CUC time code) plus `--packet NAME=APID` / `--command NAME=APID` stubs — so a new mission starts from a lint-clean file instead of a blank page. Refuses to overwrite without `--force`; packet stubs carry a placeholder `flags` field since an empty data field fails lint (FZ004). Documented in `docs/getting-started.md`, `docs/dictionary-format.md` and the man page; completions cover all four shells.
 
 ## [0.4.0] - 2026-12-17
