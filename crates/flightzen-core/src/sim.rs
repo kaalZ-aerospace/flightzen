@@ -20,15 +20,16 @@
 //! [`crate::decode`] anomaly-free — that is also the harness test.
 
 use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::bits::{self, Raw};
 use crate::crc::crc16_ccitt;
 use crate::model::{
-    AosFrameConfig, Argument, Calibration, CmpOp, Command, Cond, DataType, Dictionary, EnumEntry,
-    Field, FrameConfig, LenSource, Packet, Scalar, SecondaryHeader, TcFrameConfig, TmFrameConfig,
-    UslpFrameConfig,
+    AosFrameConfig, Argument, Calibration, CalibrationRef, CmpOp, Command, Cond, DataType,
+    Dictionary, EnumEntry, Field, FrameConfig, LenSource, Packet, SecondaryHeader, TcFrameConfig,
+    TmFrameConfig, TypeRef, UslpFrameConfig,
 };
 use crate::spp::PrimaryHeader;
 use crate::time;
@@ -106,12 +107,33 @@ fn masked_float(v: f64, ty: DataType) -> Raw {
     }
 }
 
-/// Hard cap in octets/elements for a variable member.
-fn var_cap(ty: DataType) -> Option<u16> {
+/// Hard cap in sequence units (elements, octets or records) for a
+/// variable member.
+fn var_cap(ty: DataType, tref: Option<&TypeRef>) -> Option<u16> {
     match ty {
-        DataType::Array(Scalar::Uint(8), n) | DataType::Text(n) => Some(n),
+        DataType::Array(_, n) | DataType::Text(n) | DataType::Bytes(n) => Some(n),
+        DataType::Record => tref.map(|t| t.count),
         _ => None,
     }
+}
+
+fn gcd(a: u64, b: u64) -> u64 {
+    let (mut a, mut b) = (a, b);
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
+/// Step between `RestOfPacket` counts the decoder recovers unchanged.
+/// The member starts on an octet boundary (FZ018) and runs to the packet
+/// tail, so decode sees `count * unit_bits` bits of room: the count only
+/// round-trips when that span fills whole octets — `count` must be a
+/// multiple of `8 / gcd(unit, 8)` (1 for octet-divisible units).
+fn rest_step(unit_bits: u64) -> u64 {
+    8 / gcd(unit_bits.max(1), 8)
 }
 
 /// A raw value of `ty` that satisfies `cond` — the range edge nearest the
@@ -146,13 +168,20 @@ fn satisfying(ty: DataType, cond: &Cond) -> Option<i128> {
     cond.op.test(pick, v).then_some(pick)
 }
 
-/// Member wire span: a last variable member only needs its runtime count;
-/// an interior one reserves the whole cap.
-fn wire_bits(ty: DataType, is_tail_var: bool, count: Option<u16>) -> u64 {
+/// Member wire span: a last variable member only needs its runtime count
+/// (in sequence units — elements for an array, octets for strings/bytes,
+/// records for a `[[type]]` member); an interior one reserves the cap.
+fn wire_bits(
+    dict: &Dictionary,
+    ty: DataType,
+    tref: Option<&TypeRef>,
+    is_tail_var: bool,
+    count: Option<u16>,
+) -> u64 {
     if is_tail_var {
-        count.unwrap_or(0) as u64 * 8
+        count.unwrap_or(0) as u64 * dict.member_seq_unit_bits(ty, tref)
     } else {
-        ty.bits() as u64
+        dict.member_bits(ty, tref)
     }
 }
 
@@ -163,6 +192,69 @@ fn span<'a>(members: impl Iterator<Item = (u32, u64)> + 'a) -> u32 {
         .max()
         .unwrap_or(0)
         .div_ceil(8) as u32
+}
+
+/// One member's wire descriptor for `write_member`: where it sits, its
+/// type, the runtime count when variable, and its terminator.
+#[derive(Clone, Copy)]
+struct WireMember<'d> {
+    offset_bits: u32,
+    ty: DataType,
+    type_ref: Option<&'d TypeRef>,
+    count: Option<u16>,
+    terminator: Option<u8>,
+    endianness: Option<crate::model::Endianness>,
+}
+
+/// What `write_member`'s draw needs about the member/leaf it is drawing:
+/// the declared type, calibration, enumeration and band — carried by
+/// packet fields, command arguments and `[[type.field]]` leaves alike.
+trait DrawMember {
+    fn d_ty(&self) -> DataType;
+    fn d_cal(&self) -> Option<&CalibrationRef>;
+    fn d_enum(&self) -> &[EnumEntry];
+    /// Limits band (fields) or range (arguments) a draw should land in.
+    fn d_band(&self) -> Option<(f64, f64)>;
+    /// Argument `default` (fields have none).
+    fn d_default(&self) -> Option<f64> {
+        None
+    }
+}
+
+impl DrawMember for Field {
+    fn d_ty(&self) -> DataType {
+        self.ty
+    }
+    fn d_cal(&self) -> Option<&CalibrationRef> {
+        self.calibration.as_ref()
+    }
+    fn d_enum(&self) -> &[EnumEntry] {
+        &self.enumeration
+    }
+    fn d_band(&self) -> Option<(f64, f64)> {
+        self.limits
+            .as_ref()
+            .and_then(|l| l.warn.or(l.alarm))
+            .map(|[lo, hi]| (lo, hi))
+    }
+}
+
+impl DrawMember for Argument {
+    fn d_ty(&self) -> DataType {
+        self.ty
+    }
+    fn d_cal(&self) -> Option<&CalibrationRef> {
+        self.calibration.as_ref()
+    }
+    fn d_enum(&self) -> &[EnumEntry] {
+        &self.enumeration
+    }
+    fn d_band(&self) -> Option<(f64, f64)> {
+        self.range.map(|[lo, hi]| (lo, hi))
+    }
+    fn d_default(&self) -> Option<f64> {
+        self.default
+    }
 }
 
 /// Stateful traffic generator: per-APID sequence counts and the onboard
@@ -177,6 +269,14 @@ pub struct Sim<'d> {
 }
 
 impl<'d> Sim<'d> {
+    /// A `RestOfPacket` count decode recovers unchanged — snapped to
+    /// `rest_step` so the member's span fills whole octets.
+    fn rest_count(&mut self, cap: u16, unit_bits: u64) -> u16 {
+        let step = rest_step(unit_bits);
+        let units = cap as u64 / step;
+        (self.rng.below(units + 1) * step) as u16
+    }
+
     /// A generator with a fixed seed — deterministic output.
     pub fn new(dict: &'d Dictionary) -> Self {
         Self::with_seed(dict, 0)
@@ -219,7 +319,15 @@ impl<'d> Sim<'d> {
         let mut counts = BTreeMap::new();
         let mut len_values = BTreeMap::new();
         for f in &p.fields {
-            let (Some(src), Some(cap)) = (f.length.as_ref(), var_cap(f.ty)) else {
+            // A `terminator` member draws its span: a payload of 0..cap-1
+            // octets then the terminator octet (span = payload + 1).
+            if f.terminator.is_some() {
+                let cap = var_cap(f.ty, f.type_ref.as_ref()).unwrap_or(1);
+                let span = self.rng.below(cap as u64) as u16 + 1;
+                counts.insert(f.name.clone(), span);
+            }
+            let (Some(src), Some(cap)) = (f.length.as_ref(), var_cap(f.ty, f.type_ref.as_ref()))
+            else {
                 continue;
             };
             let count = match src {
@@ -233,7 +341,10 @@ impl<'d> Sim<'d> {
                         n
                     }
                 }
-                LenSource::RestOfPacket => self.rng.below(cap as u64 + 1),
+                LenSource::RestOfPacket => {
+                    let u = self.dict.member_seq_unit_bits(f.ty, f.type_ref.as_ref());
+                    u64::from(self.rest_count(cap, u))
+                }
             } as u16;
             counts.insert(f.name.clone(), count);
         }
@@ -256,24 +367,46 @@ impl<'d> Sim<'d> {
         }
         // The last *wire* member (derived members carry no span).
         let last_wire = p.fields.iter().rposition(|f| f.expr.is_none());
-        let user_len = p.length_bytes.unwrap_or_else(|| {
+        let span_of = |counts: &BTreeMap<String, u16>| {
             span(p.fields.iter().enumerate().filter_map(|(i, f)| {
                 (f.expr.is_none()).then_some((
                     f.offset_bits,
                     wire_bits(
+                        self.dict,
                         f.ty,
-                        f.length.is_some() && Some(i) == last_wire,
+                        f.type_ref.as_ref(),
+                        (f.length.is_some() || f.terminator.is_some()) && Some(i) == last_wire,
                         counts.get(&f.name).copied(),
                     ),
                 ))
             }))
-        });
+        };
+        let mut user_len = p.length_bytes.unwrap_or_else(|| span_of(&counts));
+        // A packet whose every member drew zero span still needs one data
+        // octet on the wire (`primary` pads it) — and a `RestOfPacket`
+        // tail would read that pad as member bits. Give the tail the
+        // smallest count decode recovers instead.
+        if user_len == 0 {
+            if let Some(f) = p
+                .fields
+                .iter()
+                .find(|f| matches!(f.length, Some(LenSource::RestOfPacket)))
+            {
+                let u = self.dict.member_seq_unit_bits(f.ty, f.type_ref.as_ref());
+                let step = rest_step(u);
+                if var_cap(f.ty, f.type_ref.as_ref()).is_some_and(|cap| step <= u64::from(cap)) {
+                    counts.insert(f.name.clone(), step as u16);
+                    user_len = span_of(&counts);
+                }
+            }
+        }
         let mut user = vec![0u8; user_len as usize];
         // Scalar member values already written — condition sources and
         // derived-member operands (a derived member's evaluated raw is
         // recorded too, so a condition or later expr can read it).
-        let mut drawn: BTreeMap<&str, i128> = BTreeMap::new();
-        let end = |f: &Field| f.offset_bits as u64 + f.ty.bits() as u64;
+        let mut drawn: BTreeMap<String, i128> = BTreeMap::new();
+        let end =
+            |f: &Field| f.offset_bits as u64 + self.dict.member_bits(f.ty, f.type_ref.as_ref());
         let max_end = p
             .fields
             .iter()
@@ -299,7 +432,7 @@ impl<'d> Sim<'d> {
             if let Some(e) = &f.expr {
                 if let Some(v) = e.eval(&mut |n| drawn.get(n).and_then(|&v| i64::try_from(v).ok()))
                 {
-                    drawn.insert(f.name.as_str(), v as i128);
+                    drawn.insert(f.name.clone(), v as i128);
                 }
                 continue;
             }
@@ -307,18 +440,29 @@ impl<'d> Sim<'d> {
                 .get(&f.name)
                 .copied()
                 .or_else(|| cond_bias.get(f.name.as_str()).copied());
-            let scalar = f.ty.scalar().is_some();
             self.write_member(
                 &mut user,
-                f.offset_bits,
-                f.ty,
-                counts.get(&f.name).copied(),
-                f.endianness,
-                |s, ty| {
-                    let r = s.field_raw(f, p, ty, forced);
-                    if scalar {
+                &WireMember {
+                    offset_bits: f.offset_bits,
+                    ty: f.ty,
+                    type_ref: f.type_ref.as_ref(),
+                    count: counts.get(&f.name).copied(),
+                    terminator: f.terminator,
+                    endianness: f.endianness,
+                },
+                f,
+                f.name.as_str(),
+                &mut |s: &mut Self, dm: &dyn DrawMember, ty: DataType, q: &str| {
+                    let fixed =
+                        p.id.as_ref()
+                            .filter(|id| id.field == q && matches!(dm.d_ty(), DataType::Uint(_)))
+                            .map(|id| id.value)
+                            .or(forced);
+                    let cal = dm.d_cal().and_then(|c| s.dict.resolve(c));
+                    let r = s.member_raw(ty, dm.d_enum(), cal, dm.d_band(), fixed);
+                    if dm.d_ty().scalar().is_some() {
                         if let Some(v) = r.as_i128() {
-                            drawn.insert(f.name.as_str(), v);
+                            drawn.insert(q.to_string(), v);
                         }
                     }
                     r
@@ -372,7 +516,13 @@ impl<'d> Sim<'d> {
         let mut counts = BTreeMap::new();
         let mut len_values = BTreeMap::new();
         for a in &c.args {
-            let (Some(src), Some(cap)) = (a.length.as_ref(), var_cap(a.ty)) else {
+            if a.terminator.is_some() {
+                let cap = var_cap(a.ty, a.type_ref.as_ref()).unwrap_or(1);
+                let span = self.rng.below(cap as u64) as u16 + 1;
+                counts.insert(a.name.clone(), span);
+            }
+            let (Some(src), Some(cap)) = (a.length.as_ref(), var_cap(a.ty, a.type_ref.as_ref()))
+            else {
                 continue;
             };
             let count = match src {
@@ -386,7 +536,10 @@ impl<'d> Sim<'d> {
                         n
                     }
                 }
-                LenSource::RestOfPacket => self.rng.below(cap as u64 + 1),
+                LenSource::RestOfPacket => {
+                    let u = self.dict.member_seq_unit_bits(a.ty, a.type_ref.as_ref());
+                    u64::from(self.rest_count(cap, u))
+                }
             } as u16;
             counts.insert(a.name.clone(), count);
         }
@@ -407,21 +560,41 @@ impl<'d> Sim<'d> {
                 }
             }
         }
-        let mut user = vec![
-            0u8;
+        let span_of = |counts: &BTreeMap<String, u16>| {
             span(c.args.iter().enumerate().map(|(i, a)| {
                 (
                     a.offset_bits,
                     wire_bits(
+                        self.dict,
                         a.ty,
-                        a.length.is_some() && i + 1 == c.args.len(),
+                        a.type_ref.as_ref(),
+                        (a.length.is_some() || a.terminator.is_some()) && i + 1 == c.args.len(),
                         counts.get(&a.name).copied(),
                     ),
                 )
-            })) as usize
-        ];
-        let mut drawn: BTreeMap<&str, i128> = BTreeMap::new();
-        let end = |a: &Argument| a.offset_bits as u64 + a.ty.bits() as u64;
+            }))
+        };
+        let mut user_len = span_of(&counts);
+        // Same empty-packet guard as `packet`: a lone `RestOfPacket` tail
+        // that drew zero would read `primary`'s pad octet as member bits.
+        if user_len == 0 {
+            if let Some(a) = c
+                .args
+                .iter()
+                .find(|a| matches!(a.length, Some(LenSource::RestOfPacket)))
+            {
+                let u = self.dict.member_seq_unit_bits(a.ty, a.type_ref.as_ref());
+                let step = rest_step(u);
+                if var_cap(a.ty, a.type_ref.as_ref()).is_some_and(|cap| step <= u64::from(cap)) {
+                    counts.insert(a.name.clone(), step as u16);
+                    user_len = span_of(&counts);
+                }
+            }
+        }
+        let mut user = vec![0u8; user_len as usize];
+        let mut drawn: BTreeMap<String, i128> = BTreeMap::new();
+        let end =
+            |a: &Argument| a.offset_bits as u64 + self.dict.member_bits(a.ty, a.type_ref.as_ref());
         let max_end = c.args.iter().map(&end).max().unwrap_or(0);
         let mut shorten = None;
         for a in &c.args {
@@ -438,18 +611,53 @@ impl<'d> Sim<'d> {
                 .get(&a.name)
                 .copied()
                 .or_else(|| cond_bias.get(a.name.as_str()).copied());
-            let scalar = a.ty.scalar().is_some();
             self.write_member(
                 &mut user,
-                a.offset_bits,
-                a.ty,
-                counts.get(&a.name).copied(),
-                a.endianness,
-                |s, ty| {
-                    let r = s.arg_raw(a, c, ty, forced);
-                    if scalar {
+                &WireMember {
+                    offset_bits: a.offset_bits,
+                    ty: a.ty,
+                    type_ref: a.type_ref.as_ref(),
+                    count: counts.get(&a.name).copied(),
+                    terminator: a.terminator,
+                    endianness: a.endianness,
+                },
+                a,
+                a.name.as_str(),
+                &mut |s: &mut Self, dm: &dyn DrawMember, ty: DataType, q: &str| {
+                    let fixed =
+                        c.id.as_ref()
+                            .filter(|id| id.field == q && matches!(dm.d_ty(), DataType::Uint(_)))
+                            .map(|id| id.value)
+                            .or(forced);
+                    // A declared default without a calibration is already
+                    // the raw value (arguments only — fields have none).
+                    if fixed.is_none() && dm.d_cal().is_none() && dm.d_enum().is_empty() {
+                        if let (Some(d), true) = (
+                            dm.d_default(),
+                            dm.d_ty().count().is_none() && !dm.d_ty().is_text(),
+                        ) {
+                            let r = match dm.d_ty() {
+                                DataType::Uint(_) | DataType::Int(_) => {
+                                    masked_int(d as i64 as u64, dm.d_ty())
+                                }
+                                DataType::F32 => Raw::Float(d as f32 as f64),
+                                _ => Raw::Float(d),
+                            };
+                            // The default is the drawn raw: `length`, `if`
+                            // and `expr` sources read it like any other.
+                            if dm.d_ty().scalar().is_some() {
+                                if let Some(v) = r.as_i128() {
+                                    drawn.insert(q.to_string(), v);
+                                }
+                            }
+                            return r;
+                        }
+                    }
+                    let cal = dm.d_cal().and_then(|r| s.dict.resolve(r));
+                    let r = s.member_raw(ty, dm.d_enum(), cal, dm.d_band(), fixed);
+                    if dm.d_ty().scalar().is_some() {
                         if let Some(v) = r.as_i128() {
-                            drawn.insert(a.name.as_str(), v);
+                            drawn.insert(q.to_string(), v);
                         }
                     }
                     r
@@ -476,23 +684,68 @@ impl<'d> Sim<'d> {
         v
     }
 
-    /// Writes one member: element by element for arrays, padded text for
-    /// strings, one scalar otherwise. `draw` produces one scalar value.
+    /// Writes one member: element by element for arrays, leaf by leaf for
+    /// records, padded text for strings, one scalar otherwise. `dm` is the
+    /// member/leaf's draw descriptor and `qual` its decoded name (`pos`,
+    /// `pos.x`, `history[2].z`) — `draw` produces one scalar value.
     fn write_member(
         &mut self,
         buf: &mut [u8],
-        offset_bits: u32,
-        ty: DataType,
-        count: Option<u16>,
-        endianness: Option<crate::model::Endianness>,
-        mut draw: impl FnMut(&mut Self, DataType) -> Raw,
+        m: &WireMember<'_>,
+        dm: &dyn DrawMember,
+        qual: &str,
+        draw: &mut dyn FnMut(&mut Self, &dyn DrawMember, DataType, &str) -> Raw,
     ) -> Result<(), bits::BitError> {
+        let WireMember {
+            offset_bits,
+            ty,
+            type_ref,
+            count,
+            terminator,
+            endianness,
+        } = *m;
         let endian = endianness.unwrap_or(self.dict.mission.endianness);
         match ty {
+            DataType::Record => {
+                let Some(tref) = type_ref else { return Ok(()) };
+                let Some(nt) = self.dict.named_type(&tref.name) else {
+                    return Ok(());
+                };
+                let Some(span) = self.dict.type_span(&tref.name) else {
+                    return Ok(());
+                };
+                let indexed = count.is_some() || tref.count > 1;
+                for i in 0..count.unwrap_or(tref.count) {
+                    let base = offset_bits as u64 + i as u64 * span;
+                    let inst = if indexed {
+                        alloc::format!("{qual}[{i}]")
+                    } else {
+                        alloc::string::String::from(qual)
+                    };
+                    for leaf in &nt.fields {
+                        let leaf_qual = alloc::format!("{inst}.{}", leaf.name);
+                        self.write_member(
+                            buf,
+                            &WireMember {
+                                offset_bits: (base + leaf.offset_bits as u64) as u32,
+                                ty: leaf.ty,
+                                type_ref: leaf.type_ref.as_ref(),
+                                count: None,
+                                terminator: leaf.terminator,
+                                endianness: leaf.endianness,
+                            },
+                            leaf,
+                            &leaf_qual,
+                            draw,
+                        )?;
+                    }
+                }
+                Ok(())
+            }
             DataType::Array(elem, cap) => {
                 let ebits = elem.dtype().bits() as u64;
                 for i in 0..count.unwrap_or(cap) {
-                    let raw = draw(self, elem.dtype());
+                    let raw = draw(self, dm, elem.dtype(), qual);
                     bits::write(
                         buf,
                         offset_bits as u64 + i as u64 * ebits,
@@ -504,26 +757,86 @@ impl<'d> Sim<'d> {
                 Ok(())
             }
             DataType::Text(cap) => {
-                let octets = count.unwrap_or(cap);
+                // `count` for a terminator member is the whole span —
+                // payload octets then the terminator itself.
+                let octets = if terminator.is_some() {
+                    count.unwrap_or(cap).saturating_sub(1)
+                } else {
+                    count.unwrap_or(cap)
+                };
                 bits::write(
                     buf,
                     offset_bits as u64,
                     DataType::Text(octets),
                     endian,
-                    Raw::Text(self.text(octets)),
-                )
+                    Raw::Text(self.text(octets, terminator)),
+                )?;
+                if let Some(t) = terminator {
+                    bits::write(
+                        buf,
+                        offset_bits as u64 + octets as u64 * 8,
+                        DataType::Uint(8),
+                        endian,
+                        Raw::Uint(t as u64),
+                    )?;
+                }
+                Ok(())
             }
-            scalar => bits::write(buf, offset_bits as u64, scalar, endian, draw(self, scalar)),
+            DataType::Bytes(cap) => {
+                let octets = if terminator.is_some() {
+                    count.unwrap_or(cap).saturating_sub(1)
+                } else {
+                    count.unwrap_or(cap)
+                };
+                let blob: alloc::vec::Vec<u8> = (0..octets)
+                    .map(|_| loop {
+                        let b = self.rng.next() as u8;
+                        if Some(b) != terminator {
+                            break b;
+                        }
+                    })
+                    .collect();
+                bits::write(
+                    buf,
+                    offset_bits as u64,
+                    DataType::Bytes(octets),
+                    endian,
+                    Raw::Bytes(alloc::format!("0x{}", crate::hex::encode(&blob))),
+                )?;
+                if let Some(t) = terminator {
+                    bits::write(
+                        buf,
+                        offset_bits as u64 + octets as u64 * 8,
+                        DataType::Uint(8),
+                        endian,
+                        Raw::Uint(t as u64),
+                    )?;
+                }
+                Ok(())
+            }
+            scalar => bits::write(
+                buf,
+                offset_bits as u64,
+                scalar,
+                endian,
+                draw(self, dm, scalar, qual),
+            ),
         }
     }
 
     /// Printable ASCII text for a `string[N]` field (shorter than the field,
     /// so decoders see NUL padding after it).
-    fn text(&mut self, octets: u16) -> alloc::string::String {
+    fn text(&mut self, octets: u16, terminator: Option<u8>) -> alloc::string::String {
         const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-";
+        // A payload must never contain its own terminator octet.
         let n = self.rng.below(octets.max(1) as u64) as usize;
         (0..n)
-            .map(|_| ABC[self.rng.below(ABC.len() as u64) as usize] as char)
+            .map(|_| loop {
+                let b = ABC[self.rng.below(ABC.len() as u64) as usize];
+                if Some(b) != terminator {
+                    break b as char;
+                }
+            })
             .collect()
     }
 
@@ -578,44 +891,6 @@ impl<'d> Sim<'d> {
             }
         }
         self.domain(ty)
-    }
-
-    /// One scalar element for a field (`ty` is the element type for arrays).
-    fn field_raw(&mut self, f: &Field, p: &Packet, ty: DataType, forced: Option<u64>) -> Raw {
-        let fixed =
-            p.id.as_ref()
-                .filter(|id| id.field == f.name && matches!(f.ty, DataType::Uint(_)))
-                .map(|id| id.value)
-                .or(forced);
-        let band = f
-            .limits
-            .as_ref()
-            .and_then(|l| l.warn.or(l.alarm))
-            .map(|[lo, hi]| (lo, hi));
-        let cal = f.calibration.as_ref().and_then(|c| self.dict.resolve(c));
-        self.member_raw(ty, &f.enumeration, cal, band, fixed)
-    }
-
-    /// One scalar element for an argument (`ty` is the element type for arrays).
-    fn arg_raw(&mut self, a: &Argument, c: &Command, ty: DataType, forced: Option<u64>) -> Raw {
-        let fixed =
-            c.id.as_ref()
-                .filter(|id| id.field == a.name && matches!(a.ty, DataType::Uint(_)))
-                .map(|id| id.value)
-                .or(forced);
-        // A declared default without a calibration is already the raw value.
-        if fixed.is_none() && a.calibration.is_none() && a.enumeration.is_empty() {
-            if let (Some(d), true) = (a.default, a.ty.count().is_none() && !a.ty.is_text()) {
-                return match a.ty {
-                    DataType::Uint(_) | DataType::Int(_) => masked_int(d as i64 as u64, a.ty),
-                    DataType::F32 => Raw::Float(d as f32 as f64),
-                    _ => Raw::Float(d),
-                };
-            }
-        }
-        let band = a.range.map(|[lo, hi]| (lo, hi));
-        let cal = a.calibration.as_ref().and_then(|r| self.dict.resolve(r));
-        self.member_raw(ty, &a.enumeration, cal, band, fixed)
     }
 }
 
@@ -950,6 +1225,69 @@ subservice = 1
                 panic!("anomaly event: {e:?}")
             };
             assert!(p.anomalies.is_empty(), "{:?}", p.anomalies);
+        }
+    }
+
+    /// `length = "packet"` tails: decode recovers the count from the bits
+    /// that remain, so sim may only emit counts whose span fills whole
+    /// octets — including the all-zero draw, where `primary`'s mandatory
+    /// pad octet would otherwise read back as member bits.
+    #[test]
+    fn rest_of_packet_counts_decode_cleanly() {
+        let d = dict::from_str(
+            r#"
+[mission]
+name = "REST"
+version = "1.0.0"
+endianness = "big"
+
+[[packet]]
+name = "HK"
+apid = 0x10
+secondary_header = "none"
+  [[packet.field]]
+  name = "wide"
+  offset_bits = 0
+  type = "u16[8]"
+  length = "packet"
+
+[[packet]]
+name = "BITS"
+apid = 0x11
+secondary_header = "none"
+  [[packet.field]]
+  name = "flags"
+  offset_bits = 0
+  type = "u1[16]"
+  length = "packet"
+
+[[command]]
+name = "DUMP"
+apid = 0x20
+secondary_header = "none"
+  [[command.arg]]
+  name = "blob"
+  offset_bits = 0
+  type = "u32[4]"
+  length = "packet"
+"#,
+        )
+        .unwrap();
+        for seed in 0..50u64 {
+            let mut sim = Sim::with_seed(&d, seed);
+            let mut stream = Vec::new();
+            stream.extend(sim.packet(&d.packets[0]).unwrap());
+            stream.extend(sim.packet(&d.packets[1]).unwrap());
+            stream.extend(sim.command(&d.commands[0]).unwrap());
+            let mut dec = Decoder::new(&d);
+            let events = dec.decode_packets(&stream);
+            assert_eq!(events.len(), 3, "seed {seed}");
+            for e in &events {
+                let crate::decode::Event::Packet(p) = e else {
+                    panic!("anomaly event: {e:?}")
+                };
+                assert!(p.anomalies.is_empty(), "seed {seed}: {:?}", p.anomalies);
+            }
         }
     }
 

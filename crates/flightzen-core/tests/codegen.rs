@@ -42,6 +42,7 @@ fn raw_text(r: Raw) -> String {
         Raw::Int(v) => v.to_string(),
         Raw::Float(f) => format!("f{:016x}", f.to_bits()),
         Raw::Text(s) => s,
+        Raw::Bytes(h) => h,
     }
 }
 
@@ -327,7 +328,9 @@ fn xtce13_emits_native_dynamic_sizes() {
          \u{20} [[packet.field]]\n\u{20} name = \"k\"\n\u{20} offset_bits = 0\n\u{20} type = \"u8\"\n\n\
          \u{20} [[packet.field]]\n\u{20} name = \"m\"\n\u{20} offset_bits = 8\n\u{20} type = \"u8\"\n\n\
          \u{20} [[packet.field]]\n\u{20} name = \"mid\"\n\u{20} offset_bits = 16\n\u{20} type = \"u8[4]\"\n\u{20} length = \"m\"\n\n\
-         \u{20} [[packet.field]]\n\u{20} name = \"tail\"\n\u{20} offset_bits = 48\n\u{20} type = \"string[24]\"\n\u{20} length = \"k\"\n\n\
+         \u{20} [[packet.field]]\n\u{20} name = \"term\"\n\u{20} offset_bits = 48\n\u{20} type = \"string[8]\"\n\u{20} terminator = 0\n\n\
+         \u{20} [[packet.field]]\n\u{20} name = \"raw\"\n\u{20} offset_bits = 112\n\u{20} type = \"bytes[8]\"\n\u{20} terminator = 88\n\n\
+         \u{20} [[packet.field]]\n\u{20} name = \"tail\"\n\u{20} offset_bits = 176\n\u{20} type = \"string[24]\"\n\u{20} length = \"k\"\n\n\
          [[command]]\nname = \"C\"\napid = 3\n\n\
          \u{20} [[command.arg]]\n\u{20} name = \"cnt\"\n\u{20} offset_bits = 0\n\u{20} type = \"u8\"\n\n\
          \u{20} [[command.arg]]\n\u{20} name = \"blk\"\n\u{20} offset_bits = 8\n\u{20} type = \"u8[8]\"\n\u{20} length = \"cnt\"\n",
@@ -338,7 +341,11 @@ fn xtce13_emits_native_dynamic_sizes() {
     // Member-sourced tail members state their bound natively: an array's
     // EndingIndex is count - 1, a string's buffer is 8 * count bits.
     assert!(x.contains("<xtce:ParameterInstanceRef parameterRef=\"n\" useCalibratedValue=\"false\"/><xtce:LinearAdjustment intercept=\"-1\"/>"), "{x}");
-    assert!(x.contains("<xtce:Variable maxSizeInBits=\"192\"><xtce:DynamicValue><xtce:ParameterInstanceRef parameterRef=\"k\" useCalibratedValue=\"false\"/><xtce:LinearAdjustment slope=\"8\"/></xtce:DynamicValue><xtce:TerminationChar>00</xtce:TerminationChar></xtce:Variable>"), "{x}");
+    assert!(x.contains("<xtce:Variable maxSizeInBits=\"192\"><xtce:DynamicValue><xtce:ParameterInstanceRef parameterRef=\"k\" useCalibratedValue=\"false\"/><xtce:LinearAdjustment slope=\"8\"/></xtce:DynamicValue></xtce:Variable>"), "{x}");
+    // A `terminator` member emits the octet natively: element form in 1.3
+    // for both strings and binary blocks.
+    assert!(x.contains("name=\"term_T\"><xtce:StringDataEncoding encoding=\"UTF-8\"><xtce:SizeInBits><xtce:Fixed><xtce:FixedValue>64</xtce:FixedValue></xtce:Fixed><xtce:TerminationChar>00</xtce:TerminationChar></xtce:SizeInBits></xtce:StringDataEncoding>"), "{x}");
+    assert!(x.contains("name=\"raw_T\"><xtce:BinaryDataEncoding><xtce:SizeInBits><xtce:Fixed><xtce:FixedValue>64</xtce:FixedValue></xtce:Fixed><xtce:TerminationChar>58</xtce:TerminationChar></xtce:SizeInBits></xtce:BinaryDataEncoding>"), "{x}");
     assert!(
         x.contains("<xtce:ArgumentInstanceRef argumentRef=\"cnt\" useCalibratedValue=\"false\"/>"),
         "{x}"
@@ -354,6 +361,11 @@ fn xtce13_emits_native_dynamic_sizes() {
     let x12 = gen_xtce::generate(&d);
     assert!(x12.contains("xmlns:xtce=\"http://www.omg.org/spec/XTCE/20180204\""));
     assert!(x12.contains("terminationChar=\"00\""));
+    // 1.2 BinaryDataEncoding has no terminator attribute — ancillary.
+    assert!(
+        x12.contains("<xtce:AncillaryData name=\"FlightZen:terminator\">58</xtce:AncillaryData>"),
+        "{x12}"
+    );
     assert!(!x12.contains("<xtce:DynamicValue>"));
     assert!(!x12.contains("<xtce:Variable "));
 
@@ -379,11 +391,15 @@ fn xtce13_emits_native_dynamic_sizes() {
                 member("m").as_ref()
             ),
         );
-        let tail = &b.packets[1].fields[3];
+        let tail = &b.packets[1].fields[5];
         assert_eq!(
             (tail.ty, tail.length.as_ref()),
             (DataType::Text(24), member("k").as_ref()),
         );
+        let term = &b.packets[1].fields[3];
+        assert_eq!((term.ty, term.terminator), (DataType::Text(8), Some(0)));
+        let raw = &b.packets[1].fields[4];
+        assert_eq!((raw.ty, raw.terminator), (DataType::Bytes(8), Some(0x58)));
         let blk = &b.commands[0].args[1];
         assert_eq!(
             (blk.ty, blk.length.as_ref()),
@@ -512,7 +528,7 @@ fn generators_handle_odd_names_and_empty_dictionaries() {
         "[mission]\nname = \"2nd--mission/α\"\nversion = \"0.1.0\"\n\n\
          [[packet]]\nname = \"class\"\napid = 1\n\n  \
          [[packet.field]]\n  name = \"for\"\n  offset_bits = 0\n  type = \"u8\"\n\n  \
-         [[packet.field]]\n  name = \"a.b[0]\"\n  offset_bits = 8\n  type = \"i16\"\n  \
+         [[packet.field]]\n  name = \"a-b(0)\"\n  offset_bits = 8\n  type = \"i16\"\n  \
          description = \"*/ --> \\\"\\\"\\\" end\"\n",
     )
     .unwrap();
@@ -738,4 +754,53 @@ fn units_are_types_in_generated_code() {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// A conditional `[[type]]` member's leaves must not crash `eng()` when
+/// the gate is closed — the generated module emits `None` for them, and
+/// real values when it opens.
+#[test]
+fn python_eng_survives_absent_conditional_record() {
+    let d = dict::from_str(
+        "[mission]\nname = \"sat\"\nversion = \"1.0.0\"\n\n\
+         [[type]]\nname = \"Vec3\"\n\n\
+         [[type.field]]\nname = \"x\"\noffset_bits = 0\ntype = \"i16\"\n\n\
+         [[type.field]]\nname = \"y\"\noffset_bits = 16\ntype = \"i16\"\n\n\
+         [[type.field]]\nname = \"z\"\noffset_bits = 32\ntype = \"i16\"\n\n\
+         [[type]]\nname = \"State\"\n\n\
+         [[type.field]]\nname = \"mode\"\noffset_bits = 0\ntype = \"u8\"\n\n\
+         [[type.field]]\nname = \"pos\"\noffset_bits = 8\ntype = \"Vec3\"\nif = \"mode == 1\"\n\n\
+         [[packet]]\nname = \"nav\"\napid = 0x60\nsecondary_header = \"none\"\n\n\
+         [[packet.field]]\nname = \"state\"\noffset_bits = 0\ntype = \"State\"\n",
+    )
+    .unwrap();
+    assert_eq!(lint::error_count(&lint::lint(&d)), 0);
+    let py = python::generate(&d);
+    if !have("python3", "--version") {
+        eprintln!("skipped: no `python3` on PATH");
+        return;
+    }
+    let dir = scratch("cond-rec-py");
+    std::fs::write(dir.join("m.py"), &py).unwrap();
+    // mode=0 -> pos absent (the record's span is fixed — the gate only
+    // controls decoding); mode=1 -> pos present. Both packets carry the
+    // full 7-octet record span.
+    let script = "import sys\nsys.path.insert(0, sys.argv[1])\nimport m\n\
+        p = m.Nav.decode(bytes(7))\n\
+        e = p.eng()\n\
+        assert e['state.pos.x'] is None and e['state.pos.y'] is None and e['state.pos.z'] is None, e\n\
+        p = m.Nav.decode(bytes([1, 1, 2, 3, 4, 5, 6]))\n\
+        e = p.eng()\n\
+        assert e['state.pos.x'] == 258.0 and e['state.pos.z'] == 1286.0, e\n\
+        print('ok')";
+    let out = Command::new("python3")
+        .args(["-I", "-c", script, dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

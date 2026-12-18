@@ -1,13 +1,13 @@
 {
   "name": "flightzen",
-  "version": "0.3.0",
+  "version": "0.5.0",
   "description": "Spacecraft packet dictionaries as code: lint, decode, diff, explain and generate CCSDS packets — the flightzen-core WASM build with a small JS API and CLI.",
   "license": "Apache-2.0",
   "type": "module",
   "main": "./index.mjs",
   "bin": {
-    "flightzen": "./bin/flightzen.mjs",
-    "flightzen-mcp": "./bin/flightzen-mcp.mjs"
+    "flightzen": "bin/flightzen.mjs",
+    "flightzen-mcp": "bin/flightzen-mcp.mjs"
   },
   "files": [
     "index.mjs",
@@ -34,7 +34,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/kaalZ-aerospace/flightzen",
+    "url": "git+https://github.com/kaalZ-aerospace/flightzen.git",
     "directory": "npm"
   },
   "homepage": "https://github.com/kaalZ-aerospace/flightzen",

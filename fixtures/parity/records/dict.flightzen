@@ -1,0 +1,80 @@
+# Parity case: [[type]] records — dotted leaf keys (`state.pos.x`,
+# `track[0].z`) held to every decoder surface.
+#
+# `State.pos` is a conditional record member: the record's span is fixed
+# (the gate controls decoding, not layout), so packets are always 23
+# data octets and `state.pos.*` keys appear only when `mode == 1`.
+
+[mission]
+name = "REC"
+version = "1.0.0"
+endianness = "big"
+description = "records parity case (synthetic)"
+
+[[type]]
+name = "Vec3"
+  [[type.field]]
+  name = "x"
+  offset_bits = 0
+  type = "i16"
+  unit = "m"
+  [[type.field]]
+  name = "y"
+  offset_bits = 16
+  type = "i16"
+  unit = "m"
+  [[type.field]]
+  name = "z"
+  offset_bits = 32
+  type = "i16"
+  # Conditional scalar inside a record: decodes only when this record
+  # instance's `x` is positive — the gate travels with each element.
+  [[type.field]]
+  name = "w"
+  offset_bits = 48
+  type = "i8"
+  if = "x > 0"
+
+[[type]]
+name = "State"
+  [[type.field]]
+  name = "mode"
+  offset_bits = 0
+  type = "u2"
+  # XTCE aggregates are sequential — an implicit gap inside [[type]]
+  # would not survive export, so the pad is an explicit member.
+  [[type.field]]
+  name = "pad"
+  offset_bits = 2
+  type = "u6"
+  [[type.field]]
+  name = "pos"
+  offset_bits = 8
+  type = "Vec3"
+  if = "mode == 1"
+
+[[packet]]
+name = "NAV"
+apid = 0x060
+secondary_header = "none"
+  [[packet.field]]
+  name = "state"
+  offset_bits = 0
+  type = "State"
+  [[packet.field]]
+  name = "track"
+  offset_bits = 64
+  type = "Vec3[2]"
+  [[packet.field]]
+  name = "blob"
+  offset_bits = 176
+  type = "bytes[4]"
+
+[[command]]
+name = "SETV"
+apid = 0x061
+secondary_header = "none"
+  [[command.arg]]
+  name = "target"
+  offset_bits = 0
+  type = "Vec3"

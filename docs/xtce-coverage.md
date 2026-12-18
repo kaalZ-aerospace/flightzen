@@ -19,6 +19,8 @@ Every member becomes a `Parameter`/`Argument`, a `*ParameterType`/
 | `type` (integers, floats, `u1`) | `Integer`/`Float`/`Enumerated`/`Boolean` type + `IntegerDataEncoding`/`FloatDataEncoding` with `sizeInBits`, `encoding`, `byteOrder` (always explicit) |
 | `scalar[N]` array | `ArrayParameterType`/`ArrayArgumentType`, one `Dimension`, fixed `StartingIndex`/`EndingIndex`, `ArrayParameterRefEntry`/`ArrayArgumentRefEntry` |
 | `string[N]` | `StringParameterType`/`StringArgumentType`, `Fixed` `SizeInBits` = `8 * N` |
+| `bytes[N]` | `BinaryParameterType`/`BinaryArgumentType`, `FixedSizeInBits` = `8 * N`, `BinaryDataEncoding` |
+| `terminator` | `TerminationChar` in the member's `StringDataEncoding`/`BinaryDataEncoding` in **1.3**; `FlightZen:terminator` ancillary in **1.2** (where `TerminationChar` is string-only) |
 | `endianness` | `byteOrder` on the member's own encoding |
 | `calibration` | `DefaultCalibrator`: `PolynomialCalibrator` (orders ≤ 16) or order-1 `SplineCalibrator` |
 | `limits` | `DefaultAlarm/StaticAlarmRanges` (`WarningRange`, `CriticalRange`) |
@@ -28,13 +30,15 @@ Every member becomes a `Parameter`/`Argument`, a `*ParameterType`/
 | `id` | `Comparison` restriction (TM) / `ArgumentAssignment` (TC) on the named member |
 | `length = "<member>"` | `FlightZen:length` ancillary on the member — plus, in **1.3 only**, the native form where the wire semantics coincide: `EndingIndex/DynamicValue` (`count - 1` of an instance ref) for a last-member array, `Variable` encoding (`maxSizeInBits`, `8 * count` buffer, `TerminationChar 00`) for a last-member string. Interior variable members keep `Fixed` — XTCE's dynamic forms declare the span absent, which is only true for the last member — and `length = "packet"` has no XTCE form; it is ancillary only. An array's cap rides `FlightZen:cap` whenever the native `DynamicValue` is emitted |
 | `if = "<member> <op> <int>"` | `FlightZen:if` ancillary on the member — plus native `IncludeCondition`/`MatchCriteria`/`Comparison` (raw value only) when the member is last on the wire, since `IncludeCondition` declares the span absent |
+| `type = "Name"` on a member / `[[type]]` | `AggregateParameterType`/`AggregateArgumentType` named `fz_Agg_<name>` (emitted once per side — parameter-side and argument-side aggregates share the name, and the importer dedups identical definitions silently). A record array becomes `ArrayParameterType`/`ArrayArgumentType` whose `arrayTypeRef` is the aggregate; a bare record references it directly. Members inside an aggregate are **sequential** — XTCE has no intra-aggregate location, so a gap between `[[type]]` members or `size_bits` tail padding would change the wire layout; lint FZ025 warns and the fix is an explicit pad member (see `fixtures/parity/records`) |
 | `expr` | `FlightZen:expr` ancillary on the parameter (the expression text), `FlightZen:derived` ancillary on the container (`index⇥name` placement lines so declaration order round-trips). The member has no entry |
 | Names XTCE cannot spell | `FlightZen:name` ancillary |
 | `[mission]` | `SpaceSystem@name`, `Header@version`; secondary headers ride base containers and restrictions (`pus_tm_v2`/`pus_tc_v2` when the time code is known). The onboard time code itself has no XTCE form — pass `--cuc`/`--epoch` on import |
 
 `FlightZen:` ancillary names are the compatibility contract:
 `FlightZen:name`, `FlightZen:length`, `FlightZen:cap`, `FlightZen:if`,
-`FlightZen:expr`, `FlightZen:derived`, `FlightZen:enum`. Importers that
+`FlightZen:expr`, `FlightZen:derived`, `FlightZen:enum`,
+`FlightZen:terminator`. Importers that
 don't know them see an ordinary XTCE document; FlightZen's own importer
 restores the model from them.
 
@@ -50,7 +54,7 @@ The member drops out; everything else is unaffected.
   integer member) without a `FlightZen:cap` bound — *last entry only*;
   mid-container it is a hard error.
 - Any member whose type is unsupported **but declares a bit size** —
-  e.g. `BinaryParameterType` with a fixed size, an odd integer encoding
+  e.g. an odd integer encoding
   (`onesComplement`, `signMagnitude`), a non-IEEE float, an integer
   wider than 64 bits. The span is kept; the member is skipped.
 
@@ -73,6 +77,11 @@ The member drops out; everything else is unaffected.
 - Malformed `FlightZen:*` ancillary lines (`enum` entries, `derived`
   placement lines) — dropped, never guessed.
 - Duplicate names across nested `SpaceSystem`s — the first wins.
+- A `[[type]]`-shaped aggregate declared identically in the parameter
+  and argument type sets (our own `fz_Agg_*` export does this) — the
+  definitions agree, so the first is kept without a note; genuinely
+  different aggregates under one name still note `defined by more than
+  one aggregate`.
 - A non-semver `Header@version` becomes `0.1.0` with a note.
 
 ### Hard error — the import fails
@@ -81,8 +90,9 @@ The layout cannot be trusted; nothing is guessed. `flightzen import`
 exits non-zero naming the construct:
 
 - Unsupported member **without** a declared bit size: aggregates,
-  `AbsoluteTime`/`RelativeTime`, leading-size or unsized strings,
-  multi-dimensional or unindexed arrays, a `DynamicValue` bound that is
+  `AbsoluteTime`/`RelativeTime`, unsized strings or binary blocks, a
+  `LeadingSize` wider than `u64`, multi-dimensional or unindexed
+  arrays, a `DynamicValue` bound that is
   not `count - 1` of an integer member, a variable string not `8 *
   count` shaped.
 - An entry kind other than `ParameterRefEntry` / `ArrayParameterRefEntry`

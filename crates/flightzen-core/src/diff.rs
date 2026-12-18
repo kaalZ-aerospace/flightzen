@@ -12,6 +12,7 @@
 //! enough for the changes (for `0.y.z`, a minor bump may carry breaking changes).
 
 use crate::model::*;
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -187,6 +188,14 @@ fn cal_text(d: &Dictionary, c: &Option<CalibrationRef>) -> String {
     }
 }
 
+/// `ty` spelled with its `[[type]]` reference (`Vec3`, `Vec3[4]`).
+fn type_text(ty: DataType, tref: Option<&TypeRef>) -> String {
+    match (ty, tref) {
+        (DataType::Record, Some(t)) => t.to_string(),
+        _ => ty.to_string(),
+    }
+}
+
 fn pair_text(p: &Option<[f64; 2]>) -> String {
     p.map_or_else(|| "none".into(), |[a, b]| format!("[{a}, {b}]"))
 }
@@ -200,6 +209,7 @@ pub fn diff(old: &Dictionary, new: &Dictionary) -> DiffReport {
     };
     mission(&mut cx);
     calibrations(&mut cx);
+    types(&mut cx);
     packets(&mut cx);
     commands(&mut cx);
     cx.out
@@ -291,6 +301,7 @@ fn calibrations(cx: &mut Cx<'_>) {
 type MemberAttrs<'a> = (
     u32,
     DataType,
+    Option<&'a TypeRef>,
     Endianness,
     &'a Option<LenSource>,
     &'a Option<Cond>,
@@ -302,13 +313,17 @@ type MemberAttrs<'a> = (
 
 #[allow(clippy::too_many_arguments)]
 fn value_changes(cx: &mut Cx<'_>, path: &str, o: MemberAttrs<'_>, n: MemberAttrs<'_>) {
-    let (oo, ot, oe, ol, oi, ox, oc, ou, oen) = o;
-    let (no, nt, ne, nl, ni, nx, nc, nu, nen) = n;
+    let (oo, ot, otr, oe, ol, oi, ox, oc, ou, oen) = o;
+    let (no, nt, ntr, ne, nl, ni, nx, nc, nu, nen) = n;
     if oo != no {
         cx.push(Class::Breaking, path, format!("offset_bits {oo} -> {no}"));
     }
-    if ot != nt {
-        cx.push(Class::Breaking, path, format!("type {ot} -> {nt}"));
+    if ot != nt || otr != ntr {
+        cx.push(
+            Class::Breaking,
+            path,
+            format!("type {} -> {}", type_text(ot, otr), type_text(nt, ntr)),
+        );
     }
     if ol != nl {
         let show = |l: &Option<LenSource>| match l {
@@ -385,6 +400,195 @@ fn value_changes(cx: &mut Cx<'_>, path: &str, o: MemberAttrs<'_>, n: MemberAttrs
                 Class::Minor,
                 path,
                 format!("enum value {} (`{}`) added", e.raw, e.label),
+            );
+        }
+    }
+}
+
+/// Every packet and command whose members reference `names` or a type
+/// that (transitively) references them — the blast radius of a `[[type]]`
+/// change. Sorted for stable output.
+fn type_users(d: &Dictionary, names: &BTreeSet<String>) -> Vec<String> {
+    let mut affected = names.clone();
+    loop {
+        let mut grew = false;
+        for t in &d.types {
+            if affected.contains(&t.name) {
+                continue;
+            }
+            if t.fields.iter().any(|f| {
+                f.type_ref
+                    .as_ref()
+                    .is_some_and(|r| affected.contains(&r.name))
+            }) {
+                affected.insert(t.name.clone());
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    let mut users = Vec::new();
+    for p in &d.packets {
+        if p.fields.iter().any(|f| {
+            f.type_ref
+                .as_ref()
+                .is_some_and(|r| affected.contains(&r.name))
+        }) {
+            users.push(format!("packet[{}]", p.name));
+        }
+    }
+    for c in &d.commands {
+        if c.args.iter().any(|a| {
+            a.type_ref
+                .as_ref()
+                .is_some_and(|r| affected.contains(&r.name))
+        }) {
+            users.push(format!("command[{}]", c.name));
+        }
+    }
+    users.sort();
+    users
+}
+
+/// `[[type]]` records. A change to a *used* type is breaking and names
+/// its blast radius — every packet and command that references it,
+/// directly or through another type. Unused types report like unused
+/// calibrations: additions and removals are minor/patch.
+fn types(cx: &mut Cx<'_>) {
+    let (old, new) = (cx.old, cx.new);
+    for ot in &old.types {
+        let path = format!("type[{}]", ot.name);
+        let Some(nt) = new.types.iter().find(|t| t.name == ot.name) else {
+            let users = type_users(old, &BTreeSet::from([ot.name.clone()]));
+            if users.is_empty() {
+                cx.push(Class::Patch, &path, "removed (unused)".into());
+            } else {
+                cx.push(
+                    Class::Breaking,
+                    &path,
+                    format!("removed — used by {}", users.join(", ")),
+                );
+            }
+            continue;
+        };
+        let users = type_users(new, &BTreeSet::from([ot.name.clone()]));
+        let used = !users.is_empty();
+        let member_class = if used { Class::Breaking } else { Class::Minor };
+        let radius = |msg: &str| {
+            if used {
+                format!("{msg} — affects {}", users.join(", "))
+            } else {
+                msg.to_string()
+            }
+        };
+        for of in &ot.fields {
+            let fpath = format!("{path}.field[{}]", of.name);
+            let Some(nf) = nt.fields.iter().find(|f| f.name == of.name) else {
+                cx.push(member_class, &fpath, radius("removed"));
+                continue;
+            };
+            // Leaf changes are breaking when the type is used (every
+            // consumer's decoded keys shift); collect then re-classify
+            // so the blast radius lands on each one.
+            let mut sub = Cx {
+                old,
+                new,
+                out: Vec::new(),
+            };
+            value_changes(
+                &mut sub,
+                &fpath,
+                (
+                    of.offset_bits,
+                    of.ty,
+                    of.type_ref.as_ref(),
+                    of.endianness.unwrap_or(old.mission.endianness),
+                    &of.length,
+                    &of.if_,
+                    of.expr.as_ref(),
+                    cal_text(old, &of.calibration),
+                    &of.unit,
+                    &of.enumeration,
+                ),
+                (
+                    nf.offset_bits,
+                    nf.ty,
+                    nf.type_ref.as_ref(),
+                    nf.endianness.unwrap_or(new.mission.endianness),
+                    &nf.length,
+                    &nf.if_,
+                    nf.expr.as_ref(),
+                    cal_text(new, &nf.calibration),
+                    &nf.unit,
+                    &nf.enumeration,
+                ),
+            );
+            let (ow, oa) = of.limits.map_or((None, None), |l| (l.warn, l.alarm));
+            let (nw, na) = nf.limits.map_or((None, None), |l| (l.warn, l.alarm));
+            if ow != nw {
+                sub.push(
+                    Class::Minor,
+                    &fpath,
+                    format!("warn limits {} -> {}", pair_text(&ow), pair_text(&nw)),
+                );
+            }
+            if oa != na {
+                sub.push(
+                    Class::Minor,
+                    &fpath,
+                    format!("alarm limits {} -> {}", pair_text(&oa), pair_text(&na)),
+                );
+            }
+            if of.description != nf.description {
+                sub.push(Class::Patch, &fpath, "description changed".into());
+            }
+            for ch in sub.out {
+                let class = if used {
+                    ch.class
+                } else {
+                    match ch.class {
+                        Class::Breaking => Class::Minor,
+                        c => c,
+                    }
+                };
+                let msg = if ch.class == Class::Patch {
+                    ch.message
+                } else {
+                    radius(&ch.message)
+                };
+                cx.push(class, &ch.path, msg);
+            }
+        }
+        for nf in &nt.fields {
+            if !ot.fields.iter().any(|f| f.name == nf.name) {
+                cx.push(
+                    member_class,
+                    &format!("{path}.field[{}]", nf.name),
+                    radius(&format!(
+                        "added at bit {} ({})",
+                        nf.offset_bits,
+                        type_text(nf.ty, nf.type_ref.as_ref())
+                    )),
+                );
+            }
+        }
+        if ot.description != nt.description {
+            cx.push(Class::Patch, &path, "description changed".into());
+        }
+    }
+    for nt in &new.types {
+        if !old.types.iter().any(|t| t.name == nt.name) {
+            let users = type_users(new, &BTreeSet::from([nt.name.clone()]));
+            cx.push(
+                Class::Minor,
+                &format!("type[{}]", nt.name),
+                if users.is_empty() {
+                    "added (unused)".into()
+                } else {
+                    format!("added — used by {}", users.join(", "))
+                },
             );
         }
     }
@@ -471,6 +675,7 @@ fn packets(cx: &mut Cx<'_>) {
                 (
                     of.offset_bits,
                     of.ty,
+                    of.type_ref.as_ref(),
                     of.endianness.unwrap_or(old.mission.endianness),
                     &of.length,
                     &of.if_,
@@ -482,6 +687,7 @@ fn packets(cx: &mut Cx<'_>) {
                 (
                     nf.offset_bits,
                     nf.ty,
+                    nf.type_ref.as_ref(),
                     nf.endianness.unwrap_or(new.mission.endianness),
                     &nf.length,
                     &nf.if_,
@@ -578,6 +784,7 @@ fn commands(cx: &mut Cx<'_>) {
                 (
                     oa.offset_bits,
                     oa.ty,
+                    oa.type_ref.as_ref(),
                     oa.endianness.unwrap_or(old.mission.endianness),
                     &oa.length,
                     &oa.if_,
@@ -589,6 +796,7 @@ fn commands(cx: &mut Cx<'_>) {
                 (
                     na.offset_bits,
                     na.ty,
+                    na.type_ref.as_ref(),
                     na.endianness.unwrap_or(new.mission.endianness),
                     &na.length,
                     &na.if_,

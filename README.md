@@ -16,14 +16,15 @@
 
 Calm before flight: catch dictionary errors on the ground, so nothing surprises you in orbit.
 
-FlightZen treats your telemetry and telecommand definitions like source code. Keep them in a `.flightzen` file, lint them in CI, and decode CCSDS packets and frames against them.
+FlightZen treats your telemetry and telecommand definitions like source code. Keep them in a `.flightzen` file, lint them in CI, and decode CCSDS packets and frames against them. [Why FlightZen](docs/why-flightzen.md) makes the case from the pains it removes.
 
-> Status: v0.3.0. Interfaces may change before 1.0; breaking changes are listed in the [changelog](CHANGELOG.md).
+> Status: v0.4.0. Interfaces may change before 1.0; breaking changes are listed in the [changelog](CHANGELOG.md).
 
 ## What it does
 
 | Command | What it does | Status |
 | :--- | :--- | :--- |
+| `flightzen init` | Scaffold a starter dictionary — `[mission]` block plus `--packet`/`--command` stubs — lint-clean out of the box | ✅ |
 | `flightzen lint` | Overlapping bit fields, APID collisions, impossible lengths, endianness mistakes, missing units, non-monotonic calibrations, out-of-range limits | ✅ |
 | `flightzen decode` | Space packets or TM/AOS frames to JSONL/CSV; flags `CRC_FAIL`, `SEQ_GAP`, `LEN_MISMATCH` | ✅ |
 | `flightzen import` | Spreadsheet ICD (CSV / XLSX), XTCE 1.2/1.3 or cFS EDS (`.xml`), an F Prime JSON dictionary (`.json`), or C header structs (`.h`) to `.flightzen`; anything the source can say that the model cannot is reported, never guessed | ✅ |
@@ -175,7 +176,7 @@ rate_hz = 1
   enum = { 0 = "OFF", 1 = "ON" }
 ```
 
-The full format is documented in [docs/dictionary-format.md](docs/dictionary-format.md). Importing from spreadsheets, XTCE, cFS EDS, F Prime or C headers is covered in [docs/importing.md](docs/importing.md), generating C, Python and XTCE in [docs/codegen.md](docs/codegen.md), and CI gates in [docs/ci.md](docs/ci.md). What FlightZen claims — and what it does not — is written down in [docs/claims.md](docs/claims.md). `fixtures/kz-sim-1.flightzen` is a complete synthetic reference mission (a 6U Earth-observation cubesat with about 200 parameters and 30 commands). [`dictionaries/`](dictionaries/) holds curated dictionaries from licensed public sources — NASA cFE EDS, the FPP reference deployment, a PUS-C services skeleton — to adapt rather than start from blank; [docs/heritage.md](docs/heritage.md) records the flown-mission lineage behind those formats. Agent hosts can use the tools directly through the bundled [MCP server](docs/mcp.md) (`npx -y -p flightzen flightzen-mcp`).
+The full format is documented in [docs/dictionary-format.md](docs/dictionary-format.md). Importing from spreadsheets, XTCE, cFS EDS, F Prime or C headers is covered in [docs/importing.md](docs/importing.md), generating C, Python and XTCE in [docs/codegen.md](docs/codegen.md), and CI gates in [docs/ci.md](docs/ci.md). What FlightZen claims — and what it does not — is written down in [docs/claims.md](docs/claims.md), and [docs/landscape.md](docs/landscape.md) analyses where it stands against the surveyed tools (ground systems, decode libraries, dictionary formats). `fixtures/kz-sim-1.flightzen` is a complete synthetic reference mission (a 6U Earth-observation cubesat with about 200 parameters and 30 commands). [`dictionaries/`](dictionaries/) holds curated dictionaries from licensed public sources — NASA cFE EDS, the FPP reference deployment, a PUS-C services skeleton — to adapt rather than start from blank; [docs/heritage.md](docs/heritage.md) records the flown-mission lineage behind those formats. Agent hosts can use the tools directly through the bundled [MCP server](docs/mcp.md) (`npx -y -p flightzen flightzen-mcp`).
 
 ## Protocols
 

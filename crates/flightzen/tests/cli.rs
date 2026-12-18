@@ -590,7 +590,7 @@ fn import_c_header_then_lint() {
     assert_eq!(o.status.code(), Some(0), "{err}");
     assert!(!err.contains("conditionals"), "{err}");
     assert!(
-        err.contains("imported 1 packets (48 parameters), 1 commands; lint: 0 error(s)"),
+        err.contains("imported 1 packets (33 parameters), 1 commands; lint: 0 error(s)"),
         "{err}"
     );
     let l = fz(&["lint", out.to_str().unwrap()]);
@@ -628,6 +628,63 @@ fn fmt_check() {
         fz(&["fmt", "--check", p.to_str().unwrap()]).status.code(),
         Some(0)
     );
+}
+
+#[test]
+fn init_scaffolds_a_lint_clean_dictionary() {
+    let dir = std::env::temp_dir().join(format!("fz-init-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("sat.flightzen");
+    let f = file.to_str().unwrap();
+
+    // Refuses to overwrite without --force.
+    assert_eq!(
+        fz(&[
+            "init",
+            f,
+            "--packet",
+            "HK=0x100",
+            "--command",
+            "RESET=0x300"
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(fz(&["init", f]).status.code(), Some(2));
+
+    // The scaffold lints clean out of the box.
+    assert_eq!(fz(&["lint", f]).status.code(), Some(0));
+
+    // --force rewrites; names and options land in the file.
+    assert_eq!(
+        fz(&[
+            "init",
+            f,
+            "--force",
+            "--name",
+            "KaalSat-1",
+            "--endianness",
+            "little",
+            "--spacecraft-id",
+            "0x2A",
+            "--packet",
+            "TLM=0x101",
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("name = \"KaalSat-1\""), "{text}");
+    assert!(text.contains("endianness = \"little\""), "{text}");
+    assert!(text.contains("spacecraft_id = 0x002A"), "{text}");
+    assert!(text.contains("name = \"TLM\""), "{text}");
+    assert!(text.contains("apid = 257"), "{text}");
+    assert!(!text.contains("name = \"HK\""), "{text}");
+    assert_eq!(fz(&["lint", f]).status.code(), Some(0));
+
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -853,9 +910,19 @@ fn sign_keygen_verify_tamper_end_to_end() {
     let (dict, key) = (dict.to_str().unwrap(), key_path.to_str().unwrap());
 
     // keygen → sign → verify round trip; comments and fmt survive.
-    let o = fz(&["keygen", key]);
-    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
-    assert!(stdout(&o).contains("signer = "), "{:?}", stdout(&o));
+    // `keygen` draws entropy from /dev/urandom — Unix only; elsewhere the
+    // documented fallback is writing 32 bytes as hex yourself.
+    #[cfg(unix)]
+    {
+        let o = fz(&["keygen", key]);
+        assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+        assert!(stdout(&o).contains("signer = "), "{:?}", stdout(&o));
+    }
+    #[cfg(not(unix))]
+    {
+        assert_eq!(fz(&["keygen", key]).status.code(), Some(2));
+        std::fs::write(&key_path, format!("{}\n", "42".repeat(32))).unwrap();
+    }
     let o = fz(&["sign", dict, "--key", key]);
     assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
     let signed = std::fs::read_to_string(dict).unwrap();

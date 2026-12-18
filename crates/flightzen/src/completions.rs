@@ -12,7 +12,7 @@ _flightzen() {
     cmd="${COMP_WORDS[1]}"
 
     if ((COMP_CWORD == 1)); then
-        COMPREPLY=($(compgen -W "lint decode verify sim import explain diff fmt gen book keygen sign completions rules --help --version" -- "$cur"))
+        COMPREPLY=($(compgen -W "init lint decode verify sim import explain diff fmt gen book keygen sign completions rules --help --version" -- "$cur"))
         return
     fi
 
@@ -34,6 +34,7 @@ _flightzen() {
 
     if [[ "$cur" == -* ]]; then
         case "$cmd" in
+            init)        COMPREPLY=($(compgen -W "--name --version --endianness --spacecraft-id --packet --command --force -o --output" -- "$cur")) ;;
             lint)        COMPREPLY=($(compgen -W "--format --deny-warnings" -- "$cur")) ;;
             decode)      COMPREPLY=($(compgen -W "--dict --frames --binary --format --keep-idle --fail-on-anomaly" -- "$cur")) ;;
             verify)      COMPREPLY=($(compgen -W "--dict --frames --binary --keep-idle --golden --bless" -- "$cur")) ;;
@@ -51,7 +52,7 @@ _flightzen() {
     fi
 
     case "$cmd" in
-        lint|diff|fmt|gen|book|explain|verify|sim|sign)
+        lint|diff|fmt|gen|book|explain|verify|sim|sign|init)
             COMPREPLY=($(compgen -f -X '!*.flightzen' -- "$cur")) ;;
         keygen)
             COMPREPLY=($(compgen -f -- "$cur")) ;;
@@ -70,7 +71,7 @@ const ZSH: &str = r#"#compdef flightzen
 # (any directory in your $fpath works; then `compinit`)
 _flightzen() {
     local -a cmds
-    cmds=(lint decode verify sim import explain diff fmt gen book keygen sign completions rules)
+    cmds=(init lint decode verify sim import explain diff fmt gen book keygen sign completions rules)
 
     if ((CURRENT == 2)); then
         _describe 'command' cmds
@@ -94,6 +95,7 @@ _flightzen() {
     esac
 
     case "$cmd" in
+        init)    _arguments '--name[mission name]:' '--version[semver]:' '--endianness:endianness:(big little)' '--spacecraft-id[SCID]:' '*--packet[NAME=APID]:' '*--command[NAME=APID]:' '--force[overwrite]' '(-o --output)'{-o,--output}'[out file]:file:_files' '*:dictionary:_files -g "*.flightzen"' ;;
         lint)    _arguments '--format[output format]:format:(text json github gitlab)' '--deny-warnings[fail on warnings]' '*:dictionary:_files -g "*.flightzen"' ;;
         decode)  _arguments '--dict[dictionary file]:dictionary:_files -g "*.flightzen"' '--frames[TM frames]' '--binary[raw bytes]' '--format[output]:format:(jsonl csv)' '--keep-idle[keep idle packets]' '--fail-on-anomaly[exit 1 on anomalies]' '*:input:_files' ;;
         verify)  _arguments '--dict[dictionary file]:dictionary:_files -g "*.flightzen"' '--frames[TM frames]' '--binary[raw bytes]' '--keep-idle[keep idle packets]' '--golden[golden file]:golden:_files' '--bless[re-record the golden file]' '*:input:_files' ;;
@@ -115,6 +117,7 @@ _flightzen "$@"
 const FISH: &str = r#"# fish completion for flightzen(1). Install with:
 #   flightzen completions fish > ~/.config/fish/completions/flightzen.fish
 complete -c flightzen -f
+complete -c flightzen -n '__fish_use_subcommand' -a 'init' -d 'Write a starter dictionary'
 complete -c flightzen -n '__fish_use_subcommand' -a 'lint' -d 'Check dictionaries'
 complete -c flightzen -n '__fish_use_subcommand' -a 'decode' -d 'Packets/frames to JSONL/CSV'
 complete -c flightzen -n '__fish_use_subcommand' -a 'verify' -d 'Compare a capture with its golden decode'
@@ -131,6 +134,14 @@ complete -c flightzen -n '__fish_use_subcommand' -a 'completions' -d 'Print a co
 complete -c flightzen -n '__fish_use_subcommand' -a 'rules' -d 'List lint codes'
 complete -c flightzen -l help -d 'Show usage'
 complete -c flightzen -l version -d 'Show version'
+complete -c flightzen -n '__fish_seen_subcommand_from init' -l name -r
+complete -c flightzen -n '__fish_seen_subcommand_from init' -l version -r
+complete -c flightzen -n '__fish_seen_subcommand_from init' -l endianness -a 'big little'
+complete -c flightzen -n '__fish_seen_subcommand_from init' -l spacecraft-id -r
+complete -c flightzen -n '__fish_seen_subcommand_from init' -l packet -r
+complete -c flightzen -n '__fish_seen_subcommand_from init' -l command -r
+complete -c flightzen -n '__fish_seen_subcommand_from init' -l force
+complete -c flightzen -n '__fish_seen_subcommand_from init' -s o -l output -r -F
 for cmd in lint diff
     complete -c flightzen -n "__fish_seen_subcommand_from $cmd" -l format -a 'text json github gitlab'
 end
@@ -180,7 +191,7 @@ complete -c flightzen -n '__fish_seen_subcommand_from sign' -l key -r -F
 complete -c flightzen -n '__fish_seen_subcommand_from sign' -s o -l output -r -F
 complete -c flightzen -n '__fish_seen_subcommand_from keygen' -F
 complete -c flightzen -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish powershell'
-complete -c flightzen -n '__fish_seen_subcommand_from lint diff fmt gen book sign' -F -a '*.flightzen'
+complete -c flightzen -n '__fish_seen_subcommand_from lint diff fmt gen book sign init' -F -a '*.flightzen'
 "#;
 
 const POWERSHELL: &str = r#"# powershell completion for flightzen(1). Install by adding to $PROFILE:
@@ -188,8 +199,9 @@ const POWERSHELL: &str = r#"# powershell completion for flightzen(1). Install by
 Register-ArgumentCompleter -Native -CommandName flightzen -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
     $words = $commandAst.CommandElements | ForEach-Object { $_.ToString() }
-    $commands = 'lint','decode','verify','sim','import','explain','diff','fmt','gen','book','keygen','sign','completions','rules'
+    $commands = 'init','lint','decode','verify','sim','import','explain','diff','fmt','gen','book','keygen','sign','completions','rules'
     $opts = @{
+        init    = '--name','--version','--endianness','--spacecraft-id','--packet','--command','--force','-o','--output'
         lint    = '--format','--deny-warnings'
         decode  = '--dict','--frames','--binary','--format','--keep-idle','--fail-on-anomaly'
         verify  = '--dict','--frames','--binary','--keep-idle','--golden','--bless'

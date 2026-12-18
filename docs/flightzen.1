@@ -1,7 +1,17 @@
-.TH FLIGHTZEN 1 "2026-12-13" "flightzen 0.2.0" "User Commands"
+.TH FLIGHTZEN 1 "2026-12-17" "flightzen 0.4.0" "User Commands"
 .SH NAME
 flightzen \- spacecraft packet dictionaries as code
 .SH SYNOPSIS
+.B flightzen
+.BR init " " [ FILE ]
+.RI [ \-\-name " " NAME ]
+.RI [ \-\-version " " SEMVER ]
+.RI [ \-\-endianness " " big|little ]
+.RI [ \-\-spacecraft\-id " " N ]
+.RI [ \-\-packet " " NAME=APID "]... " [ \-\-command " " NAME=APID "]..."
+.RI [ \-\-force ]
+.RI [ \-o " " OUT ]
+.br
 .B flightzen
 .BR lint " " <DICT>...
 [\fB\-\-format\fR text|json|github|gitlab] [\fB\-\-deny-warnings\fR]
@@ -100,6 +110,17 @@ uplink, variable-length frames) or [mission].uslp_frame (732.1-B,
 variable primary header, direction by its
 .B uplink
 flag).
+.PP
+.B init
+writes a starter dictionary: a
+.I [mission]
+block (name, version, endianness, optional spacecraft id and CUC time
+code) plus optional packet and command stubs from repeated
+.B NAME=APID
+.BR \-\-packet " / " \-\-command
+arguments, so a new mission has a lint-clean file to fill in instead of
+a blank page. It refuses to overwrite an existing file without
+.BR \-\-force .
 .PP
 .B import
 reads spreadsheet ICDs (CSV/XLSX), XTCE 1.2 and 1.3, cFS EDS, F Prime JSON

@@ -15,6 +15,8 @@ pub enum Raw {
     Float(f64),
     /// Decoded text of a `string[N]` field (content up to the first NUL).
     Text(String),
+    /// Octet blob of a `bytes[N]` field, rendered `0x…` uppercase hex.
+    Bytes(String),
 }
 
 impl Raw {
@@ -24,7 +26,7 @@ impl Raw {
             Self::Uint(u) => *u as f64,
             Self::Int(i) => *i as f64,
             Self::Float(f) => *f,
-            Self::Text(_) => f64::NAN,
+            Self::Text(_) | Self::Bytes(_) => f64::NAN,
         }
     }
     /// Integer view used for enum lookup.
@@ -32,7 +34,7 @@ impl Raw {
         match self {
             Self::Uint(u) => Some(*u as i128),
             Self::Int(i) => Some(*i as i128),
-            Self::Float(_) | Self::Text(_) => None,
+            Self::Float(_) | Self::Text(_) | Self::Bytes(_) => None,
         }
     }
 }
@@ -129,6 +131,16 @@ pub fn read(buf: &[u8], offset: u64, ty: DataType, endian: Endianness) -> Result
         check_le(offset, octets as u32 * 8)?;
         return Ok(Raw::Text(decode_text(octets_at(buf, offset, octets)?)));
     }
+    if let DataType::Bytes(octets) = ty {
+        check_le(offset, octets as u32 * 8)?;
+        return Ok(Raw::Bytes(alloc::format!(
+            "0x{}",
+            crate::hex::encode(octets_at(buf, offset, octets)?)
+        )));
+    }
+    if ty == DataType::Record {
+        return Err(BitError::BadWidth);
+    }
     let width = ty.bits();
     let mut v = read_bits(buf, offset, width)?;
     if endian == Endianness::Little && width > 8 {
@@ -143,7 +155,9 @@ pub fn read(buf: &[u8], offset: u64, ty: DataType, endian: Endianness) -> Result
         }
         DataType::F32 => Raw::Float(f32::from_bits(v as u32) as f64),
         DataType::F64 => Raw::Float(f64::from_bits(v)),
-        DataType::Array(..) | DataType::Text(_) => return Err(BitError::BadWidth),
+        DataType::Array(..) | DataType::Text(_) | DataType::Bytes(_) | DataType::Record => {
+            return Err(BitError::BadWidth)
+        }
     })
 }
 
@@ -182,6 +196,24 @@ pub fn write(
         dst.fill(0);
         dst[..n].copy_from_slice(&s.as_bytes()[..n]);
         return Ok(());
+    }
+    if let DataType::Bytes(octets) = ty {
+        check_le(offset, octets as u32 * 8)?;
+        let Raw::Bytes(h) = raw else {
+            return Err(BitError::Overflow);
+        };
+        let raw_bytes = crate::hex::decode(h.strip_prefix("0x").unwrap_or(&h))
+            .map_err(|_| BitError::Overflow)?;
+        let n = raw_bytes.len().min(octets as usize);
+        let dst = buf
+            .get_mut((offset / 8) as usize..(offset / 8) as usize + octets as usize)
+            .ok_or(BitError::OutOfBounds)?;
+        dst.fill(0);
+        dst[..n].copy_from_slice(&raw_bytes[..n]);
+        return Ok(());
+    }
+    if ty == DataType::Record {
+        return Err(BitError::BadWidth);
     }
     let width = ty.bits();
     let mut v = match (ty, raw) {

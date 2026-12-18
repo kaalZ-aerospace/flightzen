@@ -115,8 +115,18 @@ struct Ty {
     array_dyn: Option<String>,
     /// Count member for a `DynamicValue`/`Variable` dynamic size (XTCE 1.3).
     dyn_src: Option<String>,
+    /// Terminator octet from `terminationChar` / `<TerminationChar>`.
+    terminator: Option<u8>,
+    /// `LeadingSize` tag width in bits (becomes a `<name>_len` member).
+    leading: Option<u8>,
     /// Size in bits even when the type is unsupported, if XTCE gives it.
     bits: Option<u32>,
+    /// `Aggregate*Type` members — a record `[[type]]` on import.
+    record: Option<Vec<RecMember>>,
+    /// The type's own XTCE name (needed to resolve record spans lazily).
+    name: String,
+    /// `shortDescription` on the type element.
+    desc: Option<String>,
     unsupported: Option<String>,
     endianness: Option<Endianness>,
     calibration: Option<Calibration>,
@@ -124,6 +134,15 @@ struct Ty {
     limits: Option<Limits>,
     range: Option<[f64; 2]>,
     enumeration: Vec<EnumEntry>,
+}
+
+/// One `<Member>` of an `Aggregate*Type`: a record field whose wire type is
+/// another named type (`tref`), with an optional `FlightZen:if` gate.
+#[derive(Debug, Clone)]
+struct RecMember {
+    name: String,
+    tref: String,
+    if_: Option<Cond>,
 }
 
 /// A named item (parameter or argument) with its type name.
@@ -146,6 +165,9 @@ struct Item {
     /// Derived expression from `FlightZen:expr` ancillary (dictionary-name
     /// space — the ancillary carries member names as written).
     fz_expr: Option<Expr>,
+    /// Terminator octet from `FlightZen:terminator` ancillary (what 1.2
+    /// `BinaryDataEncoding` cannot carry natively).
+    terminator: Option<u8>,
 }
 
 /// The `FlightZen:name` ancillary payload on a parameter or argument.
@@ -260,6 +282,20 @@ fn fz_cap(e: &Element, cx: &mut Ctx, what: &str) -> Option<u16> {
         Some(c) => Some(c),
         None => {
             cx.note(format!("{what}: malformed `FlightZen:cap` `{s}` dropped"));
+            None
+        }
+    }
+}
+
+/// The `FlightZen:terminator` ancillary payload — a hex octet.
+fn fz_terminator(e: &Element, cx: &mut Ctx, what: &str) -> Option<u8> {
+    let s = fz_payload(e, "FlightZen:terminator")?;
+    match u8::from_str_radix(s, 16) {
+        Ok(t) => Some(t),
+        Err(_) => {
+            cx.note(format!(
+                "{what}: malformed `FlightZen:terminator` `{s}` dropped"
+            ));
             None
         }
     }
@@ -455,7 +491,67 @@ fn resolved<'a>(ty: &'a Ty, item: &Item, d: &'a Defs<'a>) -> Option<(DataType, &
 
 /// Fixed size in bits, resolving arrays through their element type.
 fn fixed_bits(ty: &Ty, item: &Item, d: &Defs<'_>) -> Option<u32> {
-    resolved(ty, item, d).map(|(t, _)| t.bits()).or(ty.bits)
+    resolved(ty, item, d)
+        .map(|(t, _)| t.bits())
+        .or(ty.bits)
+        .or_else(|| named_ty_bits(d, &ty.name, 0))
+}
+
+/// Bit span of a named type, resolving aggregates member-by-member and
+/// arrays through their element — the lazy counterpart of `Ty::bits` for
+/// the shapes that have no single encoding element.
+fn named_ty_bits(d: &Defs<'_>, name: &str, depth: u32) -> Option<u32> {
+    if depth > 32 {
+        return None;
+    }
+    let t = d.types.get(name).or_else(|| d.arg_types.get(name))?;
+    if let Some(members) = &t.record {
+        let mut sum = 0u64;
+        for m in members {
+            sum = sum.checked_add(u64::from(named_ty_bits(d, &m.tref, depth + 1)?))?;
+        }
+        return u32::try_from(sum).ok();
+    }
+    if let Some((elem, cnt)) = &t.array {
+        let e = d.types.get(elem).or_else(|| d.arg_types.get(elem))?;
+        if e.record.is_some() {
+            return named_ty_bits(d, elem, depth + 1).and_then(|b| b.checked_mul(u32::from(*cnt)));
+        }
+        return e.raw.map(|r| r.bits().saturating_mul(u32::from(*cnt)));
+    }
+    t.raw.map(|r| r.bits()).or(t.bits)
+}
+
+/// The dictionary `[[type]]` name an `Aggregate*Type` maps to: our exports
+/// prefix with `fz_Agg_`; foreign aggregates keep their (sanitized) name.
+fn agg_dict_name(xtce_name: &str) -> String {
+    sanitize_name(xtce_name.strip_prefix("fz_Agg_").unwrap_or(xtce_name))
+}
+
+/// `(type name, count)` when `ty_name` resolves to a record — directly or
+/// as a fixed/dynamic array of one — for a parameter/argument item.
+fn record_shape(d: &Defs<'_>, ty_name: &str, item: &Item) -> Option<(String, u16)> {
+    let t = d.types.get(ty_name).or_else(|| d.arg_types.get(ty_name))?;
+    let is_rec = |n: &str| {
+        d.types
+            .get(n)
+            .or_else(|| d.arg_types.get(n))
+            .is_some_and(|e| e.record.is_some())
+    };
+    if t.record.is_some() {
+        return Some((agg_dict_name(ty_name), 1));
+    }
+    if let Some((elem, cnt)) = &t.array {
+        if is_rec(elem) {
+            return Some((agg_dict_name(elem), *cnt));
+        }
+    }
+    if let Some(elem) = &t.array_dyn {
+        if is_rec(elem) {
+            return item.cap.map(|c| (agg_dict_name(elem), c));
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -568,6 +664,28 @@ fn alarms(t: &Element, cx: &mut Ctx, what: &str) -> Option<Limits> {
     (lim.warn.is_some() || lim.alarm.is_some()).then_some(lim)
 }
 
+/// `terminationChar` (XTCE 1.2 attribute) or `<TerminationChar>` (1.3
+/// element inside `SizeInBits`/`Variable`) as an octet value.
+fn termination_char(enc: Option<&Element>) -> Option<u8> {
+    let text = enc.and_then(|e| {
+        e.attr("terminationChar")
+            .map(|t| t.to_string())
+            .or_else(|| {
+                e.children
+                    .iter()
+                    .find(|c| c.name == "TerminationChar" || c.name == "SizeInBits")
+                    .and_then(|c| {
+                        if c.name == "TerminationChar" {
+                            Some(c.text.clone())
+                        } else {
+                            c.child("TerminationChar").map(|t| t.text.clone())
+                        }
+                    })
+            })
+    })?;
+    u8::from_str_radix(text.trim(), 16).ok()
+}
+
 fn int_encoding(enc: &Element, what: &str) -> Result<DataType, String> {
     let bits = enc.attr("sizeInBits").and_then(num).unwrap_or(8.0);
     if !(1.0..=64.0).contains(&bits) || !is_int(bits) {
@@ -591,7 +709,12 @@ fn parse_type(t: &Element, cx: &mut Ctx) -> Ty {
         array: None,
         array_dyn: None,
         dyn_src: None,
+        terminator: None,
+        leading: None,
         bits: None,
+        record: None,
+        name: name.to_string(),
+        desc: t.attr("shortDescription").map(str::to_string),
         unsupported: None,
         endianness: None,
         calibration: None,
@@ -664,6 +787,40 @@ fn parse_type(t: &Element, cx: &mut Ctx) -> Ty {
         }
         return ty;
     }
+    if kind == "Aggregate" {
+        let mut members = Vec::new();
+        if let Some(ml) = t.child("MemberList") {
+            for m in ml.children_named("Member") {
+                let (Some(mn), Some(tr)) = (m.attr("name"), m.attr("typeRef")) else {
+                    cx.note(format!("{what}: member without name/typeRef ignored"));
+                    continue;
+                };
+                let if_ = m
+                    .child("AncillaryDataSet")
+                    .and_then(|s| {
+                        s.children_named("AncillaryData")
+                            .find(|a| a.attr("name") == Some("FlightZen:if"))
+                    })
+                    .map(|a| a.text.trim().to_string())
+                    .and_then(|s| match Cond::parse(&s) {
+                        Some(c) => Some(c),
+                        None => {
+                            cx.note(format!(
+                                "{what}: member `{mn}`: malformed `FlightZen:if` `{s}` dropped"
+                            ));
+                            None
+                        }
+                    });
+                members.push(RecMember {
+                    name: mn.to_string(),
+                    tref: short(tr).to_string(),
+                    if_,
+                });
+            }
+        }
+        ty.record = Some(members);
+        return ty;
+    }
     let int_enc = t.child("IntegerDataEncoding");
     let float_enc = t.child("FloatDataEncoding");
     let result: Result<DataType, String> = match (kind, int_enc, float_enc) {
@@ -689,6 +846,18 @@ fn parse_type(t: &Element, cx: &mut Ctx) -> Ty {
         ("Boolean", None, None) => Ok(DataType::Uint(8)),
         ("String", _, _) => {
             let e = t.child("StringDataEncoding");
+            ty.terminator = termination_char(e).or_else(|| {
+                e.and_then(|e| {
+                    e.children.iter().find_map(|c| {
+                        if c.name == "Variable" || c.name == "SizeInBits" {
+                            c.child("TerminationChar")
+                                .and_then(|tc| u8::from_str_radix(tc.text.trim(), 16).ok())
+                        } else {
+                            None
+                        }
+                    })
+                })
+            });
             // XTCE 1.3 `<Variable>`: `maxSizeInBits` is the cap, the buffer's
             // size in bits comes from a DynamicValue (slope 8 = our octet
             // count). LeadingSize/DiscreteLookupList can't map to a member
@@ -698,11 +867,14 @@ fn parse_type(t: &Element, cx: &mut Ctx) -> Ty {
                     .attr("maxSizeInBits")
                     .and_then(num)
                     .filter(|b| *b > 0.0 && is_int(*b) && (*b as u64).is_multiple_of(8));
-                match (cap, v.child("DynamicValue"), v.child("LeadingSize")) {
-                    (_, _, Some(_)) => Err(format!(
-                        "{what}: strings with a leading size tag are unsupported"
-                    )),
-                    (Some(b), Some(dv), None) => match dyn_value(dv, 8.0, 0.0) {
+                ty.leading = v.child("LeadingSize").and_then(|ls| {
+                    ls.attr("sizeInBitsOfSizeTag")
+                        .and_then(num)
+                        .filter(|b| is_int(*b) && *b >= 1.0 && *b <= 64.0)
+                        .map(|b| b as u8)
+                });
+                match (cap, v.child("DynamicValue"), ty.leading) {
+                    (Some(b), Some(dv), _) => match dyn_value(dv, 8.0, 0.0) {
                         Some(Dyn::Count(r)) if b / 8.0 <= u16::MAX as f64 => {
                             ty.dyn_src = Some(r);
                             Ok(DataType::Text((b / 8.0) as u16))
@@ -712,6 +884,17 @@ fn parse_type(t: &Element, cx: &mut Ctx) -> Ty {
                         )),
                         None => Err(format!("{what}: variable string size has no member source")),
                     },
+                    (Some(b), None, Some(_)) => {
+                        // A leading size tag IS the count member — the
+                        // `length` gets wired at field assembly time.
+                        if b / 8.0 <= u16::MAX as f64 {
+                            Ok(DataType::Text((b / 8.0) as u16))
+                        } else {
+                            Err(format!(
+                                "{what}: string cap {b} bits exceeds the model bound"
+                            ))
+                        }
+                    }
                     (Some(_), None, _) => Err(format!(
                         "{what}: variable string needs a member-sized buffer"
                     )),
@@ -733,6 +916,12 @@ fn parse_type(t: &Element, cx: &mut Ctx) -> Ty {
                             && (b as u64).is_multiple_of(8)
                             && b / 8.0 <= u16::MAX as f64 =>
                     {
+                        ty.leading = e.and_then(|e| e.child("LeadingSize")).and_then(|ls| {
+                            ls.attr("sizeInBitsOfSizeTag")
+                                .and_then(num)
+                                .filter(|b| is_int(*b) && *b >= 1.0 && *b <= 64.0)
+                                .map(|b| b as u8)
+                        });
                         Ok(DataType::Text((b / 8.0) as u16))
                     }
                     Some(b) => Err(format!("{what}: string size {b} bits unsupported")),
@@ -751,6 +940,83 @@ fn parse_type(t: &Element, cx: &mut Ctx) -> Ty {
                 })
             } else {
                 Err(format!("{what}: integer size {bits} unsupported"))
+            }
+        }
+        ("Binary", _, _) => {
+            let e = t.child("BinaryDataEncoding");
+            ty.terminator = termination_char(e).or_else(|| {
+                e.and_then(|e| {
+                    e.children.iter().find_map(|c| {
+                        if c.name == "Variable" || c.name == "SizeInBits" {
+                            c.child("TerminationChar")
+                                .and_then(|tc| u8::from_str_radix(tc.text.trim(), 16).ok())
+                        } else {
+                            None
+                        }
+                    })
+                })
+            });
+            if let Some(v) = e.and_then(|e| e.child("Variable")) {
+                let cap = v
+                    .attr("maxSizeInBits")
+                    .and_then(num)
+                    .filter(|b| *b > 0.0 && is_int(*b) && (*b as u64).is_multiple_of(8));
+                ty.leading = v.child("LeadingSize").and_then(|ls| {
+                    ls.attr("sizeInBitsOfSizeTag")
+                        .and_then(num)
+                        .filter(|b| is_int(*b) && *b >= 1.0 && *b <= 64.0)
+                        .map(|b| b as u8)
+                });
+                match (cap, v.child("DynamicValue"), ty.leading) {
+                    (Some(b), Some(dv), _) => match dyn_value(dv, 8.0, 0.0) {
+                        Some(Dyn::Count(r)) if b / 8.0 <= u16::MAX as f64 => {
+                            ty.dyn_src = Some(r);
+                            Ok(DataType::Bytes((b / 8.0) as u16))
+                        }
+                        Some(_) => Err(format!(
+                            "{what}: variable binary bound must be `8 * count` of an integer member"
+                        )),
+                        None => Err(format!("{what}: variable binary size has no member source")),
+                    },
+                    (Some(b), None, Some(_)) => {
+                        if b / 8.0 <= u16::MAX as f64 {
+                            Ok(DataType::Bytes((b / 8.0) as u16))
+                        } else {
+                            Err(format!(
+                                "{what}: binary cap {b} bits exceeds the model bound"
+                            ))
+                        }
+                    }
+                    (Some(_), None, _) => Err(format!(
+                        "{what}: variable binary needs a member-sized buffer"
+                    )),
+                    (None, _, _) => Err(format!(
+                        "{what}: variable binary needs a fixed maxSizeInBits"
+                    )),
+                }
+            } else {
+                let bits = e.and_then(|e| {
+                    e.path(&["SizeInBits", "Fixed", "FixedValue"])
+                        .and_then(|v| num(&v.text))
+                });
+                match bits {
+                    Some(b)
+                        if b > 0.0
+                            && is_int(b)
+                            && (b as u64).is_multiple_of(8)
+                            && b / 8.0 <= u16::MAX as f64 =>
+                    {
+                        ty.leading = e.and_then(|e| e.child("LeadingSize")).and_then(|ls| {
+                            ls.attr("sizeInBitsOfSizeTag")
+                                .and_then(num)
+                                .filter(|b| is_int(*b) && *b >= 1.0 && *b <= 64.0)
+                                .map(|b| b as u8)
+                        });
+                        Ok(DataType::Bytes((b / 8.0) as u16))
+                    }
+                    Some(b) => Err(format!("{what}: binary size {b} bits unsupported")),
+                    None => Err(format!("{what}: binary size is not fixed")),
+                }
             }
         }
         _ => {
@@ -933,6 +1199,7 @@ fn collect<'a>(ss: &'a Element, d: &mut Defs<'a>, cx: &mut Ctx) {
                     fz_name: fz_name(p),
                     length: fz_length(p),
                     cap: fz_cap(p, cx, &format!("parameter `{n}`")),
+                    terminator: fz_terminator(p, cx, &format!("parameter `{n}`")),
                     fz_cond: fz_cond(p, cx, &format!("parameter `{n}`")),
                     fz_expr: fz_expr(p, cx, &format!("parameter `{n}`")),
                 };
@@ -1164,13 +1431,168 @@ fn restricted_octet<'a>(
     })
 }
 
+/// Resolves one aggregate `Member` to a record `Field` plus its bit span.
+/// `mission_en` drops a leaf endianness that merely restates the mission
+/// default, so a round-trip does not sprout explicit `endianness` keys.
+fn member_field(
+    d: &Defs<'_>,
+    m: &RecMember,
+    offset: u32,
+    depth: u32,
+    mission_en: Endianness,
+    cx: &mut Ctx,
+    what: &str,
+) -> Option<(Field, u32)> {
+    let t = d.types.get(&m.tref).or_else(|| d.arg_types.get(&m.tref))?;
+    let base = Field {
+        name: sanitize_name(&m.name),
+        offset_bits: offset,
+        ty: DataType::Uint(1),
+        type_ref: None,
+        endianness: None,
+        length: None,
+        terminator: None,
+        if_: m.if_.clone(),
+        expr: None,
+        calibration: None,
+        unit: None,
+        limits: None,
+        enumeration: Vec::new(),
+        description: None,
+    };
+    if t.record.is_some() {
+        let span = named_ty_bits(d, &m.tref, depth + 1)?;
+        return Some((
+            Field {
+                ty: DataType::Record,
+                type_ref: Some(TypeRef {
+                    name: agg_dict_name(&m.tref),
+                    count: 1,
+                }),
+                ..base
+            },
+            span,
+        ));
+    }
+    if let Some((elem, cnt)) = &t.array {
+        let e = d.types.get(elem).or_else(|| d.arg_types.get(elem))?;
+        if e.record.is_some() {
+            let span = named_ty_bits(d, &m.tref, depth + 1)?;
+            return Some((
+                Field {
+                    ty: DataType::Record,
+                    type_ref: Some(TypeRef {
+                        name: agg_dict_name(elem),
+                        count: *cnt,
+                    }),
+                    ..base
+                },
+                span,
+            ));
+        }
+        let s = e.raw.and_then(DataType::scalar)?;
+        let span = s.dtype().bits().saturating_mul(u32::from(*cnt));
+        return Some((
+            Field {
+                ty: DataType::Array(s, *cnt),
+                endianness: e.endianness.filter(|en| *en != mission_en),
+                calibration: e.calibration.clone().map(CalibrationRef::Inline),
+                unit: e.unit.clone(),
+                limits: e.limits,
+                enumeration: e.enumeration.clone(),
+                ..base
+            },
+            span,
+        ));
+    }
+    if t.array_dyn.is_some() {
+        cx.note(format!(
+            "{what}: member `{}` has a dynamic array bound; `[[type]]` members must be fixed-width",
+            m.name
+        ));
+        return None;
+    }
+    let raw = t.raw?;
+    Some((
+        Field {
+            ty: raw,
+            endianness: t.endianness.filter(|en| *en != mission_en),
+            calibration: t.calibration.clone().map(CalibrationRef::Inline),
+            unit: t.unit.clone(),
+            limits: t.limits,
+            enumeration: t.enumeration.clone(),
+            ..base
+        },
+        raw.bits(),
+    ))
+}
+
+/// The `[[type]]` records an XTCE document declares: every `Aggregate*Type`
+/// in either type set, parameter-side first so a shared name keeps its
+/// first definition (matching `insert_unique`).
+fn build_types(d: &Defs<'_>, mission_en: Endianness, cx: &mut Ctx) -> Vec<NamedType> {
+    let mut aggs: Vec<(&String, &Ty)> = d
+        .types
+        .iter()
+        .chain(d.arg_types.iter())
+        .filter(|(_, t)| t.record.is_some())
+        .collect();
+    aggs.sort_by(|a, b| a.0.cmp(b.0));
+    let mut out = Vec::new();
+    let mut seen: BTreeMap<String, Vec<Field>> = BTreeMap::new();
+    for (xtce_name, ty) in aggs {
+        let dict_name = agg_dict_name(xtce_name);
+        let members = ty.record.clone().unwrap_or_default();
+        let what = format!("type `{xtce_name}`");
+        let mut fields = Vec::new();
+        let mut off = 0u32;
+        for m in &members {
+            match member_field(d, m, off, 0, mission_en, cx, &what) {
+                Some((f, span)) => {
+                    off += span;
+                    fields.push(f);
+                }
+                None => cx.note(format!(
+                    "{what}: member `{}` skipped (type `{}` unresolved)",
+                    m.name, m.tref
+                )),
+            }
+        }
+        // A shared name across the parameter and argument type sets (our
+        // own export emits `fz_Agg_*` on both sides) is unambiguous when
+        // the members agree — keep the first silently, note only a real
+        // conflict.
+        if let Some(first) = seen.get(&dict_name) {
+            if *first != fields {
+                cx.note(format!(
+                    "type `{dict_name}` is defined by more than one aggregate; the first is used"
+                ));
+            }
+            continue;
+        }
+        seen.insert(dict_name.clone(), fields.clone());
+        out.push(NamedType {
+            name: dict_name,
+            fields,
+            description: ty.desc.clone(),
+            size_bits: None,
+        });
+    }
+    out
+}
+
 fn field_from(p: &Placed, origin: u32, item: &Item, raw: DataType, ty: &Ty) -> Field {
     Field {
-        name: item.fz_name.clone().unwrap_or_else(|| p.name.clone()),
+        name: item
+            .fz_name
+            .clone()
+            .unwrap_or_else(|| sanitize_name(&p.name)),
         offset_bits: p.start - origin,
         ty: raw,
+        type_ref: None,
         endianness: ty.endianness,
         length: item.length.clone(),
+        terminator: item.terminator.or(ty.terminator),
         if_: None,
         expr: None,
         calibration: ty.calibration.clone().map(CalibrationRef::Inline),
@@ -1298,7 +1720,7 @@ fn import_packets(
                         .params
                         .get(p)
                         .and_then(|it| it.fz_name.clone())
-                        .unwrap_or_else(|| p.clone()),
+                        .unwrap_or_else(|| sanitize_name(p)),
                     value: *v as u64,
                 });
             } else {
@@ -1325,6 +1747,47 @@ fn import_packets(
                 ));
                 continue;
             }
+            if let Some((tname, count)) = record_shape(d, &item.ty, item) {
+                fields.push(Field {
+                    name: item
+                        .fz_name
+                        .clone()
+                        .unwrap_or_else(|| sanitize_name(&p.name)),
+                    offset_bits: p.start - origin,
+                    ty: DataType::Record,
+                    type_ref: Some(TypeRef { name: tname, count }),
+                    endianness: None,
+                    length: item.length.clone().or_else(|| {
+                        ty.dyn_src.clone().map(|s| {
+                            let n = d
+                                .params
+                                .get(&s)
+                                .and_then(|i| i.fz_name.clone())
+                                .unwrap_or(s);
+                            LenSource::Member(sanitize_name(&n))
+                        })
+                    }),
+                    terminator: None,
+                    if_: item.fz_cond.clone().or_else(|| {
+                        p.cond.as_ref().map(|c| Cond {
+                            member: d
+                                .params
+                                .get(&c.member)
+                                .and_then(|i| i.fz_name.clone())
+                                .unwrap_or_else(|| sanitize_name(&c.member)),
+                            op: c.op,
+                            value: c.value,
+                        })
+                    }),
+                    expr: None,
+                    calibration: None,
+                    unit: None,
+                    limits: None,
+                    enumeration: Vec::new(),
+                    description: item.description.clone(),
+                });
+                continue;
+            }
             match resolved(ty, item, d) {
                 Some((raw, atty)) => {
                     let mut f = field_from(p, origin, item, raw, atty);
@@ -1337,8 +1800,31 @@ fn import_packets(
                                 .get(&s)
                                 .and_then(|i| i.fz_name.clone())
                                 .unwrap_or(s);
-                            LenSource::Member(n)
+                            LenSource::Member(sanitize_name(&n))
                         });
+                    }
+                    if let Some(lbits) = ty.leading {
+                        // The size tag is a wire member before the value —
+                        // same shape the F Prime importer emits.
+                        let lname = format!("{}_len", f.name);
+                        fields.push(Field {
+                            name: lname.clone(),
+                            offset_bits: f.offset_bits,
+                            ty: DataType::Uint(lbits),
+                            type_ref: None,
+                            endianness: None,
+                            length: None,
+                            terminator: None,
+                            if_: None,
+                            expr: None,
+                            calibration: None,
+                            unit: None,
+                            limits: None,
+                            enumeration: Vec::new(),
+                            description: None,
+                        });
+                        f.offset_bits += lbits as u32;
+                        f.length = Some(LenSource::Member(lname));
                     }
                     if f.if_.is_none() {
                         f.if_ = item.fz_cond.clone().or_else(|| {
@@ -1349,7 +1835,7 @@ fn import_packets(
                                     .params
                                     .get(&c.member)
                                     .and_then(|i| i.fz_name.clone())
-                                    .unwrap_or_else(|| c.member.clone()),
+                                    .unwrap_or_else(|| sanitize_name(&c.member)),
                                 op: c.op,
                                 value: c.value,
                             })
@@ -1413,8 +1899,10 @@ fn import_packets(
                             .unwrap_or_else(|| pname.trim().to_string()),
                         offset_bits: 0,
                         ty: raw,
+                        type_ref: None,
                         endianness: None,
                         length: None,
+                        terminator: None,
                         if_: item.fz_cond.clone(),
                         expr: Some(e),
                         calibration: atty.calibration.clone().map(CalibrationRef::Inline),
@@ -1524,6 +2012,7 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
                                 cap: fz_cap(a, cx, &format!("argument `{n}`")),
                                 fz_cond: fz_cond(a, cx, &format!("argument `{n}`")),
                                 fz_expr: None,
+                                terminator: fz_terminator(a, cx, &format!("argument `{n}`")),
                             },
                             a.line,
                         ));
@@ -1707,6 +2196,45 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
                 ));
                 continue;
             }
+            if let Some((tname, count)) = record_shape(d, &item.ty, item) {
+                args.push(Argument {
+                    name: item
+                        .fz_name
+                        .clone()
+                        .unwrap_or_else(|| sanitize_name(&p.name)),
+                    offset_bits: p.start - origin,
+                    ty: DataType::Record,
+                    type_ref: Some(TypeRef { name: tname, count }),
+                    endianness: None,
+                    length: item.length.clone().or_else(|| {
+                        ty.dyn_src.clone().map(|s| {
+                            let n = args_decl
+                                .get(&s)
+                                .and_then(|(i, _)| i.fz_name.clone())
+                                .unwrap_or(s);
+                            LenSource::Member(sanitize_name(&n))
+                        })
+                    }),
+                    terminator: None,
+                    if_: item.fz_cond.clone().or_else(|| {
+                        p.cond.as_ref().map(|c| Cond {
+                            member: args_decl
+                                .get(&c.member)
+                                .and_then(|(i, _)| i.fz_name.clone())
+                                .unwrap_or_else(|| sanitize_name(&c.member)),
+                            op: c.op,
+                            value: c.value,
+                        })
+                    }),
+                    calibration: None,
+                    unit: None,
+                    range: None,
+                    enumeration: Vec::new(),
+                    default: None,
+                    description: item.description.clone(),
+                });
+                continue;
+            }
             let Some((raw, atty)) = resolved(&ty, item, d) else {
                 cx.note(format!(
                     "command `{name}`: argument `{}` skipped (array element type unresolved)",
@@ -1719,33 +2247,66 @@ fn import_commands(d: &Defs<'_>, cx: &mut Ctx) -> Result<Vec<Command>, XtceError
             // can only be defaults, never a dispatch value.
             let idv = assigned_int.get(&p.name).copied();
             let is_id = idv.is_some_and(|v| v >= 0) && id.is_none();
-            let arg_name = item.fz_name.clone().unwrap_or_else(|| p.name.clone());
+            let arg_name = item
+                .fz_name
+                .clone()
+                .unwrap_or_else(|| sanitize_name(&p.name));
             if is_id {
                 id = Some(IdMatch {
                     field: arg_name.clone(),
                     value: idv.unwrap() as u64,
                 });
             }
+            let arg_offset = p.start - origin;
+            // A `LeadingSize` tag is a wire member before the value — the
+            // same shape the F Prime importer emits for length-prefixed
+            // strings.
+            let lname = atty.leading.map(|lbits| {
+                let lname = format!("{arg_name}_len");
+                args.push(Argument {
+                    name: lname.clone(),
+                    offset_bits: arg_offset,
+                    ty: DataType::Uint(lbits),
+                    type_ref: None,
+                    endianness: None,
+                    length: None,
+                    terminator: None,
+                    if_: None,
+                    calibration: None,
+                    unit: None,
+                    range: None,
+                    enumeration: Vec::new(),
+                    default: None,
+                    description: None,
+                });
+                lname
+            });
             args.push(Argument {
                 name: arg_name,
-                offset_bits: p.start - origin,
+                offset_bits: arg_offset + atty.leading.map_or(0, |l| l as u32),
                 ty: raw,
+                type_ref: None,
                 endianness: atty.endianness,
-                length: item.length.clone().or_else(|| {
-                    ty.dyn_src.clone().map(|s| {
-                        let n = args_decl
-                            .get(&s)
-                            .and_then(|(i, _)| i.fz_name.clone())
-                            .unwrap_or(s);
-                        LenSource::Member(n)
+                length: item
+                    .length
+                    .clone()
+                    .or_else(|| {
+                        ty.dyn_src.clone().map(|s| {
+                            let n = args_decl
+                                .get(&s)
+                                .and_then(|(i, _)| i.fz_name.clone())
+                                .unwrap_or(s);
+                            LenSource::Member(sanitize_name(&n))
+                        })
                     })
-                }),
+                    .or_else(|| lname.map(LenSource::Member)),
+                terminator: item.terminator.or(atty.terminator),
                 if_: item.fz_cond.clone().or_else(|| {
                     p.cond.as_ref().map(|c| Cond {
                         member: args_decl
                             .get(&c.member)
                             .and_then(|(i, _)| i.fz_name.clone())
-                            .unwrap_or_else(|| c.member.clone()),
+                            .unwrap_or_else(|| sanitize_name(&c.member)),
                         op: c.op,
                         value: c.value,
                     })
@@ -1799,6 +2360,8 @@ pub fn import(text: &str, opts: XtceOptions) -> Result<Imported, XtceError> {
     let mut cx = Ctx { notes: Vec::new() };
     let mut d = Defs::default();
     collect(&root, &mut d, &mut cx);
+    let mission_en = opts.endianness.unwrap_or(Endianness::Big);
+    let types = build_types(&d, mission_en, &mut cx);
     let packets = import_packets(&d, opts.time_code.as_ref(), &mut cx)?;
     let commands = import_commands(&d, &mut cx)?;
     let xtce_version = root.child("Header").and_then(|h| h.attr("version"));
@@ -1825,17 +2388,19 @@ pub fn import(text: &str, opts: XtceOptions) -> Result<Imported, XtceError> {
             mission: Mission {
                 name,
                 version,
-                endianness: opts.endianness.unwrap_or(Endianness::Big),
+                endianness: mission_en,
                 time_code: opts.time_code,
                 spacecraft_id: None,
                 frame: None,
                 description: description(&root),
             },
             calibrations: Vec::new(),
+            types,
             packets,
             commands,
             signature: None,
         },
         notes: cx.notes,
+        markers: Vec::new(),
     })
 }

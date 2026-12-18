@@ -36,6 +36,17 @@ jobs:
             --pattern "flightzen-aarch64-unknown-linux-musl.tar.gz" --dir /tmp/dl
           tar -xzf /tmp/dl/flightzen-aarch64-unknown-linux-musl.tar.gz -C docker/arm64 ./flightzen
           file docker/amd64/flightzen docker/arm64/flightzen
+      # Docker Hub rate-limits anonymous pulls (429 on the token endpoint);
+      # pre-pull the buildkit image with retries so the buildx driver create
+      # uses the local store instead of racing the rate limiter.
+      - name: Pre-pull buildkit builder image
+        run: |
+          for i in 1 2 3 4 5; do
+            docker pull moby/buildkit:buildx-stable-1 && exit 0
+            echo "pull attempt $i failed (rate limit); retrying in 20s"
+            sleep 20
+          done
+          exit 1
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:

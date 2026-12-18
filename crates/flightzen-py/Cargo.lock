@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "flightzen-core"
-version = "0.3.0"
+version = "0.5.0"
 
 [[package]]
 name = "flightzen-py"
-version = "0.3.0"
+version = "0.5.0"
 dependencies = [
  "flightzen-core",
  "pyo3",

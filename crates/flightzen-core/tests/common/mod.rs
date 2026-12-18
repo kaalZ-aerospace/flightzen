@@ -55,6 +55,7 @@ pub fn data_type() -> impl Strategy<Value = DataType> {
         2 => (scalar_type(), 1u16..=17)
             .prop_map(|(t, n)| DataType::Array(t.scalar().unwrap(), n)),
         1 => (1u16..=33).prop_map(DataType::Text),
+        1 => (1u16..=33).prop_map(DataType::Bytes),
     ]
 }
 
@@ -81,7 +82,16 @@ pub fn raw_for(ty: DataType) -> BoxedStrategy<Raw> {
         DataType::Text(o) => proptest::collection::vec("[A-Z0-9-]", 0..=(o as usize))
             .prop_map(|v| Raw::Text(v.into_iter().collect()))
             .boxed(),
+        DataType::Bytes(o) => proptest::collection::vec(any::<u8>(), o as usize)
+            .prop_map(|v| {
+                Raw::Bytes(format!(
+                    "0x{}",
+                    v.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                ))
+            })
+            .boxed(),
         DataType::Array(..) => unreachable!("arrays are decomposed elementwise"),
+        DataType::Record => unreachable!("records decompose per leaf"),
     }
 }
 
@@ -156,8 +166,10 @@ pub fn field() -> impl Strategy<Value = Field> {
                 ty,
                 endianness,
                 length: None,
+                terminator: None,
                 if_: None,
                 expr: None,
+                type_ref: None,
                 calibration,
                 unit,
                 limits,
@@ -293,7 +305,7 @@ pub fn packet() -> impl Strategy<Value = Packet> {
         proptest::option::of(text()),
         proptest::collection::vec(field(), 0..4),
         id_match(),
-        (0u8..=2, 0u8..4, 0u8..6, -2i64..4, 0u8..=3),
+        (0u8..=5, 0u8..4, 0u8..6, -2i64..4, 0u8..=3),
     )
         .prop_map(
             |(
@@ -310,15 +322,25 @@ pub fn packet() -> impl Strategy<Value = Packet> {
                 id,
                 (varlen, cond, cop, cval, expr),
             )| {
-                if varlen == 1 && fields.len() >= 2 {
+                // Variable members: member-sourced counts on octet and
+                // wider elements, and rest-of-packet tails.
+                if (1..=3).contains(&varlen) && fields.len() >= 2 {
                     let source = fields[0].name.clone();
                     fields[0].ty = DataType::Uint(8);
                     let last = fields.last_mut().unwrap();
-                    last.ty = DataType::Array(Scalar::Uint(8), 8);
+                    last.ty = match varlen {
+                        1 => DataType::Array(Scalar::Uint(8), 8),
+                        2 => DataType::Array(Scalar::Uint(16), 8),
+                        _ => DataType::Array(Scalar::F32, 4),
+                    };
                     last.length = Some(LenSource::Member(source));
-                } else if varlen == 2 {
+                } else if varlen >= 4 {
                     if let Some(last) = fields.last_mut() {
-                        last.ty = DataType::Text(8);
+                        last.ty = if varlen == 4 {
+                            DataType::Text(8)
+                        } else {
+                            DataType::Array(Scalar::Uint(16), 8)
+                        };
                         last.length = Some(LenSource::RestOfPacket);
                     }
                 }
@@ -370,7 +392,9 @@ pub fn argument() -> impl Strategy<Value = Argument> {
                 ty,
                 endianness: None,
                 length: None,
+                terminator: None,
                 if_: None,
+                type_ref: None,
                 calibration,
                 unit,
                 range,
@@ -391,7 +415,7 @@ pub fn command() -> impl Strategy<Value = Command> {
         proptest::option::of(text()),
         proptest::collection::vec(argument(), 0..3),
         id_match(),
-        (0u8..=2, 0u8..4, 0u8..6, -2i64..4),
+        (0u8..=5, 0u8..4, 0u8..6, -2i64..4),
     )
         .prop_map(
             |(
@@ -405,15 +429,23 @@ pub fn command() -> impl Strategy<Value = Command> {
                 id,
                 (varlen, cond, cop, cval),
             )| {
-                if varlen == 1 && args.len() >= 2 {
+                if (1..=3).contains(&varlen) && args.len() >= 2 {
                     let source = args[0].name.clone();
                     args[0].ty = DataType::Uint(8);
                     let last = args.last_mut().unwrap();
-                    last.ty = DataType::Array(Scalar::Uint(8), 8);
+                    last.ty = match varlen {
+                        1 => DataType::Array(Scalar::Uint(8), 8),
+                        2 => DataType::Array(Scalar::Uint(16), 8),
+                        _ => DataType::Array(Scalar::F32, 4),
+                    };
                     last.length = Some(LenSource::Member(source));
-                } else if varlen == 2 {
+                } else if varlen >= 4 {
                     if let Some(last) = args.last_mut() {
-                        last.ty = DataType::Text(8);
+                        last.ty = if varlen == 4 {
+                            DataType::Text(8)
+                        } else {
+                            DataType::Array(Scalar::Uint(16), 8)
+                        };
                         last.length = Some(LenSource::RestOfPacket);
                     }
                 }
@@ -577,6 +609,7 @@ pub fn dictionary() -> impl Strategy<Value = Dictionary> {
                     description,
                 },
                 calibrations,
+                types: Vec::new(),
                 packets,
                 commands,
                 imports,

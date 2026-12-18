@@ -14,3 +14,9 @@ __pycache__/
 *.whl
 crates/flightzen-py/target/
 npm/flightzen.wasm
+
+# Generated demo-video artifacts (regenerable via assets/demo/video/*.py)
+assets/demo/video/*.mp4
+assets/demo/video/*.mp3
+assets/demo/video/branded/
+assets/demo/video/build/ff.log

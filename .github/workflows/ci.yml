@@ -138,11 +138,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: cargo build --release -p flightzen --target x86_64-unknown-linux-musl
-      - uses: docker/setup-buildx-action@v3
+      # Plain `docker build` uses the in-daemon docker driver (buildkit runs
+      # inside dockerd) — no moby/buildkit image pull, so no Docker Hub
+      # anonymous-pull 429 flake. Single arch needs no container driver.
       - run: |
           mkdir -p docker/amd64
           cp target/x86_64-unknown-linux-musl/release/flightzen docker/amd64/
-          docker buildx build --platform linux/amd64 -t flightzen:ci --load docker/
+          docker build --build-arg TARGETARCH=amd64 -t flightzen:ci docker/
       - name: Image runs
         run: |
           docker run --rm flightzen:ci --version

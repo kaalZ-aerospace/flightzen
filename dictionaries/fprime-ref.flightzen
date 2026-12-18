@@ -11,6 +11,7 @@
 # on import. One channel carries limits without a unit (FZ006), as in
 # the source.
 
+
 [mission]
 name = "Module1.FirstTop"
 version = "1.0.0"
@@ -54,14 +55,13 @@ description = "Pre annotation for MyTlmPacket1"
   type = "u32"
 
   [[packet.field]]
-  name = "Module1.myFirstC1.TlmChannel1"
+  name = "Module1_myFirstC1_TlmChannel1"
   offset_bits = 136
   type = "f64"
-  limits = { warn = [-1.1, 1.1], alarm = [-3.3, 3.3] }
   description = "Telemetry channel of type F64 with high and low limits"
 
   [[packet.field]]
-  name = "Module1.myFirstC1.TlmChannel2"
+  name = "Module1_myFirstC1_TlmChannel2"
   offset_bits = 200
   type = "f32"
   description = "Telemetry channel of type F32"
@@ -103,7 +103,7 @@ description = "Pre annotation for MyTlmPacket2"
   type = "u32"
 
   [[packet.field]]
-  name = "Module1.myFirstC2.TlmChannel1"
+  name = "Module1_myFirstC2_TlmChannel1"
   offset_bits = 136
   type = "u32"
   description = "Telemetry channel of type U32 with no high/low limits"
@@ -484,12 +484,12 @@ description = "Parameter (struct)"
   default = 772.0
 
   [[command.arg]]
-  name = "val.x"
+  name = "val_x"
   offset_bits = 64
   type = "u64"
 
   [[command.arg]]
-  name = "val.y"
+  name = "val_y"
   offset_bits = 128
   type = "f32"
 
@@ -711,13 +711,13 @@ description = "Command with 1 arg (of type struct)"
   default = 1024.0
 
   [[command.arg]]
-  name = "a.x"
+  name = "a_x"
   offset_bits = 64
   type = "i32"
   enum = { 0 = "PASS", 1 = "FAIL" }
 
   [[command.arg]]
-  name = "a.y"
+  name = "a_y"
   offset_bits = 96
   type = "u8[3]"
   enum = { 0 = "YES", 1 = "NO", 2 = "MAYBE" }
@@ -772,51 +772,51 @@ description = "Send scalars"
   default = 1026.0
 
   [[command.arg]]
-  name = "s.i8"
+  name = "s_i8"
   offset_bits = 64
   type = "i8"
 
   [[command.arg]]
-  name = "s.i16"
+  name = "s_i16"
   offset_bits = 72
   type = "i16"
 
   [[command.arg]]
-  name = "s.i32"
+  name = "s_i32"
   offset_bits = 88
   type = "i32"
 
   [[command.arg]]
-  name = "s.i64"
+  name = "s_i64"
   offset_bits = 120
   type = "i64"
 
   [[command.arg]]
-  name = "s.u8"
+  name = "s_u8"
   offset_bits = 184
   type = "u8"
 
   [[command.arg]]
-  name = "s.u16"
+  name = "s_u16"
   offset_bits = 192
   type = "u16"
 
   [[command.arg]]
-  name = "s.u32"
+  name = "s_u32"
   offset_bits = 208
   type = "u32"
 
   [[command.arg]]
-  name = "s.u64"
+  name = "s_u64"
   offset_bits = 240
   type = "u64"
 
   [[command.arg]]
-  name = "s.f32"
+  name = "s_f32"
   offset_bits = 304
   type = "f32"
 
   [[command.arg]]
-  name = "s.f64"
+  name = "s_f64"
   offset_bits = 336
   type = "f64"
